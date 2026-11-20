@@ -171,6 +171,7 @@ mlx_audio = [
 ]
 "mlx_audio.sts.models.nemotron_reuse" = ["README.md"]
 "mlx_audio.v2a.models.hunyuanvideo_foley" = ["README.md"]
+"mlx_audio.sts.models.voice_isolator" = ["README.md"]
 
 [tool.black]
 line-length = 88

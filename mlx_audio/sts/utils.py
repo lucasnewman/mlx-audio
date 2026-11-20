@@ -36,6 +36,8 @@ MODEL_REMAPPING = {
     "nemotron_reuse": "nemotron_reuse",
     "sam_audio": "sam_audio",
     "samaudio": "sam_audio",
+    "voice_isolator": "voice_isolator",
+    "voiceisolator": "voice_isolator",
 }
 
 
@@ -94,6 +96,26 @@ def _resolve_model_type(model_path: Union[str, Path], **kwargs) -> Optional[str]
     return None
 
 
+def _is_voice_isolator(model_path: Union[str, Path]) -> bool:
+    """Whether a path names an Inworld Voice Isolator checkpoint.
+
+    The release is two bare safetensors files that carry their config in the
+    file metadata, with no ``config.json``, so it is recognised by name: the
+    repository's, or a released file's.
+    """
+    from mlx_audio.sts.models.voice_isolator.model import MODE_FILES
+
+    path = Path(model_path).expanduser()
+    if path.is_file():
+        return path.name in MODE_FILES.values()
+    if path.is_dir():
+        if (path / "config.json").exists():
+            return False
+        if any((path / name).is_file() for name in MODE_FILES.values()):
+            return True
+    return "voice_isolator" in get_model_name_parts(model_path)
+
+
 def _resolve_deepfilternet_model_path(
     model_path: Union[str, Path],
     **kwargs,
@@ -138,6 +160,16 @@ def load_model(
     MLX Audio loading contract with sensible defaults. Model-specific
     ``from_pretrained(...)`` paths remain available for custom behavior.
     """
+    if _is_voice_isolator(model_path):
+        from mlx_audio.sts.models.voice_isolator import Model as VoiceIsolator
+
+        return VoiceIsolator.from_pretrained(
+            model_path,
+            mode=kwargs.get("mode", "offline"),
+            revision=kwargs.get("revision"),
+            force_download=kwargs.get("force_download", False),
+        )
+
     version = kwargs.pop("version", None)
     subfolder = kwargs.pop("subfolder", None)
     if version is not None:
