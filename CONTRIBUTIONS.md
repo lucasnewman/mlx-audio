@@ -2,6 +2,13 @@
 
 This file acknowledges the original authors and contributors of models ported to mlx-audio.
 
+## HunyuanVideo-Foley (Video-to-Audio)
+
+- **Original**: [Tencent-Hunyuan/HunyuanVideo-Foley](https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley)
+- **Copyright**: Tencent
+- **License**: [Tencent Hunyuan Community License](https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley/blob/main/LICENSE) (code and weights; not applicable in the EU, UK and South Korea)
+- **MLX Port**: realAllenSong ([@realAllenSong](https://github.com/realAllenSong)), from [realAllenSong/hunyuanvideo-foley-mlx](https://github.com/realAllenSong/hunyuanvideo-foley-mlx)
+
 ## Fish Audio Drama 3 (Text-to-Speech)
 
 - **Original**: [fishaudio/drama-3](https://huggingface.co/fishaudio/drama-3)

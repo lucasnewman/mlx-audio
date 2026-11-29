@@ -21,6 +21,18 @@ Generate complete songs from a musical caption and structured lyrics.
 
 ---
 
+## Video-to-Audio
+
+Generate the soundtrack for a video: sound effects in sync with the picture, steered by an optional prompt.
+
+| Model | Description | Repo |
+|-------|-------------|------|
+| **HunyuanVideo-Foley** | Tencent's XXL foley model: 48 kHz audio from the picture and a prompt, any length | [mlx-community/HunyuanVideo-Foley-XXL-mlx-8bit](https://huggingface.co/mlx-community/HunyuanVideo-Foley-XXL-mlx-8bit) |
+
+[:octicons-arrow-right-24: Browse Video-to-Audio Models](v2a/index.md)
+
+---
+
 ## Text-to-Speech (TTS)
 
 Generate natural-sounding speech from text. Multiple models with multilingual support, voice cloning, and style control.
