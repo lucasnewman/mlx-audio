@@ -190,9 +190,7 @@ class TestMingTinySampling(unittest.TestCase):
             sigma=0.0,
             temperature=0.0,
         )
-        np.testing.assert_allclose(
-            np.array(actual), np.array(initial + 5.0), atol=1e-6
-        )
+        np.testing.assert_allclose(np.array(actual), np.array(initial + 5.0), atol=1e-6)
 
     def test_quantized_flow_x_embedder_keeps_floating_point_activations(self):
         seen_dtypes = []
@@ -226,6 +224,22 @@ class TestMingTinySampling(unittest.TestCase):
         )
         self.assertEqual(seen_dtypes, [(mx.bfloat16, mx.bfloat16, mx.bfloat16)])
         self.assertEqual(actual.dtype, mx.float32)
+
+    def test_flow_sample_with_non_affine_quantized_x_embedder(self):
+        flow = FlowLoss(64, 64, dict(hidden_size=64, depth=1, num_heads=2))
+        flow.set_dtype(mx.bfloat16)
+        linear = flow.cfm.model.x_embedder
+        hidden = mx.ones((1, 1, 64), dtype=mx.bfloat16)
+        history = mx.zeros_like(hidden)
+
+        for mode in ("mxfp4", "mxfp8", "nvfp4"):
+            with self.subTest(mode=mode):
+                embedder = nn.QuantizedLinear.from_linear(linear, mode=mode)
+                self.assertEqual(embedder.scales.dtype, mx.uint8)
+                flow.cfm.model.x_embedder = embedder
+                sample = flow.sample(hidden, history, steps=1)
+                self.assertEqual(sample.dtype, mx.float32)
+                self.assertTrue(mx.all(mx.isfinite(sample)).item())
 
     def test_bfloat16_vae_upsampling_matches_half_pixel_interpolation(self):
         decoder = SimpleNamespace(patch_size=3)

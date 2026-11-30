@@ -48,9 +48,10 @@ class FlowLoss(nn.Module):
         times = get_epss_timesteps(steps, mx.float32)
         times = times - (mx.cos(math.pi / 2 * times) - 1 + times)
         embedder = self.cfm.model.x_embedder
-        dtype = (
-            embedder.scales if hasattr(embedder, "scales") else embedder.weight
-        ).dtype
+        dtype = getattr(embedder, "scales", embedder.weight).dtype
+        if not mx.issubdtype(dtype, mx.floating):
+            # MXFP and NVFP encode scales as uint8 but keep the bias in model precision.
+            dtype = embedder.bias.dtype
         for index in range(steps):
             current = state.astype(dtype)
             cond = hidden.astype(dtype)
