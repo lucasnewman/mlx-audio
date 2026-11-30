@@ -10,6 +10,7 @@ with a crossfade.
 from __future__ import annotations
 
 import glob
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +24,7 @@ from mlx_audio.tts.models.base import BaseModelArgs, GenerationResult
 
 from . import video as vid
 from .clap_text import ClapTextEncoder
-from .dac import DACDecoder
+from .dac import DEFAULT_DECODER_DIM, DEFAULT_DECODER_RATES, DACDecoder
 from .generator import KEEP_FULL_PRECISION, FoleyConfig, HunyuanVideoFoley
 from .siglip import SiglipVision
 from .synchformer import SyncVisual
@@ -49,6 +50,16 @@ class ModelConfig(BaseModelArgs):
     sample_rate: int = 48000
     generator: dict = field(default_factory=dict)
     quantization: Optional[dict] = None
+    decoder_dim: int = DEFAULT_DECODER_DIM
+    decoder_rates: list[int] = field(
+        default_factory=lambda: list(DEFAULT_DECODER_RATES)
+    )
+
+    def __post_init__(self) -> None:
+        if math.prod(self.decoder_rates) * AUDIO_FRAME_RATE != self.sample_rate:
+            raise ValueError(
+                "decoder_rates must map the 50 Hz Foley latents to sample_rate"
+            )
 
 
 def load_runtime_weights(model_path: Path) -> dict:
@@ -133,7 +144,12 @@ class Model(nn.Module):
         super().__init__()
         self.config = config
         self.generator = HunyuanVideoFoley(FoleyConfig.from_dict(config.generator))
-        self.dac = DACDecoder(latent_dim=self.generator.cfg.audio_vae_latent_dim)
+        self.dac = DACDecoder(
+            latent_dim=self.generator.cfg.audio_vae_latent_dim,
+            decoder_dim=config.decoder_dim,
+            decoder_rates=config.decoder_rates,
+            sample_rate=config.sample_rate,
+        )
         self.clap = ClapTextEncoder()
         self.siglip = SiglipVision()
         self.sync = SyncVisual()

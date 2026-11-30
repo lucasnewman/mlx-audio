@@ -178,15 +178,40 @@ class TestDecoder(unittest.TestCase):
     def test_chunked_decode_matches_full_pass(self):
         from mlx_audio.v2a.models.hunyuanvideo_foley.dac import DACDecoder
 
-        dec = DACDecoder(latent_dim=8, decoder_dim=32, decoder_rates=(2, 3))
-        z = mx.random.normal((1, 8, 47), key=mx.random.key(2))
-        full = dec(z)
-        chunked = dec.decode(z, chunk=10, context=8)
-        self.assertEqual(chunked.shape, full.shape)
-        self.assertTrue(mx.allclose(chunked, full, atol=1e-5).item())
+        # Different convolution shapes can select different reduced-precision
+        # Metal kernels. Use CPU to isolate chunk boundaries from kernel rounding.
+        with mx.stream(mx.cpu):
+            dec = DACDecoder(latent_dim=8, decoder_dim=32, decoder_rates=(2, 3))
+            z = mx.random.normal((1, 8, 129), key=mx.random.key(2))
+            full = dec(z)
+            self.assertGreater(mx.abs(full).max().item(), 0.0)
+            chunked = dec.decode(z, chunk=10)
+            self.assertEqual(chunked.shape, full.shape)
+            self.assertTrue(mx.allclose(chunked, full, atol=1e-5).item())
 
 
 class TestLoading(unittest.TestCase):
+    def test_decoder_config(self):
+        from mlx_audio.v2a.models.hunyuanvideo_foley import Model, ModelConfig
+
+        config = ModelConfig.from_dict(
+            {
+                "decoder_dim": 16,
+                "decoder_rates": [12, 10, 8],
+                "generator": {
+                    "audio_vae_latent_dim": 4,
+                    "hidden_size": 16,
+                    "depth_triple_blocks": 0,
+                    "depth_single_blocks": 0,
+                },
+            }
+        )
+        model = Model(config)
+        self.assertEqual(model.dac.decoder.model[0].weight.shape, (16, 7, 4))
+        self.assertEqual(model.dac.hop_length, 960)
+        with self.assertRaisesRegex(ValueError, "50 Hz"):
+            ModelConfig.from_dict({"decoder_rates": [2, 3]})
+
     def test_component_weights_load_under_prefixes(self):
         from mlx_audio.v2a.models.hunyuanvideo_foley import load_runtime_weights
 
