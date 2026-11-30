@@ -576,8 +576,6 @@ class TestAlignMaskedVideo(unittest.TestCase):
 
     def test_backward_compatible_without_align_masked_video_weights(self):
         """Legacy checkpoints without align_masked_video load as an exact no-op."""
-        import warnings
-
         from mlx.utils import tree_flatten
 
         from mlx_audio.sts.models.sam_audio.model import SAMAudio
@@ -597,9 +595,12 @@ class TestAlignMaskedVideo(unittest.TestCase):
                 if not k.startswith("align_masked_video.")
             }
 
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                model.load_weights(list(legacy_weights.items()), strict=False)
+            # Reloading a legacy checkpoint must also clear a previously learned bias.
+            model.align_masked_video.gate = mx.ones((1,))
+            model.align_masked_video.layer_norm.bias = mx.ones(
+                (config.transformer.dim,)
+            )
+            model.load_weights(list(legacy_weights.items()), strict=True)
 
             noisy_audio = mx.random.normal((batch_size, seq_len, channels)).astype(
                 dtype
@@ -618,6 +619,39 @@ class TestAlignMaskedVideo(unittest.TestCase):
 
             self.assertEqual(out.dtype, expected.dtype)
             self.assertTrue(mx.array_equal(out, expected).item())
+
+    def test_sts_load_legacy_and_partial_alignment_checkpoints(self):
+        import json
+        import tempfile
+        import warnings
+        from dataclasses import asdict
+        from pathlib import Path
+
+        from mlx.utils import tree_flatten
+
+        from mlx_audio.sts import load
+        from mlx_audio.sts.models.sam_audio import SAMAudio
+
+        config = _tiny_sam_audio_config()
+        weights = {
+            k: v
+            for k, v in tree_flatten(SAMAudio(config).parameters())
+            if not k.startswith("align_masked_video.")
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "config.json").write_text(json.dumps(asdict(config)))
+            checkpoint = str(path / "model.safetensors")
+            mx.save_safetensors(checkpoint, weights)
+            with self.assertNoLogs("mlx_audio.utils"), warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                load(path)
+                load(path, strict=True)
+
+            weights["align_masked_video.gate"] = mx.ones((1,))
+            mx.save_safetensors(checkpoint, weights)
+            with self.assertRaisesRegex(ValueError, r"align_masked_video\.conv_bias"):
+                load(path, strict=True)
 
     def test_align_masked_video_not_quantized(self):
         """Quantizing SAMAudio leaves align_masked_video parameters unquantized."""

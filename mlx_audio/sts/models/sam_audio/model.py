@@ -276,11 +276,22 @@ class SAMAudio(nn.Module):
         # Match weights to MLX parameter shapes, transposing where PyTorch and
         # MLX store equivalent tensors differently.
         mlx_params = dict(nn.utils.tree_flatten(self.parameters()))
+        weights = dict(weights)
+
+        # Older MLX checkpoints omitted the entire video alignment module.
+        # Only supply its no-op defaults for an otherwise complete checkpoint.
+        align_keys = {k for k in mlx_params if k.startswith("align_masked_video.")}
+        if mlx_params.keys() - weights.keys() == align_keys:
+            alignment = AlignModalities(None, self.config.transformer.dim)
+            alignment.set_dtype(weights["proj.bias"].dtype)
+            weights.update(
+                nn.utils.tree_flatten({"align_masked_video": alignment.parameters()})
+            )
 
         new_weights = []
         loaded_keys = set()
 
-        for key, value in weights:
+        for key, value in weights.items():
             if key not in mlx_params:
                 continue
 
