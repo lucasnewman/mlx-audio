@@ -468,6 +468,53 @@ class TestKittenTTSModel(unittest.TestCase):
         self.assertIsInstance(model, nn.Module)
         self.assertEqual(model.config.n_token, config["n_token"])
 
+    def test_generate_splits_expanded_number_at_word_boundaries(self):
+        from mlx_audio.tts.models.kitten_tts import Model, ModelConfig
+
+        model = Model(ModelConfig.from_dict(self._config()))
+        model.voices["voice"] = np.zeros((1, 256), dtype=np.float32)
+        model._phonemizer = MagicMock()
+        model._phonemizer.phonemize.side_effect = lambda texts: texts
+
+        with patch.object(Model, "__call__", return_value=mx.ones(32)) as synthesize:
+            results = list(
+                model.generate(
+                    "1" + "0" * 99,
+                    voice="voice",
+                    crossfade_ms=0,
+                    fade_out_ms=0,
+                    tail_silence_ms=0,
+                )
+            )
+
+        chunks = [call.args[0].tolist()[0] for call in synthesize.call_args_list]
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual([r.token_count for r in results], [len(c) for c in chunks])
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), model.context_length)
+            self.assertEqual((chunk[0], chunk[-1]), (0, 0))
+        # Putting one word separator back at each boundary restores every digit.
+        tokens = chunks[0][1:-1]
+        for chunk in chunks[1:]:
+            tokens.extend(model._text_cleaner(" ") + chunk[1:-1])
+        self.assertEqual(tokens, model._text_cleaner("one" + " zero" * 99))
+
+    def test_phoneme_chunks_keep_words_together_unless_one_exceeds_the_limit(self):
+        from mlx_audio.tts.models.kitten_tts.kitten_tts import TextCleaner
+
+        cleaner = TextCleaner()
+        # The tokenizer inserts a space before the syllabic mark within the word.
+        word = "bʌtn̩"
+        encoded = cleaner("bʌtn ̩")
+        self.assertEqual(
+            list(cleaner.token_chunks(f"a {word}", len(encoded))),
+            [cleaner("a"), encoded],
+        )
+        self.assertEqual(
+            list(cleaner.token_chunks("abcdefg", 3)),
+            [cleaner("abc"), cleaner("def"), cleaner("g")],
+        )
+
     def test_sanitize_alpha_names(self):
         from mlx_audio.tts.models.kitten_tts.kitten_tts import Model, ModelConfig
 

@@ -81,6 +81,18 @@ def test_pipeline_preserves_all_integer_groups(input_text, expected):
 @pytest.mark.parametrize(
     ("input_text", "expected"),
     [
+        ("1000000000000000007.50", "one quintillion seven"),
+        ("-1,000,000,000,000,000,007.99", "negative one quintillion seven"),
+        ("-0.75", "zero"),
+    ],
+)
+def test_pipeline_truncates_decimals_exactly(input_text, expected):
+    assert TextPreprocessor(replace_floats=False)(input_text) == expected
+
+
+@pytest.mark.parametrize(
+    ("input_text", "expected"),
+    [
         # Tens-multiple ordinals end in "-ieth", not "-yth": the general rule
         # used to append "th" to any word, turning "twenty" into "twentyth".
         ("the 20th century", "the twentieth century"),

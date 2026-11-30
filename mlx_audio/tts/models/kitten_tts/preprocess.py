@@ -752,9 +752,7 @@ def replace_numbers(text: str, replace_floats: bool = True) -> str:
             if "." in raw and replace_floats:
                 # Pass raw string so trailing zeros are preserved ("1.50" → "one point five zero")
                 return float_to_words(raw)
-            else:
-                value = int(float(raw)) if "." in raw else int(raw)
-                return number_to_words(value)
+            return number_to_words(int(raw.partition(".")[0]))
         except (ValueError, OverflowError):
             return m.group()
 
