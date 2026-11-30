@@ -52,8 +52,9 @@ for result in model.generate("skateboard.mp4", "skateboard wheels on concrete"):
     print(result.audio.shape, result.sample_rate)  # (samples,), 48000
 ```
 
-`--mux` writes a copy of the video with the generated soundtrack; the picture is
-copied, not re-encoded. `--start` and `--duration` pick a part of the video.
+`--start` and `--duration` select the interval for the generated WAV. With
+`--mux`, the output keeps the full video and plays that audio at the selected
+start time. Choose distinct paths for the input video, WAV and muxed output.
 
 ## Options
 
@@ -72,9 +73,10 @@ copied, not re-encoded. `--start` and `--duration` pick a part of the video.
 
 Every module was checked against the upstream PyTorch code on the real weights
 (relative error, float32): generator forward pass 6.5e-6, DAC decoder 2.1e-6, CLAP
-3e-6, SigLIP2 2.4e-6, Synchformer 1.2e-6. Frame sampling and resizing reproduce the
-upstream torchvision pipeline. With the same features and noise, the 8-bit model lands
-within 2 % of the PyTorch bf16 latents, and objective scores (audio-visual sync
+3e-6, SigLIP2 2.4e-6, Synchformer 1.2e-6. Frames are sampled on the video
+presentation timeline and resized using the upstream preprocessing settings.
+With the same features and noise, the 8-bit model lands within 2 % of the
+PyTorch bf16 latents, and objective scores (audio-visual sync
 DeSync, CLAP prompt match, Audiobox Aesthetics PQ) match PyTorch.
 
 `--fast` was chosen from a sampler study: 4 clips, 2 seeds each, scored with

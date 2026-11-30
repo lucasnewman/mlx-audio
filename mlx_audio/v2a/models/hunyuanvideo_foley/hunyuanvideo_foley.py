@@ -228,7 +228,7 @@ class Model(nn.Module):
     ) -> mx.array:
         """Audio latents [1, 128, seconds * 50] for one window of features."""
         g = self.generator
-        length = int(seconds * AUDIO_FRAME_RATE)
+        length = round(seconds * AUDIO_FRAME_RATE)
         noise = mx.random.normal(
             (1, g.cfg.audio_vae_latent_dim, length), key=mx.random.key(seed)
         )
@@ -270,6 +270,8 @@ class Model(nn.Module):
             raise ValueError("steps must be at least 1")
         if not 0.0 < cfg_until <= 1.0:
             raise ValueError("cfg_until must be in (0, 1]")
+        if start < 0:
+            raise ValueError("start must be nonnegative")
         video = str(Path(video).expanduser())
         total = duration if duration is not None else vid.duration(video) - start
         if total <= 0:

@@ -1,4 +1,4 @@
-"""Video frames for HunyuanVideo-Foley, sampled and preprocessed as upstream does.
+"""Sample video frames on their presentation timeline and preprocess them for Foley.
 
 SigLIP2 frames: 8 fps, resized to 512x512 (PIL bilinear). Synchformer frames:
 25 fps, resized so the short side is 224 (PIL bicubic) and centre-cropped with
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 
 import numpy as np
 
@@ -66,48 +67,81 @@ def duration(path: str) -> float:
     raise ValueError(f"cannot read the duration of {path}")
 
 
-def read_frames(path: str, start: float, length: float, workers: int = 6):
-    """One decode pass for both streams. Returns
-    (siglip [T8, 512, 512, 3], sync [T25, 224, 224, 3]) float32 arrays."""
+def _presentation_frames(path: str, start: Fraction):
+    """Yield each frame and its exclusive display end, relative to the video start."""
     import av
 
-    end = start + length
-    plans = {
-        "siglip": [start, 1.0 / SIGLIP_FPS, [], siglip_preprocess],
-        "sync": [start, 1.0 / SYNC_FPS, [], sync_preprocess],
-    }
-    with ThreadPoolExecutor(workers) as pool, av.open(path) as container:
-        stream = container.streams.video[0]
-        stream.thread_type = "AUTO"
-        if start > 0:
-            container.seek(
-                int(start / stream.time_base),
-                stream=stream,
-                backward=True,
-                any_frame=False,
-            )
-        for frame in container.decode(stream):
-            t = frame.time
-            if t is None or t < 0:
+    # Allow one second of preroll. Some demuxers still seek past the requested
+    # frame (e.g. unindexed MPEG-TS). Retry from the beginning in that case.
+    for seek in (start > 1, False):
+        with av.open(path) as container:
+            stream = container.streams.video[0]
+            stream.thread_type = "AUTO"
+            origin = stream.start_time
+            if seek and origin is not None:
+                try:
+                    container.seek(
+                        origin + int((start - 1) / stream.time_base), stream=stream
+                    )
+                except av.FFmpegError:
+                    continue
+
+            frames = (f for f in container.decode(stream) if f.pts is not None)
+            current = next(frames, None)
+            if current is None:
+                if seek:
+                    continue
+                return
+            t = current.pts * current.time_base
+            origin_time = t if origin is None else origin * stream.time_base
+            if seek and t > origin_time + start:
                 continue
-            if t >= end:
-                break
+
+            last_interval = None
+            for following in frames:
+                next_t = following.pts * following.time_base
+                if next_t > t:
+                    yield current, next_t - origin_time
+                    last_interval = next_t - t
+                current, t = following, next_t
+
+            # At EOF there is no following PTS to delimit the last frame.
+            end = t - origin_time
+            if stream.duration is not None and stream.duration * stream.time_base > end:
+                end = stream.duration * stream.time_base
+            elif getattr(current, "duration", 0):
+                end += current.duration * current.time_base
+            elif last_interval is not None:
+                end += last_interval
+            elif stream.guessed_rate:
+                end += 1 / stream.guessed_rate
+            yield current, end
+            return
+
+
+def read_frames(path: str, start: float, length: float, workers: int = 6):
+    """Return frames displayed at 8 and 25 Hz in the half-open video window."""
+    start = Fraction(str(start))
+    end = start + Fraction(str(length))
+    siglip, sync = [], []
+    plans = ((SIGLIP_FPS, siglip_preprocess, siglip), (SYNC_FPS, sync_preprocess, sync))
+    with ThreadPoolExecutor(workers) as pool:
+        for frame, frame_end in _presentation_frames(path, start):
+            elapsed = min(frame_end, end) - start
             rgb = None
-            for plan in plans.values():
-                future = None
-                while t >= plan[0] and plan[0] < end:
-                    if plan[0] >= start - 1e-6:
-                        if rgb is None:
-                            rgb = frame.to_ndarray(format="rgb24")
-                        if future is None:
-                            future = pool.submit(plan[3], rgb)
-                        plan[2].append(future)
-                    plan[0] += plan[1]
-        siglip = [f.result() for f in plans["siglip"][2]]
-        sync = [f.result() for f in plans["sync"][2]]
+            for fps, preprocess, samples in plans:
+                # Sample i falls at start + i/fps. Use integer counts so exact
+                # frame boundaries do not drift over a window.
+                count = math.ceil(elapsed * fps) - len(samples)
+                if count > 0:
+                    if rgb is None:
+                        rgb = frame.to_ndarray(format="rgb24")
+                    samples.extend([pool.submit(preprocess, rgb)] * count)
+            if frame_end >= end:
+                break
     if not siglip or not sync:
         raise ValueError("no video frames in the requested window")
-    return np.stack(siglip), np.stack(sync)
+    return np.stack([f.result() for f in siglip]), np.stack([f.result() for f in sync])
 
 
 def windows(seconds: float) -> list[tuple[float, float]]:

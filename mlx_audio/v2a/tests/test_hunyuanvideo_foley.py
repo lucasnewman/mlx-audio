@@ -1,9 +1,13 @@
 """Tests for HunyuanVideo-Foley (no weights needed)."""
 
 import importlib.util
+import math
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -147,10 +151,19 @@ class TestGenerator(unittest.TestCase):
         from mlx_audio.v2a.models.hunyuanvideo_foley.generator import Conv1d
 
         conv = Conv1d(4, 6, 3, padding=1)
-        x = mx.random.normal((1, 9, 4))
+        # Small dyadic values keep products and sums exactly representable on
+        # both CPU and Metal, so this checks the kernel layout on either device.
+        rng = np.random.default_rng(42)
+
+        def values(shape):
+            return mx.array(rng.integers(-4, 5, size=shape).astype(np.float32) / 8)
+
+        conv.weight = values(conv.weight.shape)
+        conv.bias = values(conv.bias.shape)
+        x = values((1, 9, 4))
         kernel = conv.weight.reshape(6, 3, 4)  # [out, k, in]
         ref = mx.conv1d(x, kernel, padding=1) + conv.bias
-        self.assertTrue(mx.allclose(conv(x), ref, atol=1e-5).item())
+        self.assertTrue(mx.array_equal(conv(x), ref).item())
 
     def test_conv1d_quantizes(self):
         from mlx_audio.v2a.models.hunyuanvideo_foley.generator import (
@@ -287,16 +300,21 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(args.mux, Path("out.mp4"))
 
 
-def _write_test_video(path, seconds=2.0, fps=25, size=(64, 48)):
+def _write_test_video(path, seconds=2.0, fps=25, size=(64, 48), pts=None):
     import av
 
     with av.open(str(path), "w") as out:
-        stream = out.add_stream("mpeg4", rate=fps)
+        codec = "mpeg2video" if path.suffix == ".ts" else "mpeg4"
+        stream = out.add_stream(codec, rate=fps)
         stream.width, stream.height = size
         stream.pix_fmt = "yuv420p"
-        for i in range(int(seconds * fps)):
+        if pts is None:
+            pts = range(int(seconds * fps))
+        for i, timestamp in enumerate(pts):
             img = np.full((size[1], size[0], 3), (i * 5) % 256, dtype=np.uint8)
             frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            frame.pts = timestamp
+            frame.time_base = Fraction(1, fps)
             for packet in stream.encode(frame):
                 out.mux(packet)
         for packet in stream.encode(None):
@@ -317,13 +335,10 @@ class TestVideoIO(unittest.TestCase):
             self.assertAlmostEqual(duration(str(src)), 2.0, places=1)
             siglip, sync = read_frames(str(src), 0.0, 2.0)
             self.assertEqual(siglip.shape, (16, 512, 512, 3))
-            # Frames are picked on an accumulated clock, as upstream does, so the
-            # last frame of a window can fall just past its end.
-            self.assertEqual(sync.shape[1:], (224, 224, 3))
-            self.assertIn(len(sync), (49, 50))
+            self.assertEqual(sync.shape, (50, 224, 224, 3))
             siglip, sync = read_frames(str(src), 1.0, 1.0)
             self.assertEqual(len(siglip), 8)
-            self.assertIn(len(sync), (24, 25))
+            self.assertEqual(len(sync), 25)
 
             tone = 0.1 * np.sin(np.arange(96000) / 48000 * 2 * np.pi * 440)
             mux(src, tone.astype(np.float32), 48000, dst)
@@ -331,6 +346,132 @@ class TestVideoIO(unittest.TestCase):
                 self.assertEqual(len(c.streams.video), 1)
                 self.assertEqual(len(c.streams.audio), 1)
                 self.assertEqual(c.streams.audio[0].sample_rate, 48000)
+
+            original = dst.read_bytes()
+            with self.assertRaises(ValueError):
+                mux(src, np.zeros((1024, 2)), 48000, dst)
+            self.assertEqual(dst.read_bytes(), original)
+
+    def test_input_and_output_aliases_are_rejected_before_writing(self):
+        from mlx_audio.v2a.generate import generate_audio, mux
+
+        with tempfile.TemporaryDirectory() as d:
+            src, wav = Path(d) / "in.mp4", Path(d) / "audio.wav"
+            original = b"source video"
+            src.write_bytes(original)
+            symlink, hardlink = Path(d) / "link.mp4", Path(d) / "hard.mp4"
+            symlink.symlink_to(src)
+            hardlink.hardlink_to(src)
+            model = Mock()
+            for alias in (src, symlink, hardlink):
+                with (
+                    self.subTest(alias=alias),
+                    self.assertRaisesRegex(ValueError, "different files"),
+                ):
+                    generate_audio(src, model, output_path=wav, mux_path=alias)
+                with self.assertRaisesRegex(ValueError, "different files"):
+                    mux(src, np.zeros(16), 48000, alias)
+            for audio, picture in ((src, None), (wav, wav)):
+                with self.assertRaisesRegex(ValueError, "different files"):
+                    generate_audio(src, model, output_path=audio, mux_path=picture)
+            model.generate.assert_not_called()
+            self.assertEqual(src.read_bytes(), original)
+            self.assertFalse(wav.exists())
+
+    def test_sampling_uses_presentation_intervals(self):
+        import av
+
+        from mlx_audio.v2a.models.hunyuanvideo_foley import video
+
+        with tempfile.TemporaryDirectory() as d:
+            # Nonzero stream origin, low frame rate, and variable frame durations.
+            cases = [
+                ("origin.ts", 25, range(36, 111), [(0, 2), (2.12, 0.64)]),
+                ("slow.mp4", 1, [0, 1], [(0, 2), (0.75, 1.25)]),
+                ("variable.mp4", 4, [0, 1, 6, 8], [(0, 2.25), (0.125, 1.5)]),
+            ]
+            for name, fps, pts, windows in cases:
+                src = Path(d) / name
+                _write_test_video(src, fps=fps, pts=pts)
+                with av.open(str(src)) as c:
+                    stream = c.streams.video[0]
+                    origin = stream.start_time * stream.time_base
+                    if name == "origin.ts":
+                        self.assertGreater(origin, 0)
+                    frames = list(c.decode(stream))
+                    times = [f.pts * f.time_base - origin for f in frames]
+                    colors = np.array(
+                        [f.to_ndarray(format="rgb24")[0, 0] for f in frames]
+                    )
+
+                def first_pixel(rgb):
+                    return rgb[0, 0].copy()
+
+                with (
+                    patch.object(video, "siglip_preprocess", first_pixel),
+                    patch.object(video, "sync_preprocess", first_pixel),
+                ):
+                    for start, length in windows:
+                        with self.subTest(name=name, start=start):
+                            siglip, sync = video.read_frames(str(src), start, length)
+                            for rate, actual in ((8, siglip), (25, sync)):
+                                sample_times = [
+                                    Fraction(str(start)) + Fraction(i, rate)
+                                    for i in range(
+                                        math.ceil(Fraction(str(length)) * rate)
+                                    )
+                                ]
+                                indices = (
+                                    np.searchsorted(times, sample_times, side="right")
+                                    - 1
+                                )
+                                np.testing.assert_array_equal(actual, colors[indices])
+
+    def test_mux_places_excerpt_on_full_video_timeline(self):
+        import av
+
+        from mlx_audio.v2a.generate import generate_audio
+
+        with tempfile.TemporaryDirectory() as d:
+            src, dst, wav = (
+                Path(d) / name for name in ("in.ts", "out.mp4", "foley.wav")
+            )
+            _write_test_video(src, pts=range(36, 111))
+            sr, start = 48000, 0.8
+            tone = (0.3 * np.sin(np.arange(sr) * 2 * np.pi * 440 / sr)).astype(
+                np.float32
+            )
+            model = Mock()
+            model.generate.return_value = [SimpleNamespace(audio=tone, sample_rate=sr)]
+            generate_audio(
+                src,
+                model,
+                output_path=wav,
+                mux_path=dst,
+                start=start,
+                duration=1,
+                verbose=False,
+            )
+
+            with av.open(str(wav)) as c:
+                self.assertEqual(sum(f.samples for f in c.decode(audio=0)), sr)
+            with av.open(str(dst)) as c:
+                picture = list(c.decode(video=0))
+                self.assertEqual(len(picture), 75)
+                self.assertEqual(picture[0].time, 0)
+                self.assertAlmostEqual(picture[-1].time, 74 / 25)
+            with av.open(str(dst)) as c:
+                audio = list(c.decode(audio=0))
+                decoded = np.concatenate([f.to_ndarray().ravel() for f in audio])
+                # AAC includes encoder priming. Measure the audible signal on
+                # the media timeline rather than the first packet's timestamp.
+                audible = np.flatnonzero(np.abs(decoded) > 0.1)
+                self.assertAlmostEqual(
+                    audio[0].time + audible[0] / sr, start, delta=0.002
+                )
+                self.assertAlmostEqual(
+                    audio[0].time + audible[-1] / sr, start + 1, delta=0.002
+                )
 
 
 if __name__ == "__main__":

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from fractions import Fraction
+from itertools import combinations
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Optional, Union
 
 import mlx.nn as nn
@@ -14,8 +17,38 @@ from mlx_audio.audio_io import write as audio_write
 from .utils import load_model
 
 
-def mux(video: Union[str, Path], audio: np.ndarray, sample_rate: int, output: Path):
-    """Write ``video``'s picture (copied, not re-encoded) with ``audio`` as AAC."""
+def _check_distinct_paths(*paths: Path | None) -> None:
+    resolved = [path.resolve() for path in paths if path is not None]
+    for a, b in combinations(resolved, 2):
+        if a == b or (a.exists() and b.exists() and a.samefile(b)):
+            raise ValueError(
+                f"Input and output paths must be different files: {a} and {b}"
+            )
+
+
+def mux(
+    video: Union[str, Path],
+    audio: np.ndarray,
+    sample_rate: int,
+    output: Path,
+    *,
+    start: float = 0.0,
+):
+    """Copy the full picture and place the AAC soundtrack at the video-relative start."""
+    video = Path(video).expanduser()
+    output = Path(output).expanduser().resolve()
+    _check_distinct_paths(video, output)
+    # Publish only after both streams are finalized. A failed encode leaves
+    # an existing destination intact.
+    with TemporaryDirectory(dir=output.parent) as tmp:
+        staged = Path(tmp) / output.name
+        _write_muxed_video(video, audio, sample_rate, staged, start)
+        staged.replace(output)
+
+
+def _write_muxed_video(
+    video: Path, audio: np.ndarray, sample_rate: int, output: Path, start: float
+):
     import av
 
     audio = np.ascontiguousarray(np.clip(audio, -1.0, 1.0), dtype=np.float32)
@@ -26,18 +59,28 @@ def mux(video: Union[str, Path], audio: np.ndarray, sample_rate: int, output: Pa
         else:  # PyAV < 14
             v_out = dst.add_stream(template=v_in)
         a_out = dst.add_stream("aac", rate=sample_rate, layout="mono")
+        # Rebase the copied picture to the same timeline used by --start.
+        origin = v_in.start_time
         for packet in src.demux(v_in):
-            if packet.dts is None:
+            if not packet.size:
                 continue
+            if packet.pts is not None:
+                if origin is None:
+                    origin = packet.pts
+                packet.pts -= origin
+            if packet.dts is not None and origin is not None:
+                packet.dts -= origin
             packet.stream = v_out
             dst.mux(packet)
+        offset = round(start * sample_rate)
         hop = 1024
         for i in range(0, len(audio), hop):
             frame = av.AudioFrame.from_ndarray(
                 audio[None, i : i + hop], format="flt", layout="mono"
             )
             frame.sample_rate = sample_rate
-            frame.pts = i
+            frame.time_base = Fraction(1, sample_rate)
+            frame.pts = offset + i
             for packet in a_out.encode(frame):
                 dst.mux(packet)
         for packet in a_out.encode(None):
@@ -55,10 +98,13 @@ def generate_audio(
 ) -> Path:
     """Generate audio for ``video``, write it to ``output_path`` and, if
     ``mux_path`` is given, also write the video with the new soundtrack."""
+    video = Path(video).expanduser()
+    destination = Path(output_path).expanduser()
+    mux_destination = Path(mux_path).expanduser() if mux_path is not None else None
+    _check_distinct_paths(video, destination, mux_destination)
     if isinstance(model, (str, Path)):
         model = load_model(model)
     result = next(iter(model.generate(str(video), prompt, verbose=verbose, **kwargs)))
-    destination = Path(output_path).expanduser()
     destination.parent.mkdir(parents=True, exist_ok=True)
     audio_write(destination, result.audio, result.sample_rate)
     if verbose:
@@ -67,10 +113,15 @@ def generate_audio(
             f"{result.processing_time_seconds:.1f} s, "
             f"peak {result.peak_memory_usage:.1f} GB)"
         )
-    if mux_path is not None:
-        mux_destination = Path(mux_path).expanduser()
+    if mux_destination is not None:
         mux_destination.parent.mkdir(parents=True, exist_ok=True)
-        mux(video, np.asarray(result.audio), result.sample_rate, mux_destination)
+        mux(
+            video,
+            np.asarray(result.audio),
+            result.sample_rate,
+            mux_destination,
+            start=kwargs.get("start", 0.0),
+        )
         if verbose:
             print(f"Saved: {mux_destination}")
     return destination
@@ -129,7 +180,7 @@ def configure_parser() -> argparse.ArgumentParser:
         "--mux",
         type=Path,
         default=None,
-        help="Also write the video with the generated soundtrack to this path",
+        help="Copy the full video with generated audio placed at --start",
     )
     parser.add_argument("--quiet", action="store_true", help="Print nothing")
     return parser
