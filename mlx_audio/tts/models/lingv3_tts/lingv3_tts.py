@@ -49,6 +49,10 @@ class AudioVAE(BaseAudioVAE):
 
 
 class Model(nn.Module):
+    # Resample the original reference independently for the VAE and CAMPPlus.
+    preserve_ref_audio_path = True
+    requires_ref_text = True
+
     def __init__(self, config):
         super().__init__()
         self.config = (

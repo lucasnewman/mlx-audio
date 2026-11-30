@@ -11,8 +11,10 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
 
+from mlx_audio.audio_io import write as audio_write
 from mlx_audio.dsp import compute_fbank_kaldi
 from mlx_audio.stt.tests.test_ming_v3_asr import tiny_text_config
+from mlx_audio.tts.generate import generate_audio
 from mlx_audio.tts.models.bailingmm.bailingmm import AudioVAE as SharedAudioVAE
 from mlx_audio.tts.models.bailingmm.bailingmm import Decoder, DiT
 from mlx_audio.tts.models.lingv3_tts import Model
@@ -315,6 +317,30 @@ class TestMingTinySeed(unittest.TestCase):
         for output, reference in zip(outputs[1:], model.audio.references[1:]):
             np.testing.assert_array_equal(outputs[0], output)
             np.testing.assert_array_equal(model.audio.references[0], reference)
+
+    def test_cli_transcribes_and_passes_original_reference_for_cloning(self):
+        model = self.make_model()
+        model.audio.sample_rate = 44100
+        model._speaker_encoder = MagicMock(return_value=mx.zeros((1, 192)))
+        stt = MagicMock()
+        stt.generate.return_value = SimpleNamespace(text="Hello")
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "reference.wav")
+            audio_write(path, np.zeros(1600, dtype=np.int16), 16000)
+            self.assertTrue(
+                generate_audio(
+                    "Hi",
+                    model=model,
+                    ref_audio=path,
+                    stt_model=stt,
+                    ddpm_steps=1,
+                    output_path=directory,
+                    verbose=False,
+                )
+            )
+        stt.generate.assert_called_once_with(path)
+        model._speaker_encoder.assert_called_once_with(path, 44100)
+        self.assertEqual(len(model.audio.references), 1)
 
     def test_supplied_embedding_preserves_seeded_reference_and_flow_draws(self):
         model = self.make_model()
