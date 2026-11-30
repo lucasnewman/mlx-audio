@@ -61,7 +61,7 @@ from mlx_audio.server_inference import (
 )
 from mlx_audio.stt.streaming import StreamingSession
 from mlx_audio.tts.continuous import TTSBatchItem, TTSBatchOptions
-from mlx_audio.utils import load_model, resample_audio
+from mlx_audio.utils import load_model, promote_bfloat16_audio, resample_audio
 
 
 def sanitize_for_json(obj: Any) -> Any:
@@ -766,7 +766,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
                             result.sample_rate,
                         )
                 else:
-                    audio_chunks.append(result.audio)
+                    audio_chunks.append(promote_bfloat16_audio(result.audio))
                     if sample_rate is None:
                         sample_rate = result.sample_rate
 
@@ -846,7 +846,9 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             request = requests[sequence_idx]
             if request.cancel_event.is_set():
                 continue
-            audio_chunks_by_sequence[sequence_idx].append(result.audio)
+            audio_chunks_by_sequence[sequence_idx].append(
+                promote_bfloat16_audio(result.audio)
+            )
             sample_rates[sequence_idx] = result.sample_rate
 
         for sequence_idx, request in enumerate(requests):
