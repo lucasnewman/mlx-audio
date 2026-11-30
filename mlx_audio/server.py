@@ -711,14 +711,17 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
                     detail=f"Reference audio file not found: {ref_audio}",
                 )
 
-            from mlx_audio.tts.generate import load_audio
-
-            normalize = hasattr(model, "model_type") and model.model_type == "spark"
-            ref_audio = load_audio(
-                ref_audio,
-                sample_rate=model.sample_rate,
-                volume_normalize=normalize,
+            from mlx_audio.tts.generate import (
+                _model_preserves_ref_audio_paths,
+                load_audio,
             )
+
+            if not _model_preserves_ref_audio_paths(model):
+                ref_audio = load_audio(
+                    ref_audio,
+                    sample_rate=model.sample_rate,
+                    volume_normalize=getattr(model, "model_type", None) == "spark",
+                )
 
         audio_chunks = []
         sample_rate = None

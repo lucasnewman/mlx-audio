@@ -1504,6 +1504,27 @@ def _tts_inference_request(model, **fields):
     return request
 
 
+@pytest.mark.parametrize("preserve_path", [True, False])
+def test_serial_tts_reference_preprocessing(tmp_path, preserve_path):
+    from mlx_audio.server import TTSExecutionAdapter
+
+    path = str(tmp_path / "reference.wav")
+    audio_write(path, np.zeros(1600, dtype=np.int16), 16000)
+    model = SimpleNamespace(
+        generate=MagicMock(wraps=sync_mock_audio_stream_generator),
+        sample_rate=44100,
+        preserve_ref_audio_path=preserve_path,
+    )
+    request = _tts_inference_request(model, ref_audio=path, response_format="wav")
+    TTSExecutionAdapter().run_serial(request)
+    reference = model.generate.call_args.kwargs["ref_audio"]
+    if preserve_path:
+        assert reference == path
+    else:
+        assert isinstance(reference, mx.array)
+        assert reference.shape == (4410,)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_tts_speech_seed_repeats_audio(client, mock_model_provider, stream):
     def generate(input_text, **kwargs):
