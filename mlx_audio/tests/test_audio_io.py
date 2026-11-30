@@ -1190,6 +1190,15 @@ class TestAudioIOWriteDtypes:
             actual, np.array([16384, -16384, 32767, -32768], dtype=np.int16)
         )
 
+    @pytest.mark.parametrize(
+        "samples",
+        [[16384, 0, -16384, -32768], [(16384, -16384), (32767, -32768)]],
+    )
+    def test_write_python_integer_samples(self, samples):
+        buffer = io.BytesIO()
+        write(buffer, samples, 16000, format="pcm")
+        assert buffer.getvalue() == np.asarray(samples, dtype=np.int16).tobytes()
+
     def test_write_mlx_bfloat16(self, tmp_path):
         """MLX bfloat16 has no NumPy dtype; write must not raise."""
         import mlx.core as mx

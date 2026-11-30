@@ -572,6 +572,13 @@ def _get_lid_utils():
     return _lid_utils
 
 
+def promote_bfloat16_audio(audio):
+    """Convert MLX bfloat16 samples to float32 for NumPy consumers."""
+    if isinstance(audio, mx.array) and audio.dtype == mx.bfloat16:
+        return audio.astype(mx.float32)
+    return audio
+
+
 def audio_volume_normalize(audio, coeff: float = 0.2):
     """Normalize the volume of an audio signal.
 

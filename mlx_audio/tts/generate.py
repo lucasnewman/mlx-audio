@@ -11,7 +11,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
 from mlx_audio.audio_io import write as audio_write
-from mlx_audio.utils import load_audio
+from mlx_audio.utils import load_audio, promote_bfloat16_audio
 
 from .audio_player import AudioPlayer
 from .utils import load_model
@@ -387,6 +387,7 @@ def generate_audio(
             audio = result.audio
             if audio.size == 0:
                 continue
+            audio = promote_bfloat16_audio(audio)
             has_audio = True
 
             if play:
@@ -405,8 +406,6 @@ def generate_audio(
                 audio_list.append(audio)
             elif not stream:
                 file_name = f"{file_prefix}_{i:03d}.{audio_format}"
-                if getattr(audio, "dtype", None) == mx.bfloat16:
-                    audio = audio.astype(mx.float32)
                 audio_write(
                     file_name,
                     np.array(audio),

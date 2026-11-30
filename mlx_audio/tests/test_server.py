@@ -1773,6 +1773,29 @@ class _BatchTTSModel:
             yield result
 
 
+def test_tts_run_batch_joins_bfloat16_chunks():
+    from mlx_audio.server import TTSExecutionAdapter
+
+    def batch_generate(texts):
+        for level in (0.25, 0.5):
+            for idx in range(len(texts)):
+                audio = mx.full((8,), level if idx == 0 else -level, dtype=mx.bfloat16)
+                yield SimpleNamespace(audio=audio, sample_rate=16000, sequence_idx=idx)
+
+    model = SimpleNamespace(batch_generate=batch_generate)
+    requests = [_tts_inference_request(model, response_format="pcm") for _ in range(2)]
+    TTSExecutionAdapter().run_batch(requests)
+
+    for request, sign in zip(requests, (1, -1)):
+        chunk = request.result_queue.get_nowait()
+        assert chunk.kind == "data"
+        np.testing.assert_array_equal(
+            np.frombuffer(chunk.payload, dtype=np.int16),
+            sign * np.repeat([8191, 16383], 8),
+        )
+        assert request.result_queue.get_nowait().kind == "done"
+
+
 def test_tts_run_batch_uses_generate_config():
     from mlx_audio.server import TTSExecutionAdapter
 

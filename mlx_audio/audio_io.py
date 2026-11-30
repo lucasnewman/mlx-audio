@@ -664,8 +664,9 @@ def write(
 
     Args:
         file: Path to the output file or a BytesIO object.
-        data: Audio data as numpy array. Shape can be (samples,) for mono
-              or (samples, channels) for multi-channel.
+        data: Mono samples or (samples, channels) audio. Integer arrays use
+              their dtype's full PCM range. Python integer lists and tuples
+              contain signed 16-bit PCM sample values.
         samplerate: Sample rate in Hz.
         format: Output format. Supports 'wav', 'flac', 'mp3', 'ogg', 'opus', 'vorbis', 'webm'.
                 If None, inferred from file extension.
@@ -687,11 +688,15 @@ def write(
 
     # Ensure data is numpy array (handle MLX arrays and other array-like types)
     if not isinstance(data, np.ndarray):
+        python_sequence = isinstance(data, (list, tuple, range))
         try:
             data = np.asarray(data)
         except (TypeError, ValueError):
             # Dtypes NumPy lacks, like MLX bfloat16, convert through Python.
             data = np.array(data.tolist())
+        if python_sequence and np.issubdtype(data.dtype, np.integer):
+            # NumPy's inferred integer width does not describe the PCM format.
+            data = data.astype(np.int16, copy=False)
 
     # Convert to int16 for encoding
     if data.dtype in (np.float32, np.float64):
