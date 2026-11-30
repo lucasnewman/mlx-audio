@@ -242,6 +242,7 @@ class TestSAMAudioModel(unittest.TestCase):
         self.assertIsNotNone(self.model.text_encoder)
         self.assertIsNotNone(self.model.transformer)
         self.assertIsNotNone(self.model.proj)
+        self.assertIsNotNone(self.model.align_masked_video)
         self.assertIsNotNone(self.model.memory_proj)
 
     def test_model_sample_rate(self):
@@ -250,15 +251,22 @@ class TestSAMAudioModel(unittest.TestCase):
 
     def test_sanitize_weights(self):
         """Test SAMAudio sanitize method."""
-        # Create mock weights with keys that should be filtered
-        # The sanitize method removes: text_encoder., span_predictor., visual_ranker.,
-        # text_ranker., vision_encoder., align_masked_video., and keys with wm_rates
+        # Create mock weights with keys that should be filtered.
+        # sanitize() removes text_encoder., span_predictor., visual_ranker.,
+        # text_ranker., vision_encoder., align_masked_video.conv.weight, and
+        # keys with wm_rates.
+        dim = self.config.transformer.dim
         weights = {
             "transformer.layers.0.weight": mx.zeros((10, 10)),
             "text_encoder.some_param": mx.zeros((10,)),  # Should be removed
             "span_predictor.weight": mx.zeros((10,)),  # Should be removed
             "some.wm_rates.param": mx.zeros((10,)),  # Should be removed
             "audio_codec.encoder.weight": mx.zeros((10, 10)),
+            "align_masked_video.conv.weight": mx.zeros((dim, 16, 1)),  # Unused
+            "align_masked_video.conv.bias": mx.ones((dim,)),
+            "align_masked_video.layer_norm.weight": mx.ones((dim,)),
+            "align_masked_video.layer_norm.bias": mx.zeros((dim,)),
+            "align_masked_video.gate": mx.array([-0.1665]),
         }
 
         sanitized = self.model.sanitize(weights)
@@ -267,9 +275,19 @@ class TestSAMAudioModel(unittest.TestCase):
         self.assertNotIn("text_encoder.some_param", sanitized)
         self.assertNotIn("span_predictor.weight", sanitized)
         self.assertNotIn("some.wm_rates.param", sanitized)
-        # Other weights should remain
+        self.assertNotIn("align_masked_video.conv.weight", sanitized)
+        self.assertNotIn("align_masked_video.conv.bias", sanitized)
+        # Other weights and zero-video alignment params should remain
         self.assertIn("transformer.layers.0.weight", sanitized)
         self.assertIn("audio_codec.encoder.weight", sanitized)
+        self.assertIn("align_masked_video.conv_bias", sanitized)
+        self.assertIn("align_masked_video.layer_norm.weight", sanitized)
+        self.assertIn("align_masked_video.layer_norm.bias", sanitized)
+        self.assertIn("align_masked_video.gate", sanitized)
+
+        # Sanitize should be idempotent on already-converted MLX keys
+        resanitized = self.model.sanitize(sanitized)
+        self.assertEqual(set(resanitized.keys()), set(sanitized.keys()))
 
     def test_get_audio_features_shape(self):
         """Test _get_audio_features output shape."""
@@ -395,3 +413,289 @@ class TestODEStepFunctions(unittest.TestCase):
         mx.eval(result)
 
         self.assertEqual(result.shape, noisy_audio.shape)
+
+
+class TestAlignMaskedVideo(unittest.TestCase):
+    """Tests for zero-video align_masked_video parity and backward compatibility."""
+
+    def test_align_zeros_matches_full_align_modalities(self):
+        """align_zeros() matches full AlignModalities(anchor, zeros) across dtypes."""
+        from mlx_audio.sts.models.sam_audio.align import AlignModalities
+
+        vision_dim = 16
+        dim = 32
+        batch_size, seq_len = 2, 5
+
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            mx.random.seed(0)
+            conv_weight = mx.random.normal((dim, 1, vision_dim)).astype(dtype)
+            conv_bias = mx.random.normal((dim,)).astype(dtype)
+            ln_weight = (mx.ones((dim,)) + 0.1 * mx.random.normal((dim,))).astype(dtype)
+            ln_bias = mx.random.normal((dim,)).astype(dtype)
+            gate = mx.array([-0.1665], dtype=dtype)
+            anchor = mx.random.normal((batch_size, seq_len, dim)).astype(dtype)
+
+            full_align = AlignModalities(vision_dim, dim)
+            full_align.conv_weight = conv_weight
+            full_align.conv_bias = conv_bias
+            full_align.layer_norm.weight = ln_weight
+            full_align.layer_norm.bias = ln_bias
+            full_align.gate = gate
+
+            zero_align = AlignModalities(None, dim)
+            zero_align.conv_bias = conv_bias
+            zero_align.layer_norm.weight = ln_weight
+            zero_align.layer_norm.bias = ln_bias
+            zero_align.gate = gate
+
+            ref = full_align(
+                anchor, mx.zeros((batch_size, vision_dim, seq_len), dtype=dtype)
+            )
+            out = zero_align.align_zeros(anchor)
+            mx.eval(ref, out)
+
+            self.assertEqual(out.dtype, dtype)
+            self.assertTrue(mx.allclose(out, ref, atol=1e-6, rtol=1e-6).item())
+
+    def test_align_without_in_channels_semantics(self):
+        """Test AlignModalities(None, dim) for None vs tensor target."""
+        from mlx_audio.sts.models.sam_audio.align import AlignModalities
+
+        align = AlignModalities(None, 32)
+        anchor = mx.ones((1, 4, 32))
+        self.assertTrue(mx.array_equal(align(anchor, None), anchor).item())
+        with self.assertRaises(ValueError):
+            align(anchor, mx.zeros((1, 16, 4)))
+
+    def test_align_inputs_matches_full_align_and_runs_before_anchors(self):
+        """SAMAudio.align_inputs applies align_masked_video before embed_anchors."""
+        from mlx.utils import tree_flatten
+
+        from mlx_audio.sts.models.sam_audio.align import AlignModalities
+        from mlx_audio.sts.models.sam_audio.model import SAMAudio
+
+        config = _tiny_sam_audio_config()
+        dim = config.transformer.dim
+        channels = 2 * config.audio_codec.codebook_dim
+        vision_dim = 16
+        batch_size, seq_len = 2, 4
+
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            mx.random.seed(1)
+            model = SAMAudio(config)
+            model.eval()
+
+            # Build full checkpoint in target dtype with upstream-style align keys
+            base_weights = {
+                k: v.astype(dtype) if mx.issubdtype(v.dtype, mx.floating) else v
+                for k, v in tree_flatten(model.parameters())
+                if not k.startswith("align_masked_video.")
+            }
+            conv_weight = mx.random.normal((dim, vision_dim, 1)).astype(dtype)
+            conv_bias = mx.random.normal((dim,)).astype(dtype)
+            ln_weight = (mx.ones((dim,)) + 0.1 * mx.random.normal((dim,))).astype(dtype)
+            ln_bias = mx.random.normal((dim,)).astype(dtype)
+            gate = mx.array([-0.1665], dtype=dtype)
+
+            upstream_weights = {
+                **base_weights,
+                "align_masked_video.conv.weight": conv_weight,
+                "align_masked_video.conv.bias": conv_bias,
+                "align_masked_video.layer_norm.weight": ln_weight,
+                "align_masked_video.layer_norm.bias": ln_bias,
+                "align_masked_video.gate": gate,
+            }
+            sanitized = model.sanitize(upstream_weights)
+            model.load_weights(list(sanitized.items()), strict=True)
+
+            # Set non-zero anchor gate so embed_anchors actually contributes
+            model.embed_anchors.gate = mx.array([0.25], dtype=dtype)
+
+            noisy_audio = mx.random.normal((batch_size, seq_len, channels)).astype(
+                dtype
+            )
+            audio_features = mx.random.normal((batch_size, seq_len, channels)).astype(
+                dtype
+            )
+            anchor_ids = mx.array([[0, 1, 2], [2, 0, 1]], dtype=mx.int32)
+            anchor_alignment = mx.array([[0, 1, 2, 1], [1, 0, 2, 0]], dtype=mx.int32)
+
+            # Reference using full AlignModalities with zero video features
+            full_align = AlignModalities(vision_dim, dim)
+            full_align.conv_weight = mx.transpose(conv_weight, (0, 2, 1))
+            full_align.conv_bias = conv_bias
+            full_align.layer_norm.weight = ln_weight
+            full_align.layer_norm.bias = ln_bias
+            full_align.gate = gate
+
+            x = mx.concatenate(
+                [noisy_audio, mx.zeros_like(audio_features), audio_features],
+                axis=2,
+            )
+            projected = model.proj(x)
+            ref_before_anchors = full_align(
+                projected, mx.zeros((batch_size, vision_dim, seq_len), dtype=dtype)
+            )
+            ref = model.embed_anchors(ref_before_anchors, anchor_ids, anchor_alignment)
+
+            # Verify align_masked_video runs before embed_anchors
+            seen_by_anchors = []
+            orig_embed_anchors = model.embed_anchors
+
+            def spy_embed_anchors(
+                inp,
+                ids=None,
+                alignment=None,
+                *,
+                seen=seen_by_anchors,
+                orig=orig_embed_anchors,
+            ):
+                seen.append(inp)
+                return orig(inp, ids, alignment)
+
+            with patch.object(model, "embed_anchors", side_effect=spy_embed_anchors):
+                out = model.align_inputs(
+                    noisy_audio,
+                    audio_features,
+                    anchor_ids=anchor_ids,
+                    anchor_alignment=anchor_alignment,
+                )
+
+            mx.eval(ref_before_anchors, ref, out, seen_by_anchors[0])
+            self.assertEqual(out.dtype, dtype)
+            self.assertTrue(
+                mx.allclose(
+                    seen_by_anchors[0], ref_before_anchors, atol=1e-6, rtol=1e-6
+                ).item()
+            )
+            self.assertTrue(mx.allclose(out, ref, atol=1e-6, rtol=1e-6).item())
+            # Confirm the zero-video bias is genuinely non-zero
+            self.assertFalse(
+                mx.allclose(seen_by_anchors[0], projected, atol=1e-3, rtol=1e-3).item()
+            )
+
+    def test_backward_compatible_without_align_masked_video_weights(self):
+        """Legacy checkpoints without align_masked_video load as an exact no-op."""
+        from mlx.utils import tree_flatten
+
+        from mlx_audio.sts.models.sam_audio.model import SAMAudio
+
+        config = _tiny_sam_audio_config()
+        channels = 2 * config.audio_codec.codebook_dim
+        batch_size, seq_len = 1, 4
+
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            mx.random.seed(2)
+            model = SAMAudio(config)
+            model.eval()
+
+            legacy_weights = {
+                k: v.astype(dtype) if mx.issubdtype(v.dtype, mx.floating) else v
+                for k, v in tree_flatten(model.parameters())
+                if not k.startswith("align_masked_video.")
+            }
+
+            # Reloading a legacy checkpoint must also clear a previously learned bias.
+            model.align_masked_video.gate = mx.ones((1,))
+            model.align_masked_video.layer_norm.bias = mx.ones(
+                (config.transformer.dim,)
+            )
+            model.load_weights(list(legacy_weights.items()), strict=True)
+
+            noisy_audio = mx.random.normal((batch_size, seq_len, channels)).astype(
+                dtype
+            )
+            audio_features = mx.random.normal((batch_size, seq_len, channels)).astype(
+                dtype
+            )
+
+            out = model.align_inputs(noisy_audio, audio_features)
+            x = mx.concatenate(
+                [noisy_audio, mx.zeros_like(audio_features), audio_features],
+                axis=2,
+            )
+            expected = model.proj(x)
+            mx.eval(out, expected)
+
+            self.assertEqual(out.dtype, expected.dtype)
+            self.assertTrue(mx.array_equal(out, expected).item())
+
+    def test_sts_load_legacy_and_partial_alignment_checkpoints(self):
+        import json
+        import tempfile
+        import warnings
+        from dataclasses import asdict
+        from pathlib import Path
+
+        from mlx.utils import tree_flatten
+
+        from mlx_audio.sts import load
+        from mlx_audio.sts.models.sam_audio import SAMAudio
+
+        config = _tiny_sam_audio_config()
+        weights = {
+            k: v
+            for k, v in tree_flatten(SAMAudio(config).parameters())
+            if not k.startswith("align_masked_video.")
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "config.json").write_text(json.dumps(asdict(config)))
+            checkpoint = str(path / "model.safetensors")
+            mx.save_safetensors(checkpoint, weights)
+            with self.assertNoLogs("mlx_audio.utils"), warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                load(path)
+                load(path, strict=True)
+
+            weights["align_masked_video.gate"] = mx.ones((1,))
+            mx.save_safetensors(checkpoint, weights)
+            with self.assertRaisesRegex(ValueError, r"align_masked_video\.conv_bias"):
+                load(path, strict=True)
+
+    def test_align_masked_video_not_quantized(self):
+        """Quantizing SAMAudio leaves align_masked_video parameters unquantized."""
+        from mlx.utils import tree_flatten
+
+        from mlx_audio.convert import build_quant_predicate
+        from mlx_audio.lm.convert import quantize_model
+        from mlx_audio.sts.models.sam_audio.config import (
+            SAMAudioConfig,
+            T5EncoderConfig,
+            TransformerConfig,
+        )
+        from mlx_audio.sts.models.sam_audio.model import SAMAudio
+
+        codebook_dim = 8
+        config = SAMAudioConfig(
+            in_channels=6 * codebook_dim,
+            audio_codec=_tiny_dacvae_config(),
+            text_encoder=T5EncoderConfig(name="tiny-t5", dim=64, max_length=8),
+            transformer=TransformerConfig(
+                dim=64,
+                n_heads=4,
+                n_layers=1,
+                context_dim=64,
+                out_channels=2 * codebook_dim,
+                frequency_embedding_dim=16,
+                multiple_of=64,
+                max_positions=64,
+            ),
+            anchor_embedding_dim=64,
+        )
+        model = SAMAudio(config)
+        model.align_masked_video.conv_bias = mx.ones((64,))
+        model.align_masked_video.gate = mx.array([-0.1665])
+
+        predicate = build_quant_predicate(model)
+        quantize_model(model, {}, group_size=64, bits=4, quant_predicate=predicate)
+
+        params = dict(tree_flatten(model.parameters()))
+        self.assertIn("align_masked_video.conv_bias", params)
+        self.assertIn("align_masked_video.gate", params)
+        self.assertIn("align_masked_video.layer_norm.weight", params)
+        self.assertIn("align_masked_video.layer_norm.bias", params)
+        self.assertNotIn("align_masked_video.scales", params)
+        self.assertNotIn("align_masked_video.layer_norm.scales", params)
+        self.assertEqual(params["align_masked_video.conv_bias"].dtype, mx.float32)
+        self.assertEqual(params["align_masked_video.gate"].dtype, mx.float32)

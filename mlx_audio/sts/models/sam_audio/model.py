@@ -16,7 +16,7 @@ from tqdm import tqdm
 from mlx_audio.codec.models.dacvae import DACVAE
 from mlx_audio.utils import get_model_path
 
-from .align import EmbedAnchors
+from .align import AlignModalities, EmbedAnchors
 from .config import SAMAudioConfig
 from .processor import Batch, SAMAudioProcessor
 from .text_encoder import T5TextEncoder
@@ -140,6 +140,13 @@ class SAMAudio(nn.Module):
         # Input projection
         self.proj = nn.Linear(config.in_channels, config.transformer.dim)
 
+        # Video modality alignment (applied with zero video features in text-only
+        # mode, matching upstream where align_masked_video still runs without video)
+        self.align_masked_video = AlignModalities(
+            in_channels=None,
+            out_channels=config.transformer.dim,
+        )
+
         # Anchor embeddings for temporal prompts
         self.embed_anchors = EmbedAnchors(
             config.num_anchors,
@@ -217,6 +224,11 @@ class SAMAudio(nn.Module):
         """
         import re
 
+        align_weights_to_remove = {
+            "align_masked_video.conv.weight",
+            "align_masked_video.conv_weight",
+        }
+
         # Keys to remove
         keys_to_remove = {
             k
@@ -228,9 +240,9 @@ class SAMAudio(nn.Module):
                     "visual_ranker.",
                     "text_ranker.",
                     "vision_encoder.",
-                    "align_masked_video.",
                 )
             )
+            or k in align_weights_to_remove
             or "wm_rates" in k
         }
 
@@ -264,11 +276,22 @@ class SAMAudio(nn.Module):
         # Match weights to MLX parameter shapes, transposing where PyTorch and
         # MLX store equivalent tensors differently.
         mlx_params = dict(nn.utils.tree_flatten(self.parameters()))
+        weights = dict(weights)
+
+        # Older MLX checkpoints omitted the entire video alignment module.
+        # Only supply its no-op defaults for an otherwise complete checkpoint.
+        align_keys = {k for k in mlx_params if k.startswith("align_masked_video.")}
+        if mlx_params.keys() - weights.keys() == align_keys:
+            alignment = AlignModalities(None, self.config.transformer.dim)
+            alignment.set_dtype(weights["proj.bias"].dtype)
+            weights.update(
+                nn.utils.tree_flatten({"align_masked_video": alignment.parameters()})
+            )
 
         new_weights = []
         loaded_keys = set()
 
-        for key, value in weights:
+        for key, value in weights.items():
             if key not in mlx_params:
                 continue
 
@@ -350,8 +373,11 @@ class SAMAudio(nn.Module):
         # Project to transformer dimension
         projected = self.proj(x)
 
+        # Apply zero-video modality alignment before anchors (matches upstream)
+        aligned = self.align_masked_video.align_zeros(projected)
+
         # Apply anchor embeddings if provided
-        aligned = self.embed_anchors(projected, anchor_ids, anchor_alignment)
+        aligned = self.embed_anchors(aligned, anchor_ids, anchor_alignment)
 
         return aligned
 
@@ -1370,6 +1396,10 @@ def _convert_weight_name(name: str) -> str:
         result = result.replace(
             "audio_codec.quantizer.out_proj.", "audio_codec.quantizer_out_proj."
         )
+
+    # === ALIGN MASKED VIDEO MAPPING ===
+    if result == "align_masked_video.conv.bias":
+        return "align_masked_video.conv_bias"
 
     return result
 
