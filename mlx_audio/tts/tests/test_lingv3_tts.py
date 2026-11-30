@@ -1,5 +1,4 @@
 import json
-import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -512,28 +511,13 @@ class TestMingTinyPosterior(unittest.TestCase):
         )
 
 
-def _broadband(length):
+def _broadband_pcm16(length):
     n = np.arange(length, dtype=np.int64)
-    return (((20077 * n + 12345) % 65536 - 32768) // 2 / 32768).astype(np.float32)
-
-
-def _write_float_wav(path, samples, sample_rate):
-    # IEEE-float WAV (format tag 3): miniaudio reads the float32 samples back
-    # unquantized, while audio_write would clip them to int16.
-    data = np.asarray(samples, dtype="<f4").tobytes()
-    header = (
-        b"RIFF"
-        + struct.pack("<I", 36 + len(data))
-        + b"WAVEfmt "
-        + struct.pack("<IHHIIHH", 16, 3, 1, sample_rate, sample_rate * 4, 4, 32)
-        + b"data"
-        + struct.pack("<I", len(data))
-    )
-    Path(path).write_bytes(header + data)
+    return (((20077 * n + 12345) % 65536 - 32768) // 2).astype(np.int16)
 
 
 # torchaudio.functional.resample default (sinc_interp_hann) slices of
-# _broadband, generated with torchaudio 2.11.1.
+# _broadband_pcm16 normalized by 32768, generated with torchaudio 2.11.1.
 _TORCHAUDIO = {
     (44100, 16000): {
         0: [-0.082759038, -0.017633196, -0.1743595, 0.0754463]
@@ -565,7 +549,7 @@ class TestMingTinyReferenceResampling(unittest.TestCase):
     def test_reference_waveform_file_resamples_like_torchaudio(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "reference.wav"
-            _write_float_wav(path, _broadband(24000), 24000)
+            audio_write(path, _broadband_pcm16(24000), 24000)
             stub = SimpleNamespace(sample_rate=44100)
             waveform = np.array(Model._reference_waveform(stub, path))
         self.assertEqual(waveform.shape, (44100,))
@@ -584,13 +568,14 @@ class TestMingTinyReferenceResampling(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "reference.wav"
-            _write_float_wav(path, _broadband(44100), 44100)
+            samples = _broadband_pcm16(44100)
+            audio_write(path, samples, 44100)
             with patch(
                 "mlx_audio.tts.models.lingv3_tts.speaker.compute_fbank_kaldi",
                 new=recording_fbank,
             ):
                 encoder(path)
-                encoder(_broadband(44100), 44100)
+                encoder(samples.astype(np.float32) / 32768, 44100)
         self.assertEqual(len(recorded), 2)
         for waveform in recorded:
             self.assertEqual(waveform.shape, (16000,))
