@@ -89,6 +89,30 @@ class TextCleaner:
                 pass
         return indexes
 
+    def token_chunks(self, phonemes: str, max_tokens: int) -> Iterable[List[int]]:
+        """Pack phonemizer words into chunks that fit between the boundary tokens."""
+        if max_tokens < 1:
+            raise ValueError("KittenTTS needs room for at least one phoneme token")
+
+        space = self.word_index_dictionary[" "]
+        chunk = None
+        for word in phonemes.split():
+            tokens = self(" ".join(basic_english_tokenize(word)))
+            if chunk is not None:
+                if len(chunk) + 1 + len(tokens) <= max_tokens:
+                    chunk.append(space)
+                    chunk.extend(tokens)
+                    continue
+                yield chunk
+
+            # A single unbroken word can exceed the whole context.
+            start = 0
+            while len(tokens) - start > max_tokens:
+                yield tokens[start : start + max_tokens]
+                start += max_tokens
+            chunk = tokens[start:]
+        yield chunk or []
+
 
 @dataclass
 class ModelConfig(BaseModelArgs):
@@ -430,9 +454,9 @@ class Model(nn.Module):
         voices = np.load(path)
         self.voices = {k: voices[k].astype(np.float32) for k in voices.files}
 
-    def _prepare_inputs(
-        self, text: str, voice: str, speed: float, clean_text: bool
-    ) -> tuple[mx.array, mx.array, float]:
+    def _iter_inputs(
+        self, chunks: Iterable[str], voice: str, speed: float, clean_text: bool
+    ) -> Iterable[tuple[mx.array, mx.array, float]]:
         if voice in self.voice_aliases:
             voice = self.voice_aliases[voice]
 
@@ -444,22 +468,18 @@ class Model(nn.Module):
         if voice in self.speed_priors:
             speed = speed * self.speed_priors[voice]
 
-        if clean_text:
-            text = self._preprocessor(text)
-
         phonemizer = self._get_phonemizer()
-        phonemes_list = phonemizer.phonemize([text])
-        phonemes = basic_english_tokenize(phonemes_list[0])
-        phonemes = " ".join(phonemes)
-        tokens = self._text_cleaner(phonemes)
-        tokens.insert(0, 0)
-        tokens.append(0)
-
-        input_ids = mx.array([tokens], dtype=mx.int32)
-        ref_id = min(len(text), self.voices[voice].shape[0] - 1)
-        ref_s = mx.array(self.voices[voice][ref_id : ref_id + 1])
-
-        return input_ids, ref_s, speed
+        for text in chunks:
+            if clean_text:
+                text = self._preprocessor(text)
+            phonemes = phonemizer.phonemize([text])[0]
+            ref_id = min(len(text), self.voices[voice].shape[0] - 1)
+            ref_s = mx.array(self.voices[voice][ref_id : ref_id + 1])
+            for tokens in self._text_cleaner.token_chunks(
+                phonemes, self.context_length - 2
+            ):
+                input_ids = mx.array([[0, *tokens, 0]], dtype=mx.int32)
+                yield input_ids, ref_s, speed
 
     @dataclass
     class Output:
@@ -638,11 +658,10 @@ class Model(nn.Module):
         pending_tokens = 0
         emit_idx = 0
 
-        for text_chunk in chunks:
-            input_ids, ref_s, speed = self._prepare_inputs(
-                text_chunk, voice, speed, clean_text
-            )
-            audio = self(input_ids, ref_s, speed).reshape(-1)
+        for input_ids, ref_s, chunk_speed in self._iter_inputs(
+            chunks, voice, speed, clean_text
+        ):
+            audio = self(input_ids, ref_s, chunk_speed).reshape(-1)
 
             if pending_audio is None:
                 pending_audio = audio
