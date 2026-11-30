@@ -4,46 +4,8 @@ from typing import List, Literal, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
-# ============================================================================
-# Shared components
-# ============================================================================
-
-
-class Snake1d(nn.Module):
-    """Snake activation: x + sin^2(alpha * x) / alpha."""
-
-    def __init__(self, channels: int):
-        super().__init__()
-        self.alpha = mx.ones((channels,))
-
-    def __call__(self, x: mx.array) -> mx.array:
-        # x: (B, T, C)
-        alpha = self.alpha
-        return x + (1.0 / alpha) * mx.power(mx.sin(alpha * x), 2)
-
-
-class ResidualUnit(nn.Module):
-    def __init__(self, dim: int, dilation: int = 1):
-        super().__init__()
-        pad = ((7 - 1) * dilation) // 2
-        self.block = [
-            Snake1d(dim),
-            nn.Conv1d(dim, dim, kernel_size=7, dilation=dilation, padding=pad),
-            Snake1d(dim),
-            nn.Conv1d(dim, dim, kernel_size=1),
-        ]
-
-    def __call__(self, x: mx.array) -> mx.array:
-        y = x
-        for layer in self.block:
-            y = layer(y)
-        # Handle potential size mismatch from dilation
-        if x.shape[1] != y.shape[1]:
-            pad = (x.shape[1] - y.shape[1]) // 2
-            if pad > 0:
-                x = x[:, pad:-pad, :]
-        return x + y
-
+from mlx_audio.codec.models.dacvae.decoder import DecoderBlock as DecoderBlock
+from mlx_audio.codec.models.dacvae.decoder import PlainDACDecoder, ResidualUnit, Snake1d
 
 # ============================================================================
 # Encoder components
@@ -103,53 +65,11 @@ class WavEncoder(nn.Module):
 # ============================================================================
 
 
-class DecoderBlock(nn.Module):
-    def __init__(self, dim: int, stride: int):
-        super().__init__()
-        pad = math.ceil(stride / 2)
-        out_pad = stride + 2 * pad - 2 * stride
-        self.block = [
-            Snake1d(dim),
-            nn.ConvTranspose1d(
-                dim,
-                dim // 2,
-                kernel_size=2 * stride,
-                stride=stride,
-                padding=pad,
-                output_padding=out_pad,
-            ),
-            ResidualUnit(dim // 2, dilation=1),
-            ResidualUnit(dim // 2, dilation=3),
-            ResidualUnit(dim // 2, dilation=9),
-        ]
-
-    def __call__(self, x: mx.array) -> mx.array:
-        for layer in self.block:
-            x = layer(x)
-        return x
-
-
-class DACDecoder(nn.Module):
+class DACDecoder(PlainDACDecoder):
     def __init__(self, d_model: int = 96, strides: list = None, d_latent: int = 1024):
-        super().__init__()
         if strides is None:
             strides = [4, 4, 5, 6]
-
-        mult = 2 ** len(strides)
-        self.model = [nn.Conv1d(d_latent, d_model * mult, kernel_size=7, padding=3)]
-        for i, stride in enumerate(strides):
-            self.model.append(DecoderBlock(d_model * mult, stride=stride))
-            mult //= 2
-        self.model.append(Snake1d(d_model))
-        self.model.append(nn.Conv1d(d_model, 1, kernel_size=7, padding=3))
-        # Tanh is applied in forward (no weights)
-
-    def __call__(self, x: mx.array) -> mx.array:
-        # x: (B, T, D) in MLX channels-last
-        for layer in self.model:
-            x = layer(x)
-        x = mx.tanh(x)
-        return x
+        super().__init__(d_latent, d_model * 2 ** len(strides), strides, snake_eps=0.0)
 
 
 # ============================================================================

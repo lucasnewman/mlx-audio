@@ -3,7 +3,7 @@
 [![Every voice task, one engine. Runs locally on your Mac. Install with pip install -U mlx-audio or try it in Nativ.](https://raw.githubusercontent.com/Blaizzy/mlx-audio/70f6291ee79fcfe1a3cbfdde2ea6170bfa91339d/docs/assets/mlx-audio-banner.png)](https://runnativ.ai/)
 
 <p align="center">
-  <strong>Run audio models on Apple Silicon.</strong> Text-to-speech, speech-to-text, speech-to-speech, and music generation. Built on MLX.
+  <strong>Run audio models on Apple Silicon.</strong> Text-to-speech, speech-to-text, speech-to-speech, music generation, and video-to-audio. Built on MLX.
 </p>
 
 <p align="center">
@@ -49,7 +49,7 @@
 ## Features
 
 - Fast inference optimized for Apple Silicon (M series chips)
-- Multiple model architectures for TTS, STT, STS, and music generation
+- Multiple model architectures for TTS, STT, STS, music generation, and video-to-audio
 - Multilingual support across models
 - Voice customization and cloning capabilities
 - Adjustable speech speed control
@@ -235,6 +235,12 @@ See the model READMEs for API details, streaming examples, and conversion steps.
 |-------|-------------|-----------|------|
 | **MiniMax Music 3** | Hierarchical AR + flow-matching song generation with lyrics and 44.1 kHz stereo output | Multilingual lyrics | [BF16](https://huggingface.co/mlx-community/MiniMax-Music3-bf16), [8-bit](https://huggingface.co/mlx-community/MiniMax-Music3-8bit), [6-bit](https://huggingface.co/mlx-community/MiniMax-Music3-6bit), [4-bit](https://huggingface.co/mlx-community/MiniMax-Music3-4bit), [MXFP8](https://huggingface.co/mlx-community/MiniMax-Music3-mxfp8), [MXFP4](https://huggingface.co/mlx-community/MiniMax-Music3-mxfp4), [NVFP4](https://huggingface.co/mlx-community/MiniMax-Music3-nvfp4), [guide](mlx_audio/music/models/minimax_music3/README.md) |
 | **Stable Audio 3** | Text to sound effects or music, 44.1 kHz stereo, up to 380 seconds | EN | [small-sfx](https://huggingface.co/mlx-community/stable-audio-3-small-sfx), [small-music](https://huggingface.co/mlx-community/stable-audio-3-small-music), [medium](https://huggingface.co/mlx-community/stable-audio-3-medium) |
+
+### Video-to-Audio
+
+| Model | Description | Input | Repo |
+|-------|-------------|-------|------|
+| **HunyuanVideo-Foley** | Tencent's XXL foley model: sound effects in sync with a video, 48 kHz, any length | Video + optional prompt | [mlx-community/HunyuanVideo-Foley-XXL-mlx-8bit](https://huggingface.co/mlx-community/HunyuanVideo-Foley-XXL-mlx-8bit), [guide](mlx_audio/v2a/models/hunyuanvideo_foley/README.md) |
 
 ## Model Examples
 

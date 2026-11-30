@@ -50,6 +50,12 @@ tts = [
     "pillow>=13.0.0",
 ]
 
+# Video-to-audio dependencies (video decoding and frame resizing)
+v2a = [
+    "av>=14.0.0",
+    "pillow>=13.0.0",
+]
+
 # Server dependencies
 server = [
     "fastapi>=0.95.0",
@@ -70,6 +76,7 @@ sts = [
 
 # Full installation (all features)
 all = [
+    "av>=14.0.0",
     "mistral-common[audio]",
     "pillow>=13.0.0",
     "zstandard>=0.23.0",
@@ -119,6 +126,7 @@ docs = [
 "mlx_audio.stt.generate" = "mlx_audio.stt.generate:main"
 "mlx_audio.tts.generate" = "mlx_audio.tts.generate:main"
 "mlx_audio.music.generate" = "mlx_audio.music.generate:main"
+"mlx_audio.v2a.generate" = "mlx_audio.v2a.generate:main"
 "mlx_audio.server" = "mlx_audio.server:main"
 "mlx_audio.sts.generate" = "mlx_audio.sts.generate:main"
 "mlx_audio.sts.live" = "mlx_audio.sts.live:main"
@@ -149,6 +157,7 @@ mlx_audio = [
     "tts/static/**/*",
 ]
 "mlx_audio.sts.models.nemotron_reuse" = ["README.md"]
+"mlx_audio.v2a.models.hunyuanvideo_foley" = ["README.md"]
 
 [tool.black]
 line-length = 88

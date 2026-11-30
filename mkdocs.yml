@@ -81,6 +81,9 @@ nav:
       - models/music/index.md
       - MiniMax Music 3: models/music/minimax-music3.md
       - Stable Audio 3: models/music/stable-audio-3.md
+    - Video-to-Audio:
+      - models/v2a/index.md
+      - HunyuanVideo-Foley: models/v2a/hunyuanvideo-foley.md
     - Text-to-Speech:
       - models/tts/index.md
       - Ming-3.0 TTS Tiny: models/tts/ming3-tiny.md
@@ -129,6 +132,7 @@ nav:
   - API Reference:
     - api-reference/index.md
     - Music Generation: api-reference/music.md
+    - Video-to-Audio: api-reference/v2a.md
     - TTS: api-reference/tts.md
     - STT: api-reference/stt.md
     - Audio I/O: api-reference/audio-io.md

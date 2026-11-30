@@ -4,17 +4,23 @@ import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Generator, List, Optional, Tuple, Union
+from typing import Callable, Generator, List, Literal, Optional, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from huggingface_hub import snapshot_download
 
+from .decoder import PlainDACDecoder
+
 
 @dataclass
 class DACVAEConfig:
-    """Configuration for the DACVAE audio codec."""
+    """DACVAE configuration.
+
+    The default watermarked decoder uses SAM-Audio's weight-normalized layout.
+    The plain decoder loads folded kernels and upsamples once per decoder rate.
+    """
 
     encoder_dim: int = 64
     encoder_rates: List[int] = field(default_factory=lambda: [2, 8, 10, 12])
@@ -28,6 +34,17 @@ class DACVAEConfig:
     sample_rate: int = 48_000
     mean: float = 0.0
     std: float = 1.0
+    decoder_type: Literal["watermarked", "plain"] = "watermarked"
+
+    def build_decoder(self) -> Union["Decoder", PlainDACDecoder]:
+        """Build the checkpoint's decoder. Its decode method takes channels-last latents."""
+        if self.decoder_type == "plain":
+            return PlainDACDecoder(
+                self.latent_dim, self.decoder_dim, self.decoder_rates
+            )
+        if self.decoder_type == "watermarked":
+            return Decoder(self.latent_dim, self.decoder_dim, self.decoder_rates)
+        raise ValueError(f"Unknown DACVAE decoder_type: {self.decoder_type!r}")
 
     @property
     def hop_length(self) -> int:
@@ -803,6 +820,10 @@ class Decoder(nn.Module):
 
         if wm_rates is None:
             wm_rates = [8, 5, 4, 2]
+        if len(wm_rates) < len(rates):
+            raise ValueError(
+                "The watermarked decoder needs a watermark rate for every stage"
+            )
 
         # First conv layer
         self.conv_in = WNConv1d(input_channel, channels, kernel_size=7, padding=3)
@@ -848,6 +869,9 @@ class Decoder(nn.Module):
             x = block(x)
 
         return x
+
+    def decode(self, x: mx.array) -> mx.array:
+        return self.decode_with_watermark(self(x))
 
     def decode_with_watermark(
         self, x: mx.array, message: Optional[mx.array] = None
@@ -990,12 +1014,7 @@ class DACVAE(nn.Module):
             config.codebook_dim, config.latent_dim
         )
 
-        # Decoder with watermarking
-        self.decoder = Decoder(
-            input_channel=config.latent_dim,
-            channels=config.decoder_dim,
-            rates=config.decoder_rates,
-        )
+        self.decoder = config.build_decoder()
 
     def _pad(self, wavs: mx.array) -> mx.array:
         """Pad waveform to be divisible by hop_length."""
@@ -1054,17 +1073,10 @@ class DACVAE(nn.Module):
         # Transpose to (batch, frames, codebook_dim)
         encoded_frames = mx.transpose(encoded_frames, (0, 2, 1))
 
-        # Project from codebook_dim to latent_dim
-        emb = self.quantizer_out_proj(encoded_frames)
+        return self._decode_frames(encoded_frames)
 
-        # Decode
-        out = self.decoder(emb)
-
-        # Apply final output
-        out = self.decoder.snake_out(out)
-        out = mx.tanh(self.decoder.conv_out(out))
-
-        return out
+    def _decode_frames(self, frames: mx.array) -> mx.array:
+        return self.decoder.decode(self.quantizer_out_proj(frames))
 
     def _decode_chunked(
         self,
@@ -1089,7 +1101,7 @@ class DACVAE(nn.Module):
         encoded_frames = mx.transpose(encoded_frames, (0, 2, 1))
 
         # Calculate output samples per frame (hop_length)
-        samples_per_frame = self.hop_length
+        samples_per_frame = math.prod(self.config.decoder_rates)
         overlap_samples = overlap * samples_per_frame
 
         chunks = []
@@ -1101,13 +1113,7 @@ class DACVAE(nn.Module):
             # Extract chunk
             chunk = encoded_frames[:, start:end, :]
 
-            # Project from codebook_dim to latent_dim
-            emb = self.quantizer_out_proj(chunk)
-
-            # Decode
-            out = self.decoder(emb)
-            out = self.decoder.snake_out(out)
-            out = mx.tanh(self.decoder.conv_out(out))
+            out = self._decode_frames(chunk)
             mx.eval(out)
 
             chunks.append(out)
@@ -1218,7 +1224,7 @@ class DACVAE(nn.Module):
         mx.eval(encoded_frames)
 
         # Calculate overlap in samples
-        samples_per_frame = self.hop_length
+        samples_per_frame = math.prod(self.config.decoder_rates)
         overlap_samples = overlap * samples_per_frame
 
         # State for crossfade blending
@@ -1232,10 +1238,7 @@ class DACVAE(nn.Module):
 
             # Extract and decode chunk
             chunk = encoded_frames[:, start:end, :]
-            emb = self.quantizer_out_proj(chunk)
-            out = self.decoder(emb)
-            out = self.decoder.snake_out(out)
-            out = mx.tanh(self.decoder.conv_out(out))
+            out = self._decode_frames(chunk)
             mx.eval(out)
 
             # Get actual output length
@@ -1412,7 +1415,7 @@ class DACVAE(nn.Module):
         mx.eval(encoded_frames)
 
         # Calculate overlap in samples
-        samples_per_frame = self.hop_length
+        samples_per_frame = math.prod(self.config.decoder_rates)
         overlap_samples = overlap * samples_per_frame
 
         # State for crossfade blending
@@ -1426,10 +1429,7 @@ class DACVAE(nn.Module):
 
             # Extract and decode chunk
             chunk = encoded_frames[:, start:end, :]
-            emb = self.quantizer_out_proj(chunk)
-            out = self.decoder(emb)
-            out = self.decoder.snake_out(out)
-            out = mx.tanh(self.decoder.conv_out(out))
+            out = self._decode_frames(chunk)
             mx.eval(out)
 
             # Get actual output length
