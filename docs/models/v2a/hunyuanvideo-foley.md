@@ -103,9 +103,5 @@ and [`laion/larger_clap_general`](https://huggingface.co/laion/larger_clap_gener
 
 ## License
 
-The model and this port are under the
-[Tencent Hunyuan Community License](https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley/blob/main/LICENSE),
-which does not apply in the European Union, the United Kingdom or South Korea. Read it
-before you use or redistribute the model. MLX port by
-[realAllenSong](https://github.com/realAllenSong/hunyuanvideo-foley-mlx); keep the
-`NOTICE` file in `mlx_audio/v2a/models/hunyuanvideo_foley` when you redistribute it.
+The model README lists the licenses, copyright holders and redistribution terms.
+[Licenses and copyright notices](https://github.com/Neywa-Labs/mlx-audio/blob/main/mlx_audio/v2a/models/hunyuanvideo_foley/README.md#licenses-and-copyright-notices)

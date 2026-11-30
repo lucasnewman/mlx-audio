@@ -97,11 +97,21 @@ from [`tencent/HunyuanVideo-Foley`](https://huggingface.co/tencent/HunyuanVideo-
 [`google/siglip2-base-patch16-512`](https://huggingface.co/google/siglip2-base-patch16-512)
 and [`laion/larger_clap_general`](https://huggingface.co/laion/larger_clap_general).
 
-## License
+## Licenses and copyright notices
 
-The model and this port are under the
-[Tencent Hunyuan Community License](https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley/blob/main/LICENSE),
-which does not apply in the European Union, the United Kingdom or South Korea. Read it
-before you use or redistribute the model. MLX port by
-[realAllenSong](https://github.com/realAllenSong/hunyuanvideo-foley-mlx); keep the
-`NOTICE` file in `mlx_audio/v2a/models/hunyuanvideo_foley` when you redistribute it.
+Tencent Hunyuan is licensed under the Tencent Hunyuan Community License Agreement,
+Copyright © 2025 Tencent. All Rights Reserved. The trademark rights of “Tencent Hunyuan”
+are owned by Tencent or its affiliate.
+
+The agreement covers the HunyuanVideo-Foley model and its MLX port. Its territory
+excludes the European Union, the United Kingdom and South Korea. Section 3 specifies
+the agreement copy and notice that accompany redistribution.
+[Tencent Hunyuan Community License Agreement](https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley/blob/df7b005/LICENSE)
+
+- **MLX port of HunyuanVideo-Foley by realAllenSong.** Copyright © 2026 Zhiyuan Song.
+  The port adapts Tencent's inference code at commit `df7b005`. Its attribution terms
+  also cover weights converted with the port. [MLX port](https://github.com/realAllenSong/hunyuanvideo-foley-mlx) · [Port attribution notice](https://github.com/realAllenSong/hunyuanvideo-foley-mlx/blob/main/NOTICE)
+- **Synchformer.** Copyright © 2024 Vladimir Iashin. Tencent lists this component under
+  the MIT License. [Upstream third-party notice and MIT license](https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley/blob/df7b005/NOTICE)
+- **SigLIP2 and CLAP encoder weights.** Both checkpoints are licensed under Apache 2.0.
+  [Google SigLIP2 model card](https://huggingface.co/google/siglip2-base-patch16-512) · [LAION CLAP model card](https://huggingface.co/laion/larger_clap_general)
