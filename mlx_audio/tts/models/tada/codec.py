@@ -5,11 +5,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_audio.codec.models.dacvae.decoder import DecoderBlock as DecoderBlock
-from mlx_audio.codec.models.dacvae.decoder import (
-    PlainDACDecoder,
-    ResidualUnit,
-    Snake1d,
-)
+from mlx_audio.codec.models.dacvae.decoder import PlainDACDecoder, ResidualUnit, Snake1d
 
 # ============================================================================
 # Encoder components
