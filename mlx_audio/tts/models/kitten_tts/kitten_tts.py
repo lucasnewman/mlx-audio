@@ -43,7 +43,9 @@ def chunk_text(text: str, max_len: int = 400) -> List[str]:
     """Split text into chunks for processing long texts."""
     import re
 
-    sentences = re.split(r"[.!?]+", text)
+    # Split after sentence-ending punctuation followed by whitespace, so decimals
+    # such as "3.5" stay intact and each sentence keeps its own "." / "?" / "!".
+    sentences = re.split(r"(?<=[.!?])\s+", text)
     chunks = []
 
     for sentence in sentences:
