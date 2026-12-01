@@ -24,6 +24,45 @@
     uv tool install --force git+https://github.com/Blaizzy/mlx-audio.git --prerelease=allow
     ```
 
+## Manage downloaded models
+
+When mlx-audio downloads a model from Hugging Face, it stores the snapshot in the
+Hugging Face Hub cache. By default, snapshots are under
+`~/.cache/huggingface/hub/models--<owner>--<repo>/snapshots/<commit>`. The same
+cache is used when you run mlx-audio with `uvx`. uv stores the Python tool
+environment separately.
+
+`HF_HUB_CACHE` sets the cache directory directly. If it is unset, the Hub uses
+the deprecated `HUGGINGFACE_HUB_CACHE` if set, or `$HF_HOME/hub` otherwise.
+`HF_HOME` defaults to `$XDG_CACHE_HOME/huggingface` when `XDG_CACHE_HOME` is
+set, or `~/.cache/huggingface` otherwise. Use the same cache settings for these
+commands that you use to run mlx-audio.
+
+List the cached models with their full repository IDs.
+
+```bash
+uvx --from huggingface_hub hf cache ls --filter type=model --no-truncate
+```
+
+Find the selected model's directory under the Hub cache. A model listed as
+`model/<owner>/<repo>` uses the directory `models--<owner>--<repo>`. A model
+without an owner uses `models--<repo>`.
+
+Stop any processes using or downloading the model. Check the full path, then
+remove that directory in your file manager or terminal. The command below
+removes the CLI quick start's Whisper model from the default cache.
+
+```bash
+rm -r -- "$HOME/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo-asr-fp16"
+```
+
+This removes all cached revisions of that repository from the shared Hub cache.
+mlx-audio downloads the missing model files the next time you load the model by
+repository ID.
+
+See the [Hugging Face cache guide](https://huggingface.co/docs/huggingface_hub/en/guides/manage-cache)
+for details on the cache layout.
+
 ## Optional Extras
 
 mlx-audio ships optional dependency groups so you only install what you need:
