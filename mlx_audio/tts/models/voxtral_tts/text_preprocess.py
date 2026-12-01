@@ -87,6 +87,7 @@ _TOKEN_RE = re.compile(
     (?P<currency>
         (?P<symbol>[$£€¥₹¢])
         (?P<amount>\d[\d,]*(?:\.\d+)?)
+        (?:\s+(?P<scale>(?i:thousand|million|billion|trillion))\b)?
     )
     |
     (?P<number>
@@ -371,6 +372,18 @@ def _auto_verbalize_safe_numbers_in_text(text: str) -> str:
         if match.group("currency") is not None:
             token = match.group("currency")
             symbol = match.group("symbol")
+            scale = match.group("scale")
+            if scale is not None:
+                # "$1.2 billion" -> "one point two billion dollars"
+                amount = match.group("amount")
+                try:
+                    if "." in amount:
+                        words = _verbalize_decimal_en(amount)
+                    else:
+                        words = _verbalize_integer_en(amount)
+                except (ValueError, IndexError):
+                    return token
+                return f"{words} {scale.lower()} {_CURRENCY_INFO[symbol][1]}"
             try:
                 short = False
                 if only_dollar_repetitions and symbol == "$":

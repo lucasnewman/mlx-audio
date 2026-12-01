@@ -21,6 +21,10 @@ from mlx_audio.tts.models.voxtral_tts.text_preprocess import (
         ("Price: $100", "Price: one hundred dollars."),
         ("Price: $100.50", "Price: one hundred dollars and fifty cents."),
         ("Price: ¥100.50", "Price: one hundred point five-zero yen."),
+        ("The deal was worth $5 million", "The deal was worth five million dollars."),
+        ("Revenue hit $1.2 billion", "Revenue hit one point two billion dollars."),
+        ("The fund raised €1 billion", "The fund raised one billion euros."),
+        ("Sales passed $3 Billion", "Sales passed three billion dollars."),
         ("Price: $1000000000000000000", "Price: $1000000000000000000."),
         ("Launched in (2024)", "Launched in (2024)."),
         (
