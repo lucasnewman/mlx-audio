@@ -249,6 +249,17 @@ def normalize_english(text: str) -> str:
         # ends the sentence.
         text = re.sub(r"\$\s*(\d+(?:,\d+)*)(?:\.(\d+))?", process_currency, text)
 
+        def process_decimal(match):
+            whole = number_to_words(int(extract_all_digits(match.group(1))))
+            fraction = " ".join(number_to_words(int(d)) for d in match.group(2))
+            return f"{whole} point {fraction}"
+
+        # A single decimal point only: dotted runs such as versions, IP
+        # addresses and dates keep their existing reading.
+        text = re.sub(
+            r"(?<!\d\.)\b(\d+(?:,\d+)*)\.(\d+)\b(?!\.\d)", process_decimal, text
+        )
+
         def process_digits(match):
             parts = match.group(0).split()
             if all(len(part) == 1 and part.isdigit() for part in parts):

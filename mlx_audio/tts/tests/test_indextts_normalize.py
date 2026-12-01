@@ -89,3 +89,21 @@ def test_dollar_amounts_read_cents_separately(text, expected):
 )
 def test_dollar_amounts_preserve_following_commas(text, expected):
     assert normalize(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("The rate is 3.5 percent.", "The rate is three point five percent."),
+        ("It weighs 0.25 kg.", "It weighs zero point two five kg."),
+        ("He scored 98.6, then left.", "He scored ninety eight point six, then left."),
+        ("Version 2.0.", "Version two point zero."),
+        (
+            "About 1,234.5 units",
+            "About one thousand two hundred thirty four point five units",
+        ),
+        ("I have 3. Then 4.", "I have three. Then four."),
+    ],
+)
+def test_decimal_numbers_are_read_with_point(text, expected):
+    assert normalize(text) == expected
