@@ -172,6 +172,7 @@ def test_one_unit_amounts_use_singular_english_noun(text, expected):
         ("123:45:00", "en", "one hundred twenty three hours forty five minutes"),
         ("Run took 0:02:15.", "en", "Run took two minutes fifteen seconds."),
         ("morning 9:05:07", "en", "morning nine hours five minutes seven seconds"),
+        ("Duration:9:05:07", "en", "Duration:nine hours five minutes seven seconds"),
         ("1:00:00", "hi", "एक घंटा"),
         ("0:00:01", "te", "ఒక సెకను"),
     ],
