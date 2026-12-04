@@ -1,6 +1,7 @@
 import functools
 import json
 import math
+import operator
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,46 +92,89 @@ _lstm_kernel = mx.fast.metal_kernel(
     input_names=["x", "h_in", "cell", "hidden_size", "time_step", "num_time_steps"],
     output_names=["hidden_state", "cell_state"],
     header="""
-    template <typename T>
-    T sigmoid(T x) {
-        auto y = 1 / (1 + metal::exp(-metal::abs(x)));
-        return (x < 0) ? 1 - y : y;
+    float sigmoid(float x) {
+        if (x < 0.0f) {
+            float e = metal::exp(x);
+            return e / (1.0f + e);
+        }
+        return 1.0f / (1.0f + metal::exp(-x));
     }
     """,
     source="""
-        uint b = thread_position_in_grid.x;
-        uint d = hidden_size * 4;
+        uint h = thread_position_in_grid.x;
+        uint b = thread_position_in_grid.y;
+        uint hs = uint(hidden_size);
+        if (h >= hs) return;
 
-        uint elem = b * d + thread_position_in_grid.y;
-        uint index = elem;
-        uint x_index = b * num_time_steps * d + time_step * d + index;
+        size_t d = size_t(hs) * 4;
+        size_t elem = size_t(b) * hs + h;
+        size_t h_index = size_t(b) * d + h;
+        size_t x_index = (size_t(b) * size_t(num_time_steps) + size_t(time_step)) * d + h;
 
-        auto i = sigmoid(h_in[index] + x[x_index]);
-        index += hidden_size;
-        x_index += hidden_size;
-        auto f = sigmoid(h_in[index] + x[x_index]);
-        index += hidden_size;
-        x_index += hidden_size;
-        auto g = metal::precise::tanh(h_in[index] + x[x_index]);
-        index += hidden_size;
-        x_index += hidden_size;
-        auto o = sigmoid(h_in[index] + x[x_index]);
+        float i = sigmoid(float(h_in[h_index]) + float(x[x_index]));
+        h_index += hs;
+        x_index += hs;
+        float f = sigmoid(float(h_in[h_index]) + float(x[x_index]));
+        h_index += hs;
+        x_index += hs;
+        float g = metal::precise::tanh(float(h_in[h_index]) + float(x[x_index]));
+        h_index += hs;
+        x_index += hs;
+        float o = sigmoid(float(h_in[h_index]) + float(x[x_index]));
 
-        cell_state[elem] = f * cell[elem] + i * g;
-        hidden_state[elem] = o * metal::precise::tanh(cell_state[elem]);
+        float c = f * float(cell[elem]) + i * g;
+        cell_state[elem] = static_cast<OutT>(c);
+        hidden_state[elem] = static_cast<OutT>(o * metal::precise::tanh(c));
     """,
 )
 
 
 def lstm_custom(x, h_in, cell, time_step):
-    assert x.ndim == 3, "Input to LSTM must have 3 dimensions."
+    if x.ndim != 3:
+        raise ValueError(f"Input to LSTM must have 3 dimensions, got shape {x.shape}.")
+    if h_in.ndim != 2 or cell.ndim != 2:
+        raise ValueError(
+            f"Expected 2D h_in and cell tensors, got shapes {h_in.shape} and {cell.shape}."
+        )
+    batch_size, num_time_steps, gate_dim = x.shape
+    hidden_size = cell.shape[-1]
+    if (
+        cell.shape != (batch_size, hidden_size)
+        or h_in.shape != (batch_size, 4 * hidden_size)
+        or gate_dim != 4 * hidden_size
+    ):
+        raise ValueError(
+            f"Incompatible LSTM shapes: x={x.shape}, h_in={h_in.shape}, cell={cell.shape}."
+        )
+    if isinstance(time_step, bool):
+        raise TypeError("time_step must be an integer, not bool.")
+    step = operator.index(time_step)
+    if step < 0:
+        step += num_time_steps
+    if step < 0 or step >= num_time_steps:
+        raise IndexError(
+            f"time_step {time_step} out of range for sequence length {num_time_steps}."
+        )
+
     out_shape = cell.shape
-    return _lstm_kernel(
-        inputs=[x, h_in, cell, out_shape[-1], time_step, x.shape[-2]],
-        output_shapes=[out_shape, out_shape],
-        output_dtypes=[h_in.dtype, h_in.dtype],
-        grid=(x.shape[0], h_in.size // 4, 1),
-        threadgroup=(256, 1, 1),
+    out_dtype = mx.result_type(x, h_in, cell)
+    if mx.issubdtype(out_dtype, mx.complexfloating):
+        raise ValueError(f"Unsupported complex dtype for LSTM: {out_dtype}.")
+    if not mx.issubdtype(out_dtype, mx.floating):
+        out_dtype = mx.float32
+    if batch_size == 0 or hidden_size == 0:
+        return mx.zeros(out_shape, dtype=out_dtype), mx.zeros(
+            out_shape, dtype=out_dtype
+        )
+    return tuple(
+        _lstm_kernel(
+            inputs=[x, h_in, cell, hidden_size, step, num_time_steps],
+            template=[("OutT", out_dtype)],
+            output_shapes=[out_shape, out_shape],
+            output_dtypes=[out_dtype, out_dtype],
+            grid=(hidden_size, batch_size, 1),
+            threadgroup=(min(256, hidden_size), 1, 1),
+        )
     )
 
 
@@ -158,6 +202,10 @@ class LSTM(nn.Module):
         self.bias = mx.zeros((4 * hidden_size,)) if bias else None
 
     def __call__(self, x, hidden=None, cell=None):
+        if x.ndim != 3:
+            raise ValueError(
+                f"Input to LSTM must have 3 dimensions, got shape {x.shape}."
+            )
         if self.bias is not None:
             x = mx.addmm(self.bias, x, self.Wx.T)
         else:
@@ -166,17 +214,29 @@ class LSTM(nn.Module):
         all_hidden = []
 
         B = x.shape[0]
-        cell = cell or mx.zeros((B, self.hidden_size), x.dtype)
+        if cell is None:
+            cell = mx.zeros((B, self.hidden_size), x.dtype)
+        use_metal = mx.metal.is_available() and mx.default_device() == mx.gpu
         for t in range(x.shape[-2]):
             if hidden is None:
                 hidden = mx.zeros((B, self.hidden_size * 4), x.dtype)
             else:
                 hidden = hidden @ self.Wh.T
-            if mx.metal.is_available():
+            if use_metal:
                 hidden, cell = lstm_custom(x, hidden, cell, t)
             else:
                 hidden, cell = lstm_fallback(x, hidden, cell, t)
             all_hidden.append(hidden)
+
+        if not all_hidden:
+            out_dtype = mx.result_type(x, cell)
+            if hidden is not None:
+                out_dtype = mx.result_type(out_dtype, hidden, self.Wh)
+            if mx.issubdtype(out_dtype, mx.complexfloating):
+                raise ValueError(f"Unsupported complex dtype for LSTM: {out_dtype}.")
+            if not mx.issubdtype(out_dtype, mx.floating):
+                out_dtype = mx.float32
+            return mx.zeros((B, 0, self.hidden_size), dtype=out_dtype)
 
         return mx.stack(all_hidden, axis=-2)
 
@@ -762,16 +822,27 @@ class Encodec(nn.Module):
         case, any extra steps at the end should be trimmed.
 
         Args:
-            audio_codes (mx.array): Discret code embeddings of shape
-                ``(batch_size, nb_chunks, chunk_length)``.
-            audio_scales (mx.array): Scaling factor for each input.
+            audio_codes (mx.array): Discrete code embeddings of shape
+                ``(nb_chunks, batch_size, num_codebooks, chunk_length)``.
+                Unchunked models also accept the batch-first shape
+                ``(batch_size, 1, num_codebooks, chunk_length)``.
+            audio_scales: One entry per chunk containing the per-item scales or
+                ``None`` when normalization is disabled.
             padding_mask (mx.array): Padding mask.
         """
         chunk_length = self.chunk_length
         if chunk_length is None:
-            if audio_codes.shape[1] != 1:
+            if len(audio_codes) == 1:
+                frame = audio_codes[0]
+            elif (
+                audio_codes.ndim == 4
+                and audio_codes.shape[1] == 1
+                and len(audio_scales) == 1
+            ):
+                frame = audio_codes[:, 0]
+            else:
                 raise ValueError(f"Expected one frame, got {len(audio_codes)}")
-            audio_values = self._decode_frame(audio_codes[:, 0], audio_scales[0])
+            audio_values = self._decode_frame(frame, audio_scales[0])
         else:
             decoded_frames = []
 
