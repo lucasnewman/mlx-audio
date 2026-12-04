@@ -824,14 +824,25 @@ class Encodec(nn.Module):
         Args:
             audio_codes (mx.array): Discrete code embeddings of shape
                 ``(nb_chunks, batch_size, num_codebooks, chunk_length)``.
-            audio_scales (mx.array): Scaling factor for each input.
+                Unchunked models also accept the batch-first shape
+                ``(batch_size, 1, num_codebooks, chunk_length)``.
+            audio_scales: One entry per chunk containing the per-item scales or
+                ``None`` when normalization is disabled.
             padding_mask (mx.array): Padding mask.
         """
         chunk_length = self.chunk_length
         if chunk_length is None:
-            if len(audio_codes) != 1:
+            if len(audio_codes) == 1:
+                frame = audio_codes[0]
+            elif (
+                audio_codes.ndim == 4
+                and audio_codes.shape[1] == 1
+                and len(audio_scales) == 1
+            ):
+                frame = audio_codes[:, 0]
+            else:
                 raise ValueError(f"Expected one frame, got {len(audio_codes)}")
-            audio_values = self._decode_frame(audio_codes[0], audio_scales[0])
+            audio_values = self._decode_frame(frame, audio_scales[0])
         else:
             decoded_frames = []
 
