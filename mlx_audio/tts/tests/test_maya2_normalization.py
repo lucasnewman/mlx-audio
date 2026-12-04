@@ -163,8 +163,37 @@ def test_one_unit_amounts_use_singular_english_noun(text, expected):
 
 
 @pytest.mark.parametrize(
+    "text, lang, expected",
+    [
+        ("12:00:30", "en", "twelve hours thirty seconds"),
+        ("9:05:07", "en", "nine hours five minutes seven seconds"),
+        ("1:01:01", "en", "one hour one minute one second"),
+        ("0:00:00", "en", "zero seconds"),
+        ("123:45:00", "en", "one hundred twenty three hours forty five minutes"),
+        ("Run took 0:02:15.", "en", "Run took two minutes fifteen seconds."),
+        ("morning 9:05:07", "en", "morning nine hours five minutes seven seconds"),
+        ("Duration:9:05:07", "en", "Duration:nine hours five minutes seven seconds"),
+        ("1:00:00", "hi", "एक घंटा"),
+        ("0:00:01", "te", "ఒక సెకను"),
+    ],
+)
+def test_hh_mm_ss_is_read_as_a_duration(text, lang, expected):
+    assert normalise_text(text, lang) == expected
+
+
+@pytest.mark.parametrize(
     "text",
-    ["31/02/2025", "2025-13-04", "01-02/2025", "24:00", "12:75", "₹12,34", "12,34"],
+    [
+        "31/02/2025",
+        "2025-13-04",
+        "01-02/2025",
+        "24:00",
+        "12:75",
+        "₹12,34",
+        "12,34",
+        "1:60:00",
+        "1:00:60",
+    ],
 )
 def test_invalid_structured_values_remain_intact(text):
     assert normalise_text(text, "en") == text
@@ -306,6 +335,10 @@ def test_supported_formats_against_upstream(upstream, lang):
         "12:00 PM",
         "00:30",
         "6.45 pm",
+        "12:00:30",
+        "9:05:07",
+        "1:01:01",
+        "0:00:00",
         "OTP 482913",
         "PIN 4532",
         "Call 98765 43210.",

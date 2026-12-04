@@ -178,6 +178,7 @@
       "singular": {
 
       },
+      "duration_units": {"hours": "ঘণ্টা", "minutes": "মিনিট", "seconds": "সেকেন্ড"},
       "time_hour": "{h} বজা",
       "time_hm": "{h} বাজি {m} মিনিট",
       "periods": {
@@ -337,6 +338,7 @@
       "singular": {
 
       },
+      "duration_units": {"hours": "ঘণ্টা", "minutes": "মিনিট", "seconds": "সেকেন্ড"},
       "time_hour": "{h}টা",
       "time_hm": "{h}টা বেজে {m} মিনিট",
       "periods": {
@@ -475,8 +477,12 @@
         "euros": "euro",
         "pounds": "pound",
         "cents": "cent",
-        "paise": "paisa"
+        "paise": "paisa",
+        "hours": "hour",
+        "minutes": "minute",
+        "seconds": "second"
       },
+      "duration_units": {"hours": "hours", "minutes": "minutes", "seconds": "seconds"},
       "time_hour": "{h} o'clock",
       "time_hm": "{h} {m}",
       "periods": {
@@ -594,6 +600,7 @@
       "singular": {
 
       },
+      "duration_units": {"hours": "કલાક", "minutes": "મિનિટ", "seconds": "સેકન્ડ"},
       "time_hour": "{h} વાગ્યે",
       "time_hm": "{h} વાગીને {m} મિનિટ",
       "periods": {
@@ -724,6 +731,7 @@
         "रुपये": "रुपया",
         "पैसे": "पैसा"
       },
+      "duration_units": {"hours": "घंटे", "minutes": "मिनट", "seconds": "सेकंड"},
       "time_hour": "{h} बजे",
       "time_hm": "{h} बजकर {m} मिनट",
       "periods": {
@@ -843,6 +851,7 @@
       "singular": {
 
       },
+      "duration_units": {"hours": "ಗಂಟೆ", "minutes": "ನಿಮಿಷ", "seconds": "ಸೆಕೆಂಡ್"},
       "time_hour": "{h} ಗಂಟೆ",
       "time_hm": "{h} ಗಂಟೆ {m} ನಿಮಿಷ",
       "periods": {
@@ -968,6 +977,7 @@
       "singular": {
 
       },
+      "duration_units": {"hours": "മണിക്കൂർ", "minutes": "മിനിറ്റ്", "seconds": "സെക്കൻഡ്"},
       "time_hour": "{h} മണി",
       "time_hm": "{h} മണി {m} മിനിറ്റ്",
       "periods": {
@@ -1107,6 +1117,7 @@
         "रुपये": "रुपया",
         "मिनिटे": "मिनिट"
       },
+      "duration_units": {"hours": "तास", "minutes": "मिनिटे", "seconds": "सेकंद"},
       "time_hour": "{h} वाजता",
       "time_hm": "{h} वाजून {m} मिनिटे",
       "periods": {
@@ -1234,6 +1245,7 @@
       "singular": {
 
       },
+      "duration_units": {"hours": "ଘଣ୍ଟା", "minutes": "ମିନିଟ୍", "seconds": "ସେକେଣ୍ଡ"},
       "time_hour": "{h}ଟା",
       "time_hm": "{h}ଟା {m} ମିନିଟ୍",
       "periods": {
@@ -1361,6 +1373,7 @@
       "singular": {
         "ਘੰਟੇ": "ਘੰਟਾ"
       },
+      "duration_units": {"hours": "ਘੰਟੇ", "minutes": "ਮਿੰਟ", "seconds": "ਸਕਿੰਟ"},
       "time_hour": "{h} ਵਜੇ",
       "time_hm": "{h} ਵੱਜ ਕੇ {m} ਮਿੰਟ",
       "periods": {
@@ -1484,6 +1497,7 @@
       "singular": {
 
       },
+      "duration_units": {"hours": "மணி", "minutes": "நிமிடம்", "seconds": "வினாடி"},
       "time_hour": "{h} மணி",
       "time_hm": "{h} மணி {m} நிமிடம்",
       "periods": {
@@ -1629,6 +1643,7 @@
         "పైసలు": "పైసా",
         "సెకన్లు": "సెకను"
       },
+      "duration_units": {"hours": "గంటలు", "minutes": "నిమిషాలు", "seconds": "సెకన్లు"},
       "time_hour": "{h} గంటలు",
       "time_hm": "{h} గంటల {m} నిమిషాలు",
       "periods": {
