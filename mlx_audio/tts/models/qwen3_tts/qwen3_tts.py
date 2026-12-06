@@ -1217,12 +1217,16 @@ class Model(nn.Module):
         top_p = options["top_p"]
         repetition_penalty = options["repetition_penalty"]
 
-        # Load reference audio if provided (handles file paths and mx.array)
-        if ref_audio is not None:
-            ref_audio = load_audio(ref_audio, sample_rate=self.sample_rate)
-
         # Route to appropriate method based on model type
         tts_model_type = getattr(self.config, "tts_model_type", "base")
+        has_ref = ref_audio is not None or ref_text is not None
+
+        if has_ref and tts_model_type != "base":
+            raise ValueError(
+                f"Qwen3-TTS '{tts_model_type}' models do not support reference "
+                "voice cloning (ref_audio/ref_text). Use a Qwen3-TTS Base model "
+                "for voice cloning, or omit ref_audio and ref_text."
+            )
 
         if tts_model_type == "voice_design":
             if not instruct:
@@ -1266,6 +1270,23 @@ class Model(nn.Module):
                 streaming_interval=streaming_interval,
             )
             return
+
+        if has_ref:
+            if ref_audio is None:
+                raise ValueError(
+                    "Qwen3-TTS reference voice cloning requires 'ref_audio' "
+                    "when 'ref_text' is provided."
+                )
+            if voice is not None:
+                raise ValueError(
+                    "Qwen3-TTS reference voice cloning does not support 'voice'; "
+                    "omit 'voice' when passing ref_audio/ref_text."
+                )
+            if instruct is not None:
+                raise ValueError(
+                    "Qwen3-TTS reference voice cloning does not support 'instruct'."
+                )
+            ref_audio = load_audio(ref_audio, sample_rate=self.sample_rate)
 
         # Base model generation
         if self.speech_tokenizer is None:
@@ -1685,6 +1706,13 @@ class Model(nn.Module):
         has_ref = ref_audio is not None or ref_text is not None
         if not has_ref:
             return None, None
+        tts_model_type = getattr(self.config, "tts_model_type", "base")
+        if tts_model_type != "base":
+            raise ValueError(
+                f"Qwen3-TTS '{tts_model_type}' models do not support reference "
+                "voice cloning (ref_audio/ref_text). Use a Qwen3-TTS Base model "
+                "for voice cloning, or omit ref_audio and ref_text."
+            )
         if ref_audio is None or ref_text is None:
             raise ValueError(
                 "Qwen3-TTS batch reference cloning requires both ref_audio and ref_text"
