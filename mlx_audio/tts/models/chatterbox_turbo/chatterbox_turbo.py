@@ -703,22 +703,13 @@ class ChatterboxTurboTTS(nn.Module):
 
         return s3gen_ref_dict, t3_cond_prompt_tokens
 
-    def prepare_conditionals(
+    def _build_conditionals(
         self,
         ref_audio: Union[str, mx.array, np.ndarray],
         sample_rate: Optional[int] = None,
         exaggeration: float = 0.5,
         norm_loudness: bool = True,
-    ):
-        """
-        Prepare conditioning from a reference audio file or array.
-
-        Args:
-            ref_audio: Path to reference audio file or audio array (should be > 5 seconds)
-            sample_rate: Sample rate of audio array (required if ref_audio is array)
-            exaggeration: Emotion exaggeration factor (not used in Turbo)
-            norm_loudness: Whether to normalize loudness
-        """
+    ) -> Conditionals:
         # Handle string path vs array input
         if isinstance(ref_audio, str):
             # Load reference audio at 24kHz for S3Gen
@@ -768,7 +759,6 @@ class ChatterboxTurboTTS(nn.Module):
             ),
         )
 
-        self._conds = Conditionals(t3_cond, s3gen_ref_dict)
         cond_arrays = [
             ve_embed,
             t3_cond_prompt_tokens,
@@ -776,6 +766,27 @@ class ChatterboxTurboTTS(nn.Module):
             *s3gen_ref_dict.values(),
         ]
         mx.eval(*(x for x in cond_arrays if isinstance(x, mx.array)))
+        return Conditionals(t3_cond, s3gen_ref_dict)
+
+    def prepare_conditionals(
+        self,
+        ref_audio: Union[str, mx.array, np.ndarray],
+        sample_rate: Optional[int] = None,
+        exaggeration: float = 0.5,
+        norm_loudness: bool = True,
+    ):
+        """
+        Prepare conditioning from a reference audio file or array.
+
+        Args:
+            ref_audio: Path to reference audio file or audio array (should be > 5 seconds)
+            sample_rate: Sample rate of audio array (required if ref_audio is array)
+            exaggeration: Emotion exaggeration factor (not used in Turbo)
+            norm_loudness: Whether to normalize loudness
+        """
+        self._conds = self._build_conditionals(
+            ref_audio, sample_rate, exaggeration, norm_loudness
+        )
 
     def generate(
         self,
@@ -847,15 +858,16 @@ class ChatterboxTurboTTS(nn.Module):
 
         # Prepare conditionals if audio prompt provided
         if ref_audio is not None:
-            self.prepare_conditionals(
+            conds = self._build_conditionals(
                 ref_audio,
                 sample_rate=sample_rate,
                 exaggeration=exaggeration,
                 norm_loudness=norm_loudness,
             )
         else:
+            conds = self._conds
             assert (
-                self._conds is not None
+                conds is not None
             ), "Please `prepare_conditionals` first or specify `ref_audio`"
 
         # Warn about unsupported parameters
@@ -929,7 +941,7 @@ class ChatterboxTurboTTS(nn.Module):
 
             # Generate speech tokens with T3
             speech_tokens = self.t3.inference_turbo(
-                t3_cond=self._conds.t3,
+                t3_cond=conds.t3,
                 text_tokens=text_tokens,
                 temperature=temperature,
                 top_k=top_k,
@@ -952,7 +964,7 @@ class ChatterboxTurboTTS(nn.Module):
             # Generate waveform with S3Gen
             wav, _ = self.s3gen.inference(
                 speech_tokens=speech_tokens,
-                ref_dict=self._conds.gen,
+                ref_dict=conds.gen,
                 n_cfm_timesteps=2,  # Turbo uses 2 steps
             )
 
@@ -1062,15 +1074,16 @@ class ChatterboxTurboTTS(nn.Module):
 
         # Prepare conditionals if audio prompt provided
         if ref_audio is not None:
-            self.prepare_conditionals(
+            conds = self._build_conditionals(
                 ref_audio,
                 sample_rate=sample_rate,
                 exaggeration=exaggeration,
                 norm_loudness=norm_loudness,
             )
         else:
+            conds = self._conds
             assert (
-                self._conds is not None
+                conds is not None
             ), "Please `prepare_conditionals` first or specify `ref_audio`"
 
         # Warn about unsupported parameters
@@ -1151,7 +1164,7 @@ class ChatterboxTurboTTS(nn.Module):
 
             # Generate speech tokens in chunks
             for token_chunk, is_final in self.t3.inference_turbo_stream(
-                t3_cond=self._conds.t3,
+                t3_cond=conds.t3,
                 text_tokens=text_tokens,
                 temperature=temperature,
                 top_k=top_k,
@@ -1195,7 +1208,7 @@ class ChatterboxTurboTTS(nn.Module):
                         # For final chunk, use standard inference for complete audio
                         full_audio, _ = self.s3gen.inference(
                             speech_tokens=valid_tokens,
-                            ref_dict=self._conds.gen,
+                            ref_dict=conds.gen,
                             n_cfm_timesteps=2,  # Turbo uses 2 steps
                         )
                         mx.eval(full_audio)
@@ -1217,7 +1230,7 @@ class ChatterboxTurboTTS(nn.Module):
                     else:
                         new_audio, total_samples = self.s3gen.inference_stream(
                             speech_tokens=valid_tokens,
-                            ref_dict=self._conds.gen,
+                            ref_dict=conds.gen,
                             n_cfm_timesteps=2,  # Turbo uses 2 steps
                             prev_audio_samples=prev_audio_samples,
                             is_final=is_final,
