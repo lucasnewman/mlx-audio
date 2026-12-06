@@ -87,7 +87,7 @@ curl -X POST http://localhost:8000/v1/audio/speech \
 | `input` | string | required | Text to synthesize |
 | `voice` | string | `null` | Voice preset name |
 | `speed` | float | `1.0` | Playback speed multiplier |
-| `lang_code` | string | `"a"` | Language code |
+| `lang_code` | string | `null` | Language code. Omitted or null uses the model's own default |
 | `response_format` | string | `"mp3"` | Output format: `mp3`, `wav`, `flac`, `ogg`, `opus` |
 | `stream` | bool | `false` | Stream audio chunks |
 | `streaming_interval` | float | `2.0` | Seconds between stream chunks |

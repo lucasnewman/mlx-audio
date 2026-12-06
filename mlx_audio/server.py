@@ -176,7 +176,7 @@ class SpeechRequest(BaseModel):
     speed: float | None = 1.0
     gender: str | None = "male"
     pitch: float | None = 1.0
-    lang_code: str | None = "a"
+    lang_code: str | None = None
     ref_audio: str | None = None
     ref_text: str | None = None
     temperature: float | None = 0.7
@@ -522,6 +522,12 @@ def _resolve_max_tokens(model, speech_request: SpeechRequest) -> dict[str, int]:
     return {}
 
 
+def _resolve_lang_code(speech_request: SpeechRequest) -> dict[str, str]:
+    if speech_request.lang_code is None:
+        return {}
+    return {"lang_code": speech_request.lang_code}
+
+
 class TTSExecutionAdapter(BaseModelExecutionAdapter):
     _REQUEST_MODEL_ATTR = "_mlx_audio_loaded_model"
 
@@ -545,7 +551,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         return TTSBatchOptions(
             **_resolve_sampling_params(model, speech_request),
             **_resolve_max_tokens(model, speech_request),
-            lang_code=speech_request.lang_code,
+            **_resolve_lang_code(speech_request),
             stream=speech_request.stream,
             streaming_interval=speech_request.streaming_interval,
             max_batch_size=self.max_batch_size,
@@ -731,7 +737,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             "gender": speech_request.gender,
             "pitch": speech_request.pitch,
             "instruct": speech_request.instruct,
-            "lang_code": speech_request.lang_code,
+            **_resolve_lang_code(speech_request),
             "ref_audio": ref_audio,
             "ref_text": speech_request.ref_text,
             **_resolve_sampling_params(model, speech_request),
@@ -827,7 +833,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             "ref_texts": ref_texts,
             # Requests in one batch share a batch_key, so they resolve alike.
             **_resolve_sampling_params(model, first_speech_request),
-            "lang_code": first_speech_request.lang_code,
+            **_resolve_lang_code(first_speech_request),
             **_resolve_max_tokens(model, first_speech_request),
             "stream": False,
             "verbose": first_speech_request.verbose,
