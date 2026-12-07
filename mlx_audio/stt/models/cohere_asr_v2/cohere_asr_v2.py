@@ -1,7 +1,5 @@
 # Copyright © 2026 Neywa Labs Inc.
 # Adapted for MLX from Transformers' Apache-2.0 Cohere ASR v2 implementation.
-# Original implementation copyright 2026 Cohere and the HuggingFace Inc. team. All rights reserved.
-# https://github.com/huggingface/transformers/tree/main/src/transformers/models/cohere_asr_v2
 import json
 import math
 import re
