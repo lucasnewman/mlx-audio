@@ -1863,6 +1863,35 @@ def test_tts_speech_max_tokens_defaults_to_the_model(
     assert kwargs.get("max_tokens") == expected
 
 
+@pytest.mark.parametrize("sent, expected", [({}, None), ({"lang_code": "de"}, "de")])
+def test_tts_speech_forwards_lang_code_only_when_sent(
+    client, mock_model_provider, sent, expected
+):
+    model = _tts_model_with_config(None)
+    mock_model_provider.load_model = MagicMock(return_value=model)
+
+    payload = {"model": "other_tts", "input": "Hello", **sent}
+    response = client.post("/v1/audio/speech", json=payload)
+
+    assert response.status_code == 200
+    _, kwargs = model.generate.call_args
+    assert kwargs.get("lang_code") == expected
+    assert ("lang_code" in kwargs) == (expected is not None)
+
+
+def test_tts_continuous_batch_options_lang_code():
+    from mlx_audio.server import TTSExecutionAdapter
+    from mlx_audio.tts.continuous import TTSBatchOptions
+
+    adapter = TTSExecutionAdapter()
+    model = MagicMock()
+
+    omitted = adapter._build_batch_options(_tts_inference_request(model))
+    assert omitted.lang_code == TTSBatchOptions().lang_code
+    sent = adapter._build_batch_options(_tts_inference_request(model, lang_code="de"))
+    assert sent.lang_code == "de"
+
+
 def test_tts_continuous_batch_options_max_tokens():
     from mlx_audio.server import TTSExecutionAdapter
     from mlx_audio.tts.continuous import TTSBatchOptions
