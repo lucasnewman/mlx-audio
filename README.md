@@ -174,6 +174,7 @@ for result in model.generate(
 | Model | Description | Languages | Repo |
 |-------|-------------|-----------|------|
 | **Whisper** | OpenAI's robust STT model | 99+ languages | [mlx-community/whisper-large-v3-turbo-asr-fp16](https://huggingface.co/mlx-community/whisper-large-v3-turbo-asr-fp16) |
+| **Cohere Transcribe 2 / Nano** | Verbatim or clean transcription with automatic language selection and word timestamps | 14 languages | [2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) · [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) · [README](mlx_audio/stt/models/cohere_asr_v2/README.md) |
 | **SOV-Transcribe-1** | Salesforce's Whisper + Gemma 4 MoE with transcription instructions and contextual vocabulary | EN, FR, DE, ES, IT, PT, NL | [4-bit](https://huggingface.co/nativ-community/SOV-Transcribe-1-4bit) · [8-bit](https://huggingface.co/nativ-community/SOV-Transcribe-1-8bit) · [README](mlx_audio/stt/models/sovereignai_transcribe/README.md) |
 | **Distil-Whisper** | Distilled fast Whisper variants | EN | [distil-whisper/distil-large-v3](https://huggingface.co/distil-whisper/distil-large-v3) |
 | **Qwen3-ASR** | Alibaba's multilingual ASR | ZH, EN, JA, KO, + more | [mlx-community/Qwen3-ASR-1.7B-8bit](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-8bit) |
