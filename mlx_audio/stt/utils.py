@@ -87,6 +87,7 @@ MODEL_REMAPPING = {
     "parakeet": "parakeet",
     "parakeet_tdt": "parakeet",
     "cohere_asr": "cohere_asr",
+    "cohere_asr_v2": "cohere_asr_v2",
     "fireredasr2": "fireredasr2",
     "glm": "glmasr",
     "mimo": "mimo_v2_asr",
