@@ -2176,6 +2176,53 @@ class TestChatterboxTurboModel(unittest.TestCase):
         self.assertIn("unknown.param", result)
 
 
+class TestChatterboxTurboPerCallVoice(unittest.TestCase):
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.T3")
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.S3Gen")
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.VoiceEncoder")
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.S3TokenizerV2")
+    def test_ref_audio_does_not_replace_built_in_voice(
+        self, mock_s3_tokenizer, mock_ve, mock_s3gen, mock_t3
+    ):
+        """A ref_audio clone applies to its own call, not to later calls."""
+        from mlx_audio.tts.models.chatterbox_turbo import (
+            ChatterboxTurboTTS,
+            Conditionals,
+        )
+        from mlx_audio.tts.models.chatterbox_turbo.models.t3 import T3Cond
+
+        built_in = Conditionals(
+            t3=T3Cond(
+                speaker_emb=mx.zeros((1, 256)),
+                cond_prompt_speech_tokens=mx.zeros((1, 4), dtype=mx.int32),
+            ),
+            gen={},
+        )
+        ref_audio = np.sin(np.linspace(0, 2000, 24000 * 6)).astype(np.float32)
+
+        model = ChatterboxTurboTTS(config_or_t3={})
+        model._conds = built_in
+        model.tokenizer = MagicMock(
+            return_value=MagicMock(input_ids=np.zeros((1, 4), dtype=np.int32))
+        )
+        model.t3.hp.speech_cond_prompt_len = 0
+        model.t3.hp.emotion_adv = False
+        model.t3.inference_turbo.return_value = mx.zeros((1, 4), dtype=mx.int32)
+        model.s3gen.inference.return_value = (mx.zeros((1, 100)), None)
+        model.ve.embeds_from_wavs.return_value = np.ones((1, 256), dtype=np.float32)
+        model._extract_conditionals = MagicMock(return_value=({}, mx.zeros((1, 4))))
+
+        list(model.generate("Hello there.", ref_audio=ref_audio, sample_rate=24000))
+        list(model.generate("Hello there."))
+
+        speaker_embs = [
+            call.kwargs["t3_cond"].speaker_emb.sum().item()
+            for call in model.t3.inference_turbo.call_args_list
+        ]
+        self.assertEqual(speaker_embs, [256.0, 0.0])
+        self.assertIs(model._conds, built_in)
+
+
 class TestChatterboxTurboConditionals(unittest.TestCase):
     def test_conditionals_dataclass(self):
         """Test Conditionals dataclass creation."""
