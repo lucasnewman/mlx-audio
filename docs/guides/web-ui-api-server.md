@@ -374,3 +374,5 @@ pip install "mlx-audio[server]"
 ```
 
 This installs FastAPI, Uvicorn, and python-multipart.
+The published Python package does not include the Studio UI source files. To use
+`--start-ui`, install from a source checkout so `mlx_audio/ui/` is available.
