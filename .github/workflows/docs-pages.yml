@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     env:
       SITE_URL: https://blaizzy.github.io/mlx-audio/
     steps:
@@ -27,8 +27,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install package and docs dependencies
-        run: pip install -e ".[all,docs]"
+      - name: Install docs dependencies
+        run: python .github/scripts/install_docs_dependencies.py
 
       - name: Build docs
         run: mkdocs build --strict
