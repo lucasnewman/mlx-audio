@@ -76,6 +76,8 @@ Latest code from github:
 uv tool install --force git+https://github.com/Blaizzy/mlx-audio.git --prerelease=allow
 ```
 
+See [Manage downloaded models](docs/getting-started/installation.md#manage-downloaded-models) to find, list, or remove cached models.
+
 ### For development or web interface:
 
 ```bash
