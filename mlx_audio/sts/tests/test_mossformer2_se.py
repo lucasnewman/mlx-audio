@@ -305,6 +305,39 @@ class TestMossFormer2SE(unittest.TestCase):
         self.assertEqual(out.shape[0], 1)
         self.assertEqual(out.shape[2], 961)
 
+    def test_rope_rotates_adjacent_pairs(self):
+        """The model's RoPE must rotate adjacent pairs, like the PyTorch original.
+
+        rotary_embedding_torch rotates features (2i, 2i + 1) by
+        position * base^(-2i / dims) and leaves features past dims untouched.
+        """
+        import mlx.nn as nn
+        import numpy as np
+
+        from mlx_audio.sts.models.mossformer2_se.mossformer_masknet import (
+            MossFormer_MaskNet,
+        )
+
+        masknet = MossFormer_MaskNet(
+            in_channels=180, out_channels=64, out_channels_final=961, num_blocks=2
+        )
+        rope = next(m for _, m in masknet.named_modules() if isinstance(m, nn.RoPE))
+
+        # Queries and keys are 128-dimensional; only the first rope.dims rotate.
+        seq_len, dims = 50, rope.dims
+        x = np.random.default_rng(0).standard_normal((1, seq_len, 128))
+        x = x.astype(np.float32)
+        out = np.array(rope(mx.array(x)))[0]
+
+        freqs = 10000.0 ** (-np.arange(0, dims, 2) / dims)
+        angles = np.arange(seq_len)[:, None] * freqs[None, :]
+        even, odd = x[0, :, 0:dims:2], x[0, :, 1:dims:2]
+        expected = x[0].copy()
+        expected[:, 0:dims:2] = even * np.cos(angles) - odd * np.sin(angles)
+        expected[:, 1:dims:2] = even * np.sin(angles) + odd * np.cos(angles)
+
+        np.testing.assert_allclose(out, expected, atol=1e-3)
+
 
 class TestMetalKernelGates(unittest.TestCase):
     """The custom Metal kernels are only used when Metal is available."""
