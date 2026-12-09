@@ -44,6 +44,8 @@ PINYIN_PATTERN = r"(?<![a-z])((?:[bpmfdtnlgkhjqxzcsryw]|[zcs]h)?(?:[aeiouüv]|[a
 NAME_PATTERN = r"[\u4e00-\u9fff]+(?:[-·—][\u4e00-\u9fff]+){1,2}"
 CONTRACTION_PATTERN = r"(what|where|who|which|how|t?here|it|s?he|that|this)'s"
 EMAIL_PATTERN = r"^[a-zA-Z0-9]+@[a-zA-Z0-9]+\.[a-zA-Z]+$"
+# A comma belongs to a number only in a complete thousands group.
+ENGLISH_INTEGER_PATTERN = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?!\d)"
 
 
 def is_email(text: str) -> bool:
@@ -229,6 +231,9 @@ def normalize_english(text: str) -> str:
     text = expand_contractions(text)
 
     try:
+        # Supply the missing zero in .25 and $.25 before reading either form.
+        text = re.sub(r"(?<![\w.])\.(?=\d+\b(?!\.\d))", "0.", text)
+
         # currently dollar only
         def process_currency(match):
             dollars = int(extract_all_digits(match.group(1)))
@@ -244,10 +249,24 @@ def normalize_english(text: str) -> str:
                 )
             return " ".join(words)
 
-        # Commas belong to the amount only when followed by more digits.
         # The cents follow a decimal point; a period with no digits after it
         # ends the sentence.
-        text = re.sub(r"\$\s*(\d+(?:,\d+)*)(?:\.(\d+))?", process_currency, text)
+        text = re.sub(
+            rf"\$\s*({ENGLISH_INTEGER_PATTERN})(?:\.(\d+))?", process_currency, text
+        )
+
+        def process_decimal(match):
+            whole = number_to_words(int(extract_all_digits(match.group(1))))
+            fraction = " ".join(number_to_words(int(d)) for d in match.group(2))
+            return f"{whole} point {fraction}"
+
+        # A single decimal point only: dotted runs such as versions, IP
+        # addresses and dates keep their existing reading.
+        text = re.sub(
+            rf"(?<!\d\.)\b({ENGLISH_INTEGER_PATTERN})\.(\d+)\b(?!\.\d)",
+            process_decimal,
+            text,
+        )
 
         def process_digits(match):
             parts = match.group(0).split()
@@ -263,7 +282,7 @@ def normalize_english(text: str) -> str:
                 return number_to_words(int(digits))
             return match.group(0)
 
-        text = re.sub(r"\b\d+(?:,\d+)*\b", process_number, text)
+        text = re.sub(rf"\b{ENGLISH_INTEGER_PATTERN}\b", process_number, text)
 
         result = re.sub(r"\s+", " ", text).strip()
     except Exception:

@@ -62,6 +62,7 @@ def test_normalize_folds_curly_quotes(text, expected):
             "Pay one thousand two hundred ninety nine dollars ninety nine cents now.",
         ),
         ("It costs $0.99 each.", "It costs ninety nine cents each."),
+        ("It costs $.25 each.", "It costs twenty five cents each."),
         ("Only $1 left.", "Only one dollar left."),
         ("It costs $5.", "It costs five dollars."),
         ("I have $5 10 apples.", "I have five dollars ten apples."),
@@ -88,4 +89,40 @@ def test_dollar_amounts_read_cents_separately(text, expected):
     ],
 )
 def test_dollar_amounts_preserve_following_commas(text, expected):
+    assert normalize(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("The rate is 3.5 percent.", "The rate is three point five percent."),
+        ("It weighs 0.25 kg.", "It weighs zero point two five kg."),
+        ("The probability is .25.", "The probability is zero point two five."),
+        (".05 is small.", "zero point zero five is small."),
+        ("Plot (1,2.5).", "Plot 'one,two point five'."),
+        ("Plot (1,2,.5).", "Plot 'one,two,zero point five'."),
+        ("Plot (1,2000.5).", "Plot 'one,two thousand point five'."),
+        ("He scored 98.6, then left.", "He scored ninety eight point six, then left."),
+        ("Version 2.0.", "Version two point zero."),
+        (
+            "About 1,234.5 units",
+            "About one thousand two hundred thirty four point five units",
+        ),
+        ("About 1,000,000.5 units", "About one million point five units"),
+        ("I have 3. Then 4.", "I have three. Then four."),
+    ],
+)
+def test_decimal_numbers_are_read_with_point(text, expected):
+    assert normalize(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Version 1.2.3.", "Version one.two.three."),
+        ("IP 10.0.0.1.", "IP ten.zero.zero.one."),
+        ("Date 12.05.2024.", "Date twelve.five.two thousand twenty four."),
+    ],
+)
+def test_dotted_runs_keep_their_integer_readings(text, expected):
     assert normalize(text) == expected
