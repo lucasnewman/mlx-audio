@@ -311,23 +311,17 @@ class TestMossFormer2SE(unittest.TestCase):
         rotary_embedding_torch rotates features (2i, 2i + 1) by
         position * base^(-2i / dims) and leaves features past dims untouched.
         """
-        import mlx.nn as nn
         import numpy as np
 
-        from mlx_audio.sts.models.mossformer2_se.mossformer_masknet import (
-            MossFormer_MaskNet,
+        from mlx_audio.sts.models.mossformer2_se.mossformerblock import MossFormerBlock
+        from mlx_audio.sts.models.mossformer2_se.mossformerblock_gfsmn import (
+            MossFormerBlock_GFSMN,
         )
 
-        masknet = MossFormer_MaskNet(
-            in_channels=180, out_channels=64, out_channels_final=961, num_blocks=2
-        )
-        rope = next(m for _, m in masknet.named_modules() if isinstance(m, nn.RoPE))
-
-        # Queries and keys are 128-dimensional; only the first rope.dims rotate.
-        seq_len, dims = 50, rope.dims
+        # The reference rotates the first 32 features of each 128-dimensional query or key.
+        seq_len, dims = 50, 32
         x = np.random.default_rng(0).standard_normal((1, seq_len, 128))
         x = x.astype(np.float32)
-        out = np.array(rope(mx.array(x)))[0]
 
         freqs = 10000.0 ** (-np.arange(0, dims, 2) / dims)
         angles = np.arange(seq_len)[:, None] * freqs[None, :]
@@ -336,7 +330,12 @@ class TestMossFormer2SE(unittest.TestCase):
         expected[:, 0:dims:2] = even * np.cos(angles) - odd * np.sin(angles)
         expected[:, 1:dims:2] = even * np.sin(angles) + odd * np.cos(angles)
 
-        np.testing.assert_allclose(out, expected, atol=1e-3)
+        for block_type in (MossFormerBlock, MossFormerBlock_GFSMN):
+            with self.subTest(block=block_type.__name__):
+                block = block_type(dim=64, depth=1)
+                rope = block.layers[0].rotary_pos_emb
+                out = np.array(rope(mx.array(x)))[0]
+                np.testing.assert_allclose(out, expected, atol=1e-3)
 
 
 class TestMetalKernelGates(unittest.TestCase):
