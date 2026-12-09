@@ -21,6 +21,37 @@ from mlx_audio.tts.models.voxtral_tts.text_preprocess import (
         ("Price: $100", "Price: one hundred dollars."),
         ("Price: $100.50", "Price: one hundred dollars and fifty cents."),
         ("Price: ¥100.50", "Price: one hundred point five-zero yen."),
+        ("The deal was worth $5 million", "The deal was worth five million dollars."),
+        ("Revenue hit $1.2 billion", "Revenue hit one point two billion dollars."),
+        ("The fund raised €1 billion", "The fund raised one billion euros."),
+        ("Sales passed $3 Billion", "Sales passed three billion dollars."),
+        (
+            "For $5, Million Dollar Baby was a bargain.",
+            "For five dollars, Million Dollar Baby was a bargain.",
+        ),
+        (
+            "They raised $1,250.75 million, mostly in bonds.",
+            "They raised one thousand two hundred fifty point seven-five million "
+            "dollars, mostly in bonds.",
+        ),
+        ("They signed a $5 million deal.", "They signed a five million dollar deal."),
+        ("A €1 billion telescope", "A one billion euro telescope."),
+        ("Their £2 million investment", "Their two million pound investment."),
+        ("They spent £2 million a year.", "They spent two million pounds a year."),
+        (
+            "It was worth £2 million yesterday.",
+            "It was worth two million pounds yesterday.",
+        ),
+        (
+            "The budget was $1 million and admission was $2.50.",
+            "The budget was one million dollars and admission was two fifty.",
+        ),
+        (
+            "Funding was $5 million, admission was $2.50 and parking was €1.",
+            "Funding was five million dollars, admission was two dollars and fifty "
+            "cents and parking was one euro.",
+        ),
+        ("A $1000000000000000000 million deal", "A $1000000000000000000 million deal."),
         ("Price: $1000000000000000000", "Price: $1000000000000000000."),
         ("Launched in (2024)", "Launched in (2024)."),
         (

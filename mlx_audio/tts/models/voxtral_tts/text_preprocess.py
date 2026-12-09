@@ -84,9 +84,11 @@ _SCALES = ["", "thousand", "million", "billion", "trillion", "quadrillion"]
 
 _TOKEN_RE = re.compile(
     r"""
+    (?P<article>(?i:\ban?)\s+)?
     (?P<currency>
         (?P<symbol>[$£€¥₹¢])
-        (?P<amount>\d[\d,]*(?:\.\d+)?)
+        (?P<amount>\d+(?:,\d+)*(?:\.\d+)?)
+        (?:\s+(?P<scale>(?i:thousand|million|billion|trillion))\b)?
     )
     |
     (?P<number>
@@ -94,6 +96,13 @@ _TOKEN_RE = re.compile(
     )
     """,
     re.VERBOSE,
+)
+
+_FOLLOWING_WORD_RE = re.compile(r"\s+[a-z]", re.IGNORECASE)
+_CURRENCY_HEAD_NOUN_RE = re.compile(
+    r"\s+(?:acquisition|award|bid|budget|contract|deal|donation|fine|grant|"
+    r"investment|loan|offer|prize|project|purchase|settlement)s?\b",
+    re.IGNORECASE,
 )
 
 _CURRENCY_INFO = {
@@ -354,33 +363,43 @@ def _should_verbalize_plain_number(token: str) -> bool:
     return 1_000_000 <= value < 1e18 and "," in raw_int_part
 
 
+def _verbalize_scaled_currency_en(match: re.Match[str]) -> str:
+    amount = match.group("amount")
+    if "." in amount:
+        words = _verbalize_decimal_en(amount)
+    else:
+        words = _verbalize_integer_en(amount)
+
+    # "a five million dollar telescope" or "their five million dollar investment"
+    singular, plural, _, _ = _CURRENCY_INFO[match.group("symbol")]
+    if match.group("article"):
+        modifies_noun = _FOLLOWING_WORD_RE.match(match.string, match.end())
+    else:
+        modifies_noun = _CURRENCY_HEAD_NOUN_RE.match(match.string, match.end())
+    unit = singular if modifies_noun else plural
+    return f"{words} {match.group('scale').lower()} {unit}"
+
+
 def _auto_verbalize_safe_numbers_in_text(text: str) -> str:
-    matches = list(_TOKEN_RE.finditer(text))
-    currency_symbols = [
-        m.group("symbol") for m in matches if m.group("currency") is not None
-    ]
-    only_dollar_repetitions = (
-        currency_symbols
-        and set(currency_symbols) == {"$"}
-        and len(currency_symbols) > 1
-    )
-    first_dollar_done = False
+    currency_symbols = {
+        m.group("symbol") for m in _TOKEN_RE.finditer(text) if m.group("currency")
+    }
+    only_dollars = currency_symbols == {"$"}
+    seen_currency = False
 
     def repl(match: re.Match[str]) -> str:
-        nonlocal first_dollar_done
+        nonlocal seen_currency
         if match.group("currency") is not None:
-            token = match.group("currency")
-            symbol = match.group("symbol")
+            short = only_dollars and seen_currency
+            seen_currency = True
             try:
-                short = False
-                if only_dollar_repetitions and symbol == "$":
-                    if first_dollar_done:
-                        short = True
-                    else:
-                        first_dollar_done = True
-                return _verbalize_currency_en(token, use_and=True, short=short)
+                if match.group("scale"):
+                    words = _verbalize_scaled_currency_en(match)
+                else:
+                    words = _verbalize_currency_en(match.group("currency"), short=short)
             except (ValueError, IndexError):
-                return token
+                return match.group(0)
+            return (match.group("article") or "") + words
         token = match.group("number")
         try:
             if not _should_verbalize_plain_number(token):
