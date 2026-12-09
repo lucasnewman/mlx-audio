@@ -59,6 +59,7 @@ from mlx_audio.server_inference import (
     InferenceRequest,
     InferenceResultChunk,
 )
+from mlx_audio.server_ui import require_ui_assets
 from mlx_audio.stt.streaming import StreamingSession
 from mlx_audio.tts.continuous import TTSBatchItem, TTSBatchOptions
 from mlx_audio.utils import load_model, promote_bfloat16_audio, resample_audio
@@ -176,7 +177,7 @@ class SpeechRequest(BaseModel):
     speed: float | None = 1.0
     gender: str | None = "male"
     pitch: float | None = 1.0
-    lang_code: str | None = "a"
+    lang_code: str | None = None
     ref_audio: str | None = None
     ref_text: str | None = None
     temperature: float | None = 0.7
@@ -248,8 +249,10 @@ def _load_model_for_inference(model_name: str):
     return model_provider.load_model(model_name)
 
 
-async def _preflight_model_load(model_name: str) -> None:
-    """Load ``model_name`` synchronously and translate failures into HTTPException.
+async def _preflight_model_load(
+    model_name: str, *, speech_request: SpeechRequest | None = None
+) -> None:
+    """Load the model and validate speech options before committing HTTP headers.
 
     Routes that return a ``StreamingResponse`` commit the HTTP status + headers
     before the body generator runs, so any failure inside the inference worker
@@ -261,7 +264,7 @@ async def _preflight_model_load(model_name: str) -> None:
         handle = get_inference_broker().submit(
             endpoint_kind="model-load",
             model_name=model_name,
-            payload=None,
+            payload=speech_request,
         )
         while True:
             chunk = await _next_inference_chunk(handle)
@@ -388,7 +391,17 @@ class STTExecutionAdapter(BaseModelExecutionAdapter):
 
 class ModelLoadExecutionAdapter(BaseModelExecutionAdapter):
     def run_serial(self, request: InferenceRequest) -> None:
-        _load_model_for_inference(request.model_name)
+        model = _load_model_for_inference(request.model_name)
+        if request.payload is not None:
+            validate = getattr(model, "validate_tts_request", None)
+            if callable(validate):
+                options = request.payload.model_dump(
+                    exclude={"model"}, exclude_none=True
+                )
+                try:
+                    validate(**options)
+                except ValueError as exc:
+                    request.emit_error(HTTPException(status_code=400, detail=str(exc)))
         request.emit_done()
 
 
@@ -522,6 +535,12 @@ def _resolve_max_tokens(model, speech_request: SpeechRequest) -> dict[str, int]:
     return {}
 
 
+def _resolve_lang_code(speech_request: SpeechRequest) -> dict[str, str]:
+    if speech_request.lang_code is None:
+        return {}
+    return {"lang_code": speech_request.lang_code}
+
+
 class TTSExecutionAdapter(BaseModelExecutionAdapter):
     _REQUEST_MODEL_ATTR = "_mlx_audio_loaded_model"
 
@@ -545,7 +564,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         return TTSBatchOptions(
             **_resolve_sampling_params(model, speech_request),
             **_resolve_max_tokens(model, speech_request),
-            lang_code=speech_request.lang_code,
+            **_resolve_lang_code(speech_request),
             stream=speech_request.stream,
             streaming_interval=speech_request.streaming_interval,
             max_batch_size=self.max_batch_size,
@@ -731,7 +750,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             "gender": speech_request.gender,
             "pitch": speech_request.pitch,
             "instruct": speech_request.instruct,
-            "lang_code": speech_request.lang_code,
+            **_resolve_lang_code(speech_request),
             "ref_audio": ref_audio,
             "ref_text": speech_request.ref_text,
             **_resolve_sampling_params(model, speech_request),
@@ -827,7 +846,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             "ref_texts": ref_texts,
             # Requests in one batch share a batch_key, so they resolve alike.
             **_resolve_sampling_params(model, first_speech_request),
-            "lang_code": first_speech_request.lang_code,
+            **_resolve_lang_code(first_speech_request),
             **_resolve_max_tokens(model, first_speech_request),
             "stream": False,
             "verbose": first_speech_request.verbose,
@@ -1072,7 +1091,7 @@ async def tts_speech(payload: SpeechRequest, request: Request):
                 detail=f"Reference audio file not found: {payload.ref_audio}",
             )
 
-    await _preflight_model_load(payload.model)
+    await _preflight_model_load(payload.model, speech_request=payload)
 
     handle = get_inference_broker().submit(
         endpoint_kind="tts",
@@ -2103,7 +2122,7 @@ class MLXAudioStudioServer:
 
     def start_ui_background(self):
         """Start UI with logs redirected to file"""
-        ui_path = Path(__file__).parent / "ui"
+        ui_path = require_ui_assets(Path(__file__).parent / "ui")
 
         try:
             # Install deps silently

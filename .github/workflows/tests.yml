@@ -11,7 +11,7 @@ on:
 jobs:
   # Style checks run once
   style:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -30,110 +30,107 @@ jobs:
             exit 1
           fi
 
-  # Core tests (DSP, utils)
-  core:
-    runs-on: macos-latest
+  tests:
     needs: style
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
-      - name: Install all deps
-        run: pip install -e ".[all,dev]"
+      - name: Upgrade pip
+        id: pip
+        run: python -m pip install --upgrade pip
 
+      - name: Install all deps
+        id: deps
+        run: python -m pip install -e ".[all,dev]"
+
+      # Keep running independent suites after a failure, provided setup succeeded.
       - name: Install ffmpeg for server audio tests
+        id: ffmpeg
+        if: &deps_ready ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: |
           brew install ffmpeg
           ffmpeg -version
 
       - name: Test DSP imports without TTS/STT
+        if: *deps_ready
         run: |
           python -c "from mlx_audio.dsp import stft, mel_filters; print('DSP OK')"
           python -c "from mlx_audio.utils import stft; import sys; assert 'mlx_audio.tts.utils' not in sys.modules; print('Lazy imports OK')"
 
+      - name: Verify Studio UI release artifacts
+        run: |
+          python -m pip install build
+          python -m build
+          python tests/check_studio_ui_dist.py dist
+
       - name: Run core tests
+        if: ${{ !cancelled() && steps.ffmpeg.outcome == 'success' }}
         run: pytest -s mlx_audio/tests/
 
-  # Differential tests: vendored mlx_audio.lm vs upstream mlx-lm.
-  parity:
-    runs-on: macos-latest
-    needs: style
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
+      - name: Run TTS tests
+        if: *deps_ready
+        run: pytest -s mlx_audio/tts/tests/
 
+      - name: Run STT tests
+        if: *deps_ready
+        run: pytest -s mlx_audio/stt/tests/
+
+      - name: Run STS tests
+        if: *deps_ready
+        run: pytest -s mlx_audio/sts/tests/
+
+      - name: Run LID tests
+        if: *deps_ready
+        run: pytest -s mlx_audio/lid/tests/
+
+      - name: Run Codec tests
+        if: *deps_ready
+        run: pytest -s mlx_audio/codec/tests/
+
+      - name: Run VAD tests
+        if: *deps_ready
+        run: pytest -s mlx_audio/vad/tests/
+
+      - name: Run V2A tests
+        if: *deps_ready
+        run: pytest -s mlx_audio/v2a/tests/
+
+      # Install the pinned reference after the suites that use the default mlx-lm.
       - name: Install with parity extra
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[all,dev,parity]"
+        id: parity_deps
+        if: &pip_ready ${{ !cancelled() && steps.pip.outcome == 'success' }}
+        run: python -m pip install -e ".[all,dev,parity]"
 
       - name: Run parity tests
+        if: ${{ !cancelled() && steps.parity_deps.outcome == 'success' }}
         run: pytest -s tests/vendor_parity/
 
-  # Modular installation tests - validates issue #287
-  # Only verifies imports work with minimal deps installed.
-  # Full tests run separately with all deps (test files import models that need extra deps).
-  modular:
-    runs-on: macos-latest
-    needs: style
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - extra: stt
-            verify: "from mlx_audio.stt.utils import load_model"
-          - extra: tts
-            verify: "from mlx_audio.tts.utils import load_model"
-          - extra: sts
-            verify: "from mlx_audio.sts.voice_pipeline import VoicePipeline"
+      # Recreate the venv for each minimal install so one extra cannot mask another.
+      - name: Verify stt imports
+        if: *pip_ready
+        env:
+          EXTRA: stt
+          CHECK_IMPORT: from mlx_audio.stt.utils import load_model
+        run: &verify_extra |
+          venv="$RUNNER_TEMP/modular"
+          python -m venv --clear --without-pip "$venv"
+          python -m pip --python "$venv" install -e ".[$EXTRA]"
+          "$venv/bin/python" -c "$CHECK_IMPORT"
 
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
+      - name: Verify tts imports
+        if: *pip_ready
+        env:
+          EXTRA: tts
+          CHECK_IMPORT: from mlx_audio.tts.utils import load_model
+        run: *verify_extra
 
-      - name: Install [${{ matrix.extra }}] only
-        run: pip install -e ".[${{ matrix.extra }}]"
-
-      - name: Verify ${{ matrix.extra }} imports
-        run: python -c "${{ matrix.verify }}; print('${{ matrix.extra }} imports OK')"
-
-  # Full test suites - need all deps
-  tests:
-    runs-on: macos-latest
-    needs: style
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: TTS
-            path: mlx_audio/tts/tests
-          - name: STT
-            path: mlx_audio/stt/tests
-          - name: STS
-            path: mlx_audio/sts/tests
-          - name: LID
-            path: mlx_audio/lid/tests
-          - name: Codec
-            path: mlx_audio/codec/tests
-          - name: VAD
-            path: mlx_audio/vad/tests
-          - name: V2A
-            path: mlx_audio/v2a/tests
-
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-
-      - name: Install all deps
-        run: pip install -e ".[all,dev]"
-
-      - name: Run ${{ matrix.name }} tests
-        run: pytest -s ${{ matrix.path }}/
+      - name: Verify sts imports
+        if: *pip_ready
+        env:
+          EXTRA: sts
+          CHECK_IMPORT: from mlx_audio.sts.voice_pipeline import VoicePipeline
+        run: *verify_extra
