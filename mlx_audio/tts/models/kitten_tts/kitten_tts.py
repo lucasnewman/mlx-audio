@@ -1,5 +1,6 @@
 import importlib
 import math
+import re
 import time
 from dataclasses import dataclass
 from numbers import Number
@@ -20,12 +21,12 @@ PHONEMIZER_INSTALL_MESSAGE = (
     "KittenTTS requires the optional 'phonemizer-fork' package for text processing. "
     "Install it with: pip install phonemizer-fork"
 )
+_CLOSING_DELIMITERS = "\"'”’»›)]}"
+_SENTENCE_END = re.compile(rf"[.!?][{re.escape(_CLOSING_DELIMITERS)}]*(?=\s)")
 
 
 def basic_english_tokenize(text: str) -> List[str]:
     """Basic English tokenizer that splits on whitespace and punctuation."""
-    import re
-
     return re.findall(r"\w+|[^\w\s]", text)
 
 
@@ -34,18 +35,19 @@ def ensure_punctuation(text: str) -> str:
     text = text.strip()
     if not text:
         return text
-    if text[-1] not in ".!?,;:":
+    if not text.rstrip(_CLOSING_DELIMITERS).endswith(tuple(".!?,;:")):
         text = text + ","
     return text
 
 
 def chunk_text(text: str, max_len: int = 400) -> List[str]:
     """Split text into chunks for processing long texts."""
-    import re
-
-    # Split after sentence-ending punctuation followed by whitespace, so decimals
-    # such as "3.5" stay intact and each sentence keeps its own "." / "?" / "!".
-    sentences = re.split(r"(?<=[.!?])\s+", text)
+    sentences = []
+    start = 0
+    for boundary in _SENTENCE_END.finditer(text):
+        sentences.append(text[start : boundary.end()])
+        start = boundary.end()
+    sentences.append(text[start:])
     chunks = []
 
     for sentence in sentences:
@@ -403,7 +405,7 @@ class Model(nn.Module):
         self._enable_activation_quant(config.activation_quant_modules or [])
 
         self._text_cleaner = TextCleaner()
-        self._preprocessor = TextPreprocessor()
+        self._preprocessor = TextPreprocessor(keep_punctuation=".!?")
         self._phonemizer = None
         self.voices: Dict[str, np.ndarray] = {}
 
@@ -470,11 +472,12 @@ class Model(nn.Module):
         if voice in self.speed_priors:
             speed = speed * self.speed_priors[voice]
 
-        phonemizer = self._get_phonemizer()
         for text in chunks:
             if clean_text:
                 text = self._preprocessor(text)
-            phonemes = phonemizer.phonemize([text])[0]
+                if not any(char.isalnum() for char in text):
+                    continue
+            phonemes = self._get_phonemizer().phonemize([text])[0]
             ref_id = min(len(text), self.voices[voice].shape[0] - 1)
             ref_s = mx.array(self.voices[voice][ref_id : ref_id + 1])
             for tokens in self._text_cleaner.token_chunks(
