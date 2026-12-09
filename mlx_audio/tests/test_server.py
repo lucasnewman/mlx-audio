@@ -145,6 +145,46 @@ def test_tts_speech(client, mock_model_provider):
         pytest.fail(f"Failed to read or validate MP3 content: {e}")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "model_type, options, expected_detail",
+    [
+        ("custom_voice", {"voice": "Vivian"}, "Use a Qwen3-TTS Base model"),
+        ("voice_design", {"instruct": "Warm narrator"}, "Use a Qwen3-TTS Base model"),
+        ("base", {"voice": "Vivian"}, "does not support 'voice'"),
+        ("base", {"instruct": "Warm narrator"}, "does not support 'instruct'"),
+        ("base", {"ref_audio": None}, "requires 'ref_audio'"),
+    ],
+)
+def test_tts_speech_rejects_invalid_qwen_clone_options(
+    client, mock_model_provider, tmp_path, stream, model_type, options, expected_detail
+):
+    from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model
+
+    model = Model.__new__(Model)
+    model.config = SimpleNamespace(tts_model_type=model_type)
+    model.generate_config = {}
+    model._sample_rate = 24000
+    mock_model_provider.load_model.return_value = model
+    reference = tmp_path / "reference.wav"
+    audio_write(reference, np.zeros(1600, dtype=np.int16), 16000)
+
+    response = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "qwen3_tts",
+            "input": "Hello",
+            "stream": stream,
+            "ref_audio": str(reference),
+            "ref_text": "Reference transcript",
+            **options,
+        },
+    )
+
+    assert response.status_code == 400
+    assert expected_detail in response.json()["detail"]
+
+
 def test_tts_speech_nonstream_bfloat16_audio(client, mock_model_provider):
     """A model emitting MLX bfloat16 audio must survive the non-stream path.
 

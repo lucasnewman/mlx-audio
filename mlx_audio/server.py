@@ -248,8 +248,10 @@ def _load_model_for_inference(model_name: str):
     return model_provider.load_model(model_name)
 
 
-async def _preflight_model_load(model_name: str) -> None:
-    """Load ``model_name`` synchronously and translate failures into HTTPException.
+async def _preflight_model_load(
+    model_name: str, *, speech_request: SpeechRequest | None = None
+) -> None:
+    """Load the model and validate speech options before committing HTTP headers.
 
     Routes that return a ``StreamingResponse`` commit the HTTP status + headers
     before the body generator runs, so any failure inside the inference worker
@@ -261,7 +263,7 @@ async def _preflight_model_load(model_name: str) -> None:
         handle = get_inference_broker().submit(
             endpoint_kind="model-load",
             model_name=model_name,
-            payload=None,
+            payload=speech_request,
         )
         while True:
             chunk = await _next_inference_chunk(handle)
@@ -388,7 +390,17 @@ class STTExecutionAdapter(BaseModelExecutionAdapter):
 
 class ModelLoadExecutionAdapter(BaseModelExecutionAdapter):
     def run_serial(self, request: InferenceRequest) -> None:
-        _load_model_for_inference(request.model_name)
+        model = _load_model_for_inference(request.model_name)
+        if request.payload is not None:
+            validate = getattr(model, "validate_tts_request", None)
+            if callable(validate):
+                options = request.payload.model_dump(
+                    exclude={"model"}, exclude_none=True
+                )
+                try:
+                    validate(**options)
+                except ValueError as exc:
+                    request.emit_error(HTTPException(status_code=400, detail=str(exc)))
         request.emit_done()
 
 
@@ -1078,7 +1090,7 @@ async def tts_speech(payload: SpeechRequest, request: Request):
                 detail=f"Reference audio file not found: {payload.ref_audio}",
             )
 
-    await _preflight_model_load(payload.model)
+    await _preflight_model_load(payload.model, speech_request=payload)
 
     handle = get_inference_broker().submit(
         endpoint_kind="tts",

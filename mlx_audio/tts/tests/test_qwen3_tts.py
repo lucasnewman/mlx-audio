@@ -1478,5 +1478,91 @@ class TestQwen3TTSQuantizedCheckpointLoad(unittest.TestCase):
             self.assertFalse(model.model_load_quant_predicate(path, linear))
 
 
+class TestQwen3TTSCloneRefValidation(unittest.TestCase):
+    """Non-Base models and conflicting speaker/instruct options reject clone refs (#557)."""
+
+    def _make_model(self, model_type: str):
+        model = _make_generation_test_model()
+        model.config.tts_model_type = model_type
+        model.config.tts_model_size = "1b7"
+        model.supported_speakers = ["Vivian"] if model_type == "custom_voice" else []
+        model.speech_tokenizer = MagicMock(has_encoder=True)
+        return model
+
+    def test_custom_voice_and_voice_design_reject_clone_refs_in_generate(self):
+        ref_audio = mx.zeros((2400,), dtype=mx.float32)
+        for model_type, extra in (
+            ("custom_voice", {"voice": "Vivian"}),
+            ("custom_voice", {"voice": None}),
+            ("voice_design", {"instruct": "Warm narrator voice"}),
+        ):
+            for ref_kwargs in (
+                {"ref_audio": ref_audio, "ref_text": "reference transcript"},
+                {"ref_audio": ref_audio},
+                {"ref_text": "reference transcript"},
+            ):
+                with self.subTest(
+                    model_type=model_type, extra=extra, refs=list(ref_kwargs)
+                ):
+                    model = self._make_model(model_type)
+                    with (
+                        patch.object(model, "generate_custom_voice") as custom_gen,
+                        patch.object(model, "generate_voice_design") as design_gen,
+                        patch(
+                            "mlx_audio.tts.models.qwen3_tts.qwen3_tts.load_audio"
+                        ) as mock_load,
+                    ):
+                        with self.assertRaisesRegex(
+                            ValueError, "do not support reference voice cloning"
+                        ):
+                            list(model.generate("Hello world", **extra, **ref_kwargs))
+                        custom_gen.assert_not_called()
+                        design_gen.assert_not_called()
+                        mock_load.assert_not_called()
+
+    def test_non_base_models_reject_clone_refs_in_batch_generate(self):
+        ref_audio = mx.zeros((2400,), dtype=mx.float32)
+        for model_type in ("custom_voice", "voice_design"):
+            with self.subTest(model_type=model_type):
+                model = self._make_model(model_type)
+                with self.assertRaisesRegex(
+                    ValueError, "do not support reference voice cloning"
+                ):
+                    list(
+                        model.batch_generate(
+                            ["Hello", "World"],
+                            ref_audio=ref_audio,
+                            ref_text="reference transcript",
+                        )
+                    )
+
+    def test_base_model_rejects_conflicting_or_incomplete_clone_options(self):
+        ref_audio = mx.zeros((2400,), dtype=mx.float32)
+        for kwargs, pattern in (
+            (
+                {"ref_audio": ref_audio, "ref_text": "ref", "voice": "Vivian"},
+                "does not support 'voice'",
+            ),
+            (
+                {"ref_audio": ref_audio, "ref_text": "ref", "instruct": "happy"},
+                "does not support 'instruct'",
+            ),
+            (
+                {"ref_text": "orphan transcript"},
+                "requires 'ref_audio'",
+            ),
+        ):
+            with self.subTest(kwargs=list(kwargs)):
+                model = self._make_model("base")
+                with (
+                    patch(
+                        "mlx_audio.tts.models.qwen3_tts.qwen3_tts.load_audio",
+                        return_value=ref_audio,
+                    ),
+                    self.assertRaisesRegex(ValueError, pattern),
+                ):
+                    list(model.generate("Hello world", **kwargs))
+
+
 if __name__ == "__main__":
     unittest.main()
