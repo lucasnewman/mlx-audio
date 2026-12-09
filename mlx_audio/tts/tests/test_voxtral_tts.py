@@ -235,4 +235,15 @@ class TestVoxtralStreamingContext(unittest.TestCase):
         streamed = mx.concatenate([c.audio for c in chunks])
 
         self.assertEqual(streamed.shape, offline.shape)
-        self.assertLess(mx.abs(streamed - offline).max().item(), 2e-5)
+        error = mx.abs(streamed - offline)
+        # Chunked and full-length decodes can differ by ~1.4e-3 within a chunk.
+        self.assertLess(error.max().item(), 2e-3)
+
+        # Insufficient left context shows up in the first codec frame after a join.
+        samples_per_frame = offline.size // n_frames
+        offset = 0
+        for chunk in chunks[:-1]:
+            offset += chunk.audio.size
+            with self.subTest(join_sample=offset):
+                first_frame_error = error[offset : offset + samples_per_frame]
+                self.assertLess(first_frame_error.max().item(), 2e-5)

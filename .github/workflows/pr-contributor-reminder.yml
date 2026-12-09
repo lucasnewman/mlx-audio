@@ -245,16 +245,33 @@ jobs:
               }
             );
             const styleJob = jobs.find((job) => job.name === "style");
-            const testJobs = jobs.filter(
-              (job) =>
+            // Baseline runs and open PRs can still use the previous matrix.
+            function isTestJob(job) {
+              return (
+                job.name === "tests" ||
                 job.name === "core" ||
                 job.name === "parity" ||
                 job.name.startsWith("modular (") ||
                 job.name.startsWith("tests (")
-            );
-            const failingTestJobs = testJobs.filter(
-              (job) => job.conclusion === "failure"
-            );
+              );
+            }
+            function failedChecks(testJobs) {
+              const names = new Set();
+              for (const job of testJobs) {
+                if (job.conclusion !== "failure") continue;
+                const failures = job.steps?.filter(
+                  (step) => step.conclusion === "failure"
+                );
+                if (failures?.length) {
+                  for (const step of failures) names.add(step.name);
+                } else {
+                  names.add(job.name);
+                }
+              }
+              return names;
+            }
+            const testJobs = jobs.filter(isTestJob);
+            const failingNames = [...failedChecks(testJobs)];
             const testsSettled =
               testJobs.length > 0 &&
               testJobs.every((job) =>
@@ -309,35 +326,32 @@ jobs:
               );
               return {
                 url: baselineRun.html_url,
-                conclusions: new Map(
-                  baselineJobs.map((job) => [job.name, job.conclusion])
-                ),
+                failures: failedChecks(baselineJobs.filter(isTestJob)),
               };
             }
 
             let testBody;
-            if (failingTestJobs.length > 0) {
+            if (failingNames.length > 0) {
               const baseline = await getMainTestBaseline();
-              const failingNames = failingTestJobs.map((job) => job.name);
               const failingList = failingNames
                 .map((name) => `- \`${name}\``)
                 .join("\n");
 
               if (!baseline) {
                 testBody = `${testMarker}
-            ⚠️ These **MLX-Audio test jobs failed** in [CI](${run.html_url}):
+            ⚠️ These **MLX-Audio test checks failed** in [CI](${run.html_url}):
 
             ${failingList}
 
             The bot could not compare them with the current \`main\` baseline. Review the job output to determine whether the failures are related to this PR.`;
               } else {
                 const prOnlyFailures = failingNames.filter(
-                  (name) => baseline.conclusions.get(name) !== "failure"
+                  (name) => !baseline.failures.has(name)
                 );
 
                 if (prOnlyFailures.length === 0) {
                   testBody = `${testMarker}
-            ⚠️ These **MLX-Audio test jobs failed** in [this PR's CI run](${run.html_url}), but the same jobs also fail on [the current \`main\` baseline](${baseline.url}):
+            ⚠️ These **MLX-Audio test checks failed** in both [this PR's CI run](${run.html_url}) and [the current \`main\` baseline](${baseline.url}):
 
             ${failingList}
 
@@ -347,7 +361,7 @@ jobs:
                     .map((name) => `- \`${name}\``)
                     .join("\n");
                   testBody = `${testMarker}
-            ⚠️ These **MLX-Audio test jobs fail only on this PR** while [the current \`main\` baseline](${baseline.url}) passes them:
+            ⚠️ These **MLX-Audio test checks failed on this PR** and have no matching failure on [the current \`main\` baseline](${baseline.url}):
 
             ${prOnlyList}
 
@@ -359,7 +373,7 @@ jobs:
             await updateFailureReminder({
               marker: testMarker,
               body: testBody,
-              failed: failingTestJobs.length > 0,
+              failed: failingNames.length > 0,
               settled: testsSettled,
               label: "MLX-Audio tests",
             });
