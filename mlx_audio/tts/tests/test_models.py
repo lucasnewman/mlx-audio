@@ -499,6 +499,69 @@ class TestKittenTTSModel(unittest.TestCase):
             tokens.extend(model._text_cleaner(" ") + chunk[1:-1])
         self.assertEqual(tokens, model._text_cleaner("one" + " zero" * 99))
 
+    def test_chunk_text_keeps_decimals_and_sentence_punctuation(self):
+        from mlx_audio.tts.models.kitten_tts.kitten_tts import chunk_text
+
+        self.assertEqual(
+            chunk_text("Prices rose 3.5 percent. Are you sure? Yes!", max_len=40),
+            ["Prices rose 3.5 percent.", "Are you sure?", "Yes!"],
+        )
+        self.assertEqual(
+            chunk_text("Wait... what?! Fine.", max_len=40),
+            ["Wait...", "what?!", "Fine."],
+        )
+
+    def test_chunk_text_keeps_closing_quotes_with_the_sentence(self):
+        from mlx_audio.tts.models.kitten_tts.kitten_tts import chunk_text
+
+        for quoted in ('"Sure?!"', "“Sure?!”", "‘Sure?!’", "(“Sure?!”)"):
+            with self.subTest(quoted=quoted):
+                self.assertEqual(
+                    chunk_text(f"{quoted} She nodded in agreement.", max_len=24),
+                    [quoted, "She nodded in agreement."],
+                )
+
+    def test_generate_passes_cleaned_sentences_to_phonemizer(self):
+        from mlx_audio.tts.models.kitten_tts import Model, ModelConfig
+
+        model = Model(ModelConfig.from_dict(self._config()))
+        model.voices["voice"] = np.zeros((1, 256), dtype=np.float32)
+        model._phonemizer = MagicMock()
+        phonemize = model._phonemizer.phonemize
+        # eSpeak omits empty utterances from its result.
+        phonemize.side_effect = lambda texts: [text for text in texts if text]
+        cases = [
+            ("3.5. Sure? Yes!", 8, ["three point five.", "sure?", "yes!"]),
+            ("Sure? Yes!", 400, ["sure? yes!"]),
+            (
+                "He asked, “Are you sure?” She nodded in agreement.",
+                32,
+                ["he asked are you sure?", "she nodded in agreement."],
+            ),
+            ("She paused. ... Then we left.", 16, ["she paused.", "then we left."]),
+            ("... ...", 4, []),
+            ("<br>", 400, []),
+        ]
+        for text, chunk_size, expected in cases:
+            with self.subTest(text=text):
+                phonemize.reset_mock()
+                with patch.object(Model, "__call__", return_value=mx.ones(32)):
+                    results = list(
+                        model.generate(
+                            text,
+                            voice="voice",
+                            chunk_size=chunk_size,
+                            crossfade_ms=0,
+                            fade_out_ms=0,
+                            tail_silence_ms=0,
+                        )
+                    )
+                self.assertEqual(
+                    [call.args[0] for call in phonemize.call_args_list],
+                    [[sentence] for sentence in expected],
+                )
+                self.assertEqual(len(results), len(expected))
+
     def test_phoneme_chunks_keep_words_together_unless_one_exceeds_the_limit(self):
         from mlx_audio.tts.models.kitten_tts.kitten_tts import TextCleaner
 
@@ -2174,6 +2237,53 @@ class TestChatterboxTurboModel(unittest.TestCase):
         # Both should be in result
         self.assertIn("ve.lstm.weight", result)
         self.assertIn("unknown.param", result)
+
+
+class TestChatterboxTurboPerCallVoice(unittest.TestCase):
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.T3")
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.S3Gen")
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.VoiceEncoder")
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.S3TokenizerV2")
+    def test_ref_audio_does_not_replace_built_in_voice(
+        self, mock_s3_tokenizer, mock_ve, mock_s3gen, mock_t3
+    ):
+        """A ref_audio clone applies to its own call, not to later calls."""
+        from mlx_audio.tts.models.chatterbox_turbo import (
+            ChatterboxTurboTTS,
+            Conditionals,
+        )
+        from mlx_audio.tts.models.chatterbox_turbo.models.t3 import T3Cond
+
+        built_in = Conditionals(
+            t3=T3Cond(
+                speaker_emb=mx.zeros((1, 256)),
+                cond_prompt_speech_tokens=mx.zeros((1, 4), dtype=mx.int32),
+            ),
+            gen={},
+        )
+        ref_audio = np.sin(np.linspace(0, 2000, 24000 * 6)).astype(np.float32)
+
+        model = ChatterboxTurboTTS(config_or_t3={})
+        model._conds = built_in
+        model.tokenizer = MagicMock(
+            return_value=MagicMock(input_ids=np.zeros((1, 4), dtype=np.int32))
+        )
+        model.t3.hp.speech_cond_prompt_len = 0
+        model.t3.hp.emotion_adv = False
+        model.t3.inference_turbo.return_value = mx.zeros((1, 4), dtype=mx.int32)
+        model.s3gen.inference.return_value = (mx.zeros((1, 100)), None)
+        model.ve.embeds_from_wavs.return_value = np.ones((1, 256), dtype=np.float32)
+        model._extract_conditionals = MagicMock(return_value=({}, mx.zeros((1, 4))))
+
+        list(model.generate("Hello there.", ref_audio=ref_audio, sample_rate=24000))
+        list(model.generate("Hello there."))
+
+        speaker_embs = [
+            call.kwargs["t3_cond"].speaker_emb.sum().item()
+            for call in model.t3.inference_turbo.call_args_list
+        ]
+        self.assertEqual(speaker_embs, [256.0, 0.0])
+        self.assertIs(model._conds, built_in)
 
 
 class TestChatterboxTurboConditionals(unittest.TestCase):

@@ -187,6 +187,21 @@ class _Language:
             )
         return words + (" " + self.year(year) if year else "")
 
+    def duration(self, hours, minutes, seconds):
+        if minutes > 59 or seconds > 59:
+            raise ValueError("Invalid duration")
+        units = self.data["duration_units"]
+        parts = [
+            self.amount(self.cardinal(count), units[unit])
+            for count, unit in (
+                (hours, "hours"),
+                (minutes, "minutes"),
+                (seconds, "seconds"),
+            )
+            if count
+        ]
+        return " ".join(parts) or self.amount(self.cardinal(0), units["seconds"])
+
     def time(self, hour, minute, ampm=None, source_period=None):
         if hour > 23 or minute > 59 or (ampm and not 1 <= hour <= 12):
             raise ValueError("Invalid time")
@@ -248,7 +263,8 @@ def _normalizer(code):
         "uri": r"[\w.+%-]+@[\w.-]+\.[A-Za-z]{2,}|(?:https?://|www\.)[^\s\[\]]+|(?<![\w.])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?:/[^\s\[\]]*)?",
         "date": r"(?<![\w-])(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4})(?![\w/-])",
         "named_date": rf"(?<!\w)(?:\d{{1,2}}[ -](?:{month_names})(?!\w)(?:[ ,\-]+\d{{4}})?|(?:{month_names})\s+\d{{1,2}}(?:,?\s+\d{{4}})?)(?!\w)",
-        "time": rf"(?:(?<!\w)(?:{periods})\s+)?(?<![\w.])\d{{1,2}}(?::\d{{2}}|\.\d{{2}}(?=\s*[ap]\.?m\.?)|(?=\s*(?:[ap]\.?m\.?|{markers})(?!\w)))(?:\s*[ap]\.?m\.?)?(?:\s*(?:{markers})(?!\w))?(?:\s+(?:{periods})(?!\w))?(?!\d)",
+        "duration": r"(?<!\w)(?<!\d:)\d{1,3}:\d{2}:\d{2}(?![\w:])",
+        "time": rf"(?:(?<!\w)(?:{periods})\s+)?(?<![\w.])\d{{1,2}}(?::\d{{2}}(?!:\d)|\.\d{{2}}(?=\s*[ap]\.?m\.?)|(?=\s*(?:[ap]\.?m\.?|{markers})(?!\w)))(?:\s*[ap]\.?m\.?)?(?:\s*(?:{markers})(?!\w))?(?:\s+(?:{periods})(?!\w))?(?!\d)",
         "money": rf"(?<!\w)[+-]?(?:{currencies})\s*[+-]?{_NUMBER}(?:\s*(?:{scales})(?!\w))?|(?<!\w)[+-]?{_NUMBER}\s+(?:{currencies})(?!\w)",
         "percent": rf"(?<!\w)-?{_NUMBER}\s*%",
         "version": r"(?<!\w)v\d+(?:\.\d+){2,}(?!\w)",
@@ -342,6 +358,8 @@ def normalise_text(text, lang="en"):
                     int(year) if year else None,
                     month_first,
                 )
+            if kind == "duration":
+                return language.duration(*map(int, token.split(":")))
             if kind == "time":
                 h = re.search(r"(\d{1,2})(?:[.:](\d{2}))?", token)
                 ampm = re.search(r"([ap])\.?m\.?", token, re.IGNORECASE)

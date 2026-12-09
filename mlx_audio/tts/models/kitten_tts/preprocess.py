@@ -205,7 +205,6 @@ _RE_EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[a-z]{2,}\b", re.IGNORECASE)
 _RE_HASHTAG = re.compile(r"#\w+")
 _RE_MENTION = re.compile(r"@\w+")
 _RE_HTML = re.compile(r"<[^>]+>")
-_RE_PUNCT = re.compile(r"[^\w\s]")
 _RE_SPACES = re.compile(r"\s+")
 
 # Number: do NOT match a leading minus if it is immediately preceded by a letter
@@ -789,9 +788,9 @@ def remove_mentions(text: str, replacement: str = "") -> str:
     return _RE_MENTION.sub(replacement, text)
 
 
-def remove_punctuation(text: str) -> str:
-    """Remove all punctuation characters."""
-    return _RE_PUNCT.sub(" ", text)
+def remove_punctuation(text: str, keep: str = "") -> str:
+    """Remove punctuation except for characters explicitly kept."""
+    return re.sub(rf"[^\w\s{re.escape(keep)}]", " ", text)
 
 
 def remove_extra_whitespace(text: str) -> str:
@@ -959,6 +958,7 @@ class TextPreprocessor:
         normalize_unicode: bool = True,
         remove_accents: bool = False,
         remove_extra_whitespace: bool = True,
+        keep_punctuation: str = "",
     ):
         self.config = {k: v for k, v in locals().items() if k != "self"}
         self._stopwords = stopwords
@@ -1024,7 +1024,7 @@ class TextPreprocessor:
         if cfg["remove_accents"]:
             text = remove_accents(text)
         if cfg["remove_punctuation"]:
-            text = remove_punctuation(text)
+            text = remove_punctuation(text, keep=cfg["keep_punctuation"])
         if cfg["lowercase"]:
             text = to_lowercase(text)
         if cfg["remove_stopwords"]:

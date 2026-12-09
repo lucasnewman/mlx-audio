@@ -10,7 +10,7 @@ on:
 
 jobs:
   docs-build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
@@ -20,8 +20,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install package and docs dependencies
-        run: pip install -e ".[all,docs]"
+      - name: Install docs dependencies
+        run: python .github/scripts/install_docs_dependencies.py
 
       - name: Build docs
         run: mkdocs build --strict

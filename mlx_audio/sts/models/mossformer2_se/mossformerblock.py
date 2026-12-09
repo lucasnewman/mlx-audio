@@ -66,9 +66,10 @@ class MossFormerBlock(nn.Module):
         elif norm_type == "layernorm":
             norm_klass = nn.LayerNorm
 
-        # Rotary positional embedding for attention
+        # Rotary positional embedding for attention. traditional=True rotates
+        # adjacent pairs, as rotary_embedding_torch does in the PyTorch original.
         rotary_pos_emb = nn.RoPE(
-            dims=min(32, query_key_dim), traditional=False, base=10000
+            dims=min(32, query_key_dim), traditional=True, base=10000
         )
 
         # Create a list of attention layers using FLASH_ShareA_FFConvM

@@ -57,9 +57,10 @@ class MossFormerBlock_GFSMN(nn.Module):
         self.group_size = group_size
         self.depth = depth
 
-        # Rotary positional embedding
+        # Rotary positional embedding. traditional=True rotates adjacent pairs,
+        # as rotary_embedding_torch does in the PyTorch original.
         rotary_pos_emb = nn.RoPE(
-            dims=min(32, query_key_dim), traditional=False, base=10000
+            dims=min(32, query_key_dim), traditional=True, base=10000
         )
 
         # Create a list of Gated FSMN blocks
