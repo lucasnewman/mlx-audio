@@ -326,7 +326,7 @@ The Studio UI is a Next.js application located in `mlx_audio/ui/`. It provides:
 
 ### Running the UI Separately
 
-If you prefer to run the UI outside the server process:
+To run the UI separately from a source checkout:
 
 ```bash
 cd mlx_audio/ui
@@ -374,3 +374,6 @@ pip install "mlx-audio[server]"
 ```
 
 This installs FastAPI, Uvicorn, and python-multipart.
+The Python package also includes the Studio UI. To use `--start-ui`, install
+Node.js and npm and run the server from a writable Python environment. The
+server runs `npm install` in the packaged UI directory before launching Next.js.

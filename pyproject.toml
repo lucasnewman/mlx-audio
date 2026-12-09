@@ -150,6 +150,8 @@ include-package-data = true
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["mlx_audio", "mlx_audio.*"]
+# The UI is package data. Skip npm dependencies during Python package discovery.
+exclude = ["mlx_audio.ui", "mlx_audio.ui.*"]
 
 [tool.setuptools.package-data]
 mlx_audio = [
@@ -158,6 +160,13 @@ mlx_audio = [
     "tts/*.css",
     "tts/**/*.json",
     "tts/static/**/*",
+    "ui/package.json",
+    "ui/components.json",
+    "ui/tsconfig.json",
+    "ui/*.config.mjs",
+    "ui/*.config.ts",
+    "ui/app/**/*",
+    "ui/components/**/*",
 ]
 "mlx_audio.sts.models.nemotron_reuse" = ["README.md"]
 "mlx_audio.v2a.models.hunyuanvideo_foley" = ["README.md"]

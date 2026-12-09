@@ -59,6 +59,7 @@ from mlx_audio.server_inference import (
     InferenceRequest,
     InferenceResultChunk,
 )
+from mlx_audio.server_ui import require_ui_assets
 from mlx_audio.stt.streaming import StreamingSession
 from mlx_audio.tts.continuous import TTSBatchItem, TTSBatchOptions
 from mlx_audio.utils import load_model, promote_bfloat16_audio, resample_audio
@@ -2121,7 +2122,7 @@ class MLXAudioStudioServer:
 
     def start_ui_background(self):
         """Start UI with logs redirected to file"""
-        ui_path = Path(__file__).parent / "ui"
+        ui_path = require_ui_assets(Path(__file__).parent / "ui")
 
         try:
             # Install deps silently

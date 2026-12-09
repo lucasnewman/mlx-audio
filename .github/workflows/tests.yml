@@ -61,6 +61,12 @@ jobs:
           python -c "from mlx_audio.dsp import stft, mel_filters; print('DSP OK')"
           python -c "from mlx_audio.utils import stft; import sys; assert 'mlx_audio.tts.utils' not in sys.modules; print('Lazy imports OK')"
 
+      - name: Verify Studio UI release artifacts
+        run: |
+          python -m pip install build
+          python -m build
+          python tests/check_studio_ui_dist.py dist
+
       - name: Run core tests
         if: ${{ !cancelled() && steps.ffmpeg.outcome == 'success' }}
         run: pytest -s mlx_audio/tests/
