@@ -288,6 +288,36 @@ class TestZonos2TextNorm(unittest.TestCase):
             normalizer.normalize("3:30 pm today", "en"), "three thirty p m today"
         )
 
+    def test_yearless_month_date_keeps_separator_before_next_word(self):
+        normalizer = TTSTextNormalizer()
+        # Without a year, trailing whitespace or a comma after the day must stay
+        # outside the match so the next word or number is not glued onto the day.
+        self.assertEqual(
+            normalizer.normalize("On May 5 we leave.", "en"),
+            "On may fifth we leave.",
+        )
+        self.assertEqual(
+            normalizer.normalize("May 5, and bring snacks.", "en"),
+            "may fifth, and bring snacks.",
+        )
+        self.assertEqual(
+            normalizer.normalize("May 5, 10 people came.", "en"),
+            "may fifth, ten people came.",
+        )
+        self.assertEqual(
+            normalizer.normalize("Jan 12th is Monday.", "en"),
+            "january twelfth is Monday.",
+        )
+        # Dates with a 4-digit year still consume the comma/space separator.
+        self.assertEqual(
+            normalizer.normalize("On Mar 3, 2026 we leave.", "en"),
+            "On march third twenty twenty six we leave.",
+        )
+        self.assertEqual(
+            normalizer.normalize("On Mar 3 2026 we leave.", "en"),
+            "On march third twenty twenty six we leave.",
+        )
+
     def test_non_english_text_passes_through(self):
         normalizer = TTSTextNormalizer()
         self.assertFalse(normalizer.supported("fr"))

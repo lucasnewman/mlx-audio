@@ -144,11 +144,14 @@ _ISO_DATE_RE = re.compile(r"\b(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2}
 _SLASH_DATE_RE = re.compile(
     r"\b(?P<month>\d{1,2})/(?P<day>\d{1,2})/(?P<year>\d{2,4})\b"
 )
+# The comma/whitespace separator before a year is only consumed when a 4-digit
+# year follows, so a yearless date ("May 5 we leave", "May 5, and ...") keeps
+# its trailing punctuation and space intact.
 _MONTH_DATE_RE = re.compile(
     r"\b(?P<month>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|"
     r"jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|"
     r"nov(?:ember)?|dec(?:ember)?)\.?\s+"
-    r"(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:,\s*|\s+)?(?P<year>\d{4})?\b",
+    r"(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:(?:,\s*|\s+)(?P<year>\d{4}))?\b",
     re.IGNORECASE,
 )
 # The whitespace before am/pm is only consumed when am/pm follows, so a bare time
