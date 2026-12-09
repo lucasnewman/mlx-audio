@@ -212,6 +212,34 @@ class Model(nn.Module):
     def model_type(self) -> str:
         return "qwen3_tts"
 
+    def validate_tts_request(
+        self, *, ref_audio=None, ref_text=None, voice=None, instruct=None, **kwargs
+    ) -> None:
+        """Check cloning options before loading reference audio or starting synthesis."""
+        if ref_audio is None and ref_text is None:
+            return
+        tts_model_type = getattr(self.config, "tts_model_type", "base")
+        if tts_model_type != "base":
+            raise ValueError(
+                f"Qwen3-TTS '{tts_model_type}' models do not support reference "
+                "voice cloning (ref_audio/ref_text). Use a Qwen3-TTS Base model "
+                "for voice cloning, or omit ref_audio and ref_text."
+            )
+        if ref_audio is None:
+            raise ValueError(
+                "Qwen3-TTS reference voice cloning requires 'ref_audio' "
+                "when 'ref_text' is provided."
+            )
+        if voice is not None:
+            raise ValueError(
+                "Qwen3-TTS reference voice cloning does not support 'voice'; "
+                "omit 'voice' when passing ref_audio/ref_text."
+            )
+        if instruct is not None:
+            raise ValueError(
+                "Qwen3-TTS reference voice cloning does not support 'instruct'."
+            )
+
     def supports_tts_batch(
         self,
         *,
@@ -1218,15 +1246,10 @@ class Model(nn.Module):
         repetition_penalty = options["repetition_penalty"]
 
         # Route to appropriate method based on model type
+        self.validate_tts_request(
+            ref_audio=ref_audio, ref_text=ref_text, voice=voice, instruct=instruct
+        )
         tts_model_type = getattr(self.config, "tts_model_type", "base")
-        has_ref = ref_audio is not None or ref_text is not None
-
-        if has_ref and tts_model_type != "base":
-            raise ValueError(
-                f"Qwen3-TTS '{tts_model_type}' models do not support reference "
-                "voice cloning (ref_audio/ref_text). Use a Qwen3-TTS Base model "
-                "for voice cloning, or omit ref_audio and ref_text."
-            )
 
         if tts_model_type == "voice_design":
             if not instruct:
@@ -1271,21 +1294,7 @@ class Model(nn.Module):
             )
             return
 
-        if has_ref:
-            if ref_audio is None:
-                raise ValueError(
-                    "Qwen3-TTS reference voice cloning requires 'ref_audio' "
-                    "when 'ref_text' is provided."
-                )
-            if voice is not None:
-                raise ValueError(
-                    "Qwen3-TTS reference voice cloning does not support 'voice'; "
-                    "omit 'voice' when passing ref_audio/ref_text."
-                )
-            if instruct is not None:
-                raise ValueError(
-                    "Qwen3-TTS reference voice cloning does not support 'instruct'."
-                )
+        if ref_audio is not None:
             ref_audio = load_audio(ref_audio, sample_rate=self.sample_rate)
 
         # Base model generation
