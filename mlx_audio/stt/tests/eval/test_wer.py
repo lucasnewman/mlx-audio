@@ -1,3 +1,5 @@
+import pytest
+
 from mlx_audio.stt.eval.wer import aggregate_wer, compute_wer
 
 
@@ -25,6 +27,21 @@ def test_compute_wer_insertion():
     result = compute_wer("hello", "hello world")
     assert result.insertions == 1
     assert result.wer == 1.0
+
+
+@pytest.mark.parametrize(
+    "reference,hypothesis,counts",
+    [
+        ("", "", (0, 0, 0)),
+        ("", "a b", (0, 0, 2)),
+        ("a b", "", (0, 2, 0)),
+        # Two substitutions tie with a deletion and an insertion.
+        ("a b", "b a", (2, 0, 0)),
+    ],
+)
+def test_compute_wer_alignment_counts(reference, hypothesis, counts):
+    result = compute_wer(reference, hypothesis)
+    assert (result.substitutions, result.deletions, result.insertions) == counts
 
 
 def test_aggregate_wer_reports_micro_and_macro():
