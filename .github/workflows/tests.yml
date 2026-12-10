@@ -69,11 +69,11 @@ jobs:
 
       - name: Run core tests
         if: ${{ !cancelled() && steps.ffmpeg.outcome == 'success' }}
-        run: pytest -s mlx_audio/tests/
+        run: pytest -n 4 --dist=worksteal mlx_audio/tests/
 
       - name: Run TTS tests
         if: *deps_ready
-        run: pytest -s mlx_audio/tts/tests/
+        run: pytest -n 4 --dist=worksteal mlx_audio/tts/tests/
 
       - name: Run STT tests
         if: *deps_ready

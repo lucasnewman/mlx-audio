@@ -55,7 +55,10 @@ def fake_snac_decode(code_list):
 @contextmanager
 def snac_lm(module_path, start_of_speech, end_of_speech, audio_offset):
     module = importlib.import_module(module_path)
-    with patch("transformers.AutoTokenizer"):
+    with patch(
+        "transformers.AutoTokenizer.from_pretrained",
+        return_value=lambda text: SimpleNamespace(input_ids=text.split()),
+    ):
         model = module.Model(module.ModelConfig(**TINY_LM))
     model.prepare_input_ids = lambda *args, **kwargs: mx.array([[1, 2, 3]])
     # Four 7-code frames between the speech markers.

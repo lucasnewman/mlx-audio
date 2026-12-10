@@ -653,7 +653,8 @@ class TestBarkModel(unittest.TestCase):
             codec_config={},
         )
 
-        model = Model(config)
+        with patch("mlx_audio.tts.models.bark.bark.BertTokenizer.from_pretrained"):
+            model = Model(config)
 
         # Test with transformer weights
         weights = {
@@ -822,7 +823,7 @@ class TestLlamaModel(unittest.TestCase):
             "layer_types": ["full_attention"] * 28,
         }
 
-    @patch("transformers.AutoTokenizer")
+    @patch("mlx_audio.tts.models.llama.llama.AutoTokenizer")
     def test_init(self, mock_tokenizer):
         """Test LlamaModel initialization."""
         from mlx_audio.tts.models.llama.llama import Model, ModelConfig
@@ -839,8 +840,10 @@ class TestLlamaModel(unittest.TestCase):
 
         # Check that model was created
         self.assertIsInstance(model, Model)
+        mock_tokenizer.from_pretrained.assert_called_once_with(config.tokenizer_name)
+        self.assertIs(model.tokenizer, mock_tokenizer_instance)
 
-    @patch("transformers.AutoTokenizer")
+    @patch("mlx_audio.tts.models.llama.llama.AutoTokenizer")
     def test_generate(self, mock_tokenizer):
         """Test generate method."""
         from mlx_audio.tts.models.llama.llama import Model, ModelConfig
@@ -849,12 +852,11 @@ class TestLlamaModel(unittest.TestCase):
         mock_tokenizer_instance = MagicMock()
 
         def mock_tokenize(text, return_tensors=None):
-            result = MagicMock()
-            result.input_ids = mx.array([[1, 2, 3, 4]], dtype=mx.int64)
-            return result
+            return SimpleNamespace(
+                input_ids=mx.arange(len(text.split()), dtype=mx.int64)[None, :]
+            )
 
         mock_tokenizer_instance.side_effect = mock_tokenize
-        mock_tokenizer_instance.__call__ = mock_tokenize
         mock_tokenizer.from_pretrained.return_value = mock_tokenizer_instance
 
         config = ModelConfig(**self._default_config)
@@ -1132,7 +1134,7 @@ class TestOuteTTSModel(unittest.TestCase):
             "vocab_size": 134400,
         }
 
-    @patch("transformers.AutoTokenizer")
+    @patch("mlx_audio.tts.models.outetts.outetts.AutoTokenizer")
     def test_init(self, mock_tokenizer):
         """Test initialization."""
         from mlx_audio.tts.models.outetts.outetts import Model, ModelConfig
@@ -1149,8 +1151,10 @@ class TestOuteTTSModel(unittest.TestCase):
 
         # Check that model was created
         self.assertIsInstance(model, Model)
+        mock_tokenizer.from_pretrained.assert_called_once_with(config.tokenizer_name)
+        self.assertIs(model.tokenizer, mock_tokenizer_instance)
 
-    @patch("transformers.AutoTokenizer")
+    @patch("mlx_audio.tts.models.outetts.outetts.AutoTokenizer")
     def test_generate(self, mock_tokenizer):
         """Test generate method."""
         from mlx_audio.tts.models.outetts.outetts import Model, ModelConfig
@@ -3899,22 +3903,21 @@ class TestQwen3TTSGenerateICL(unittest.TestCase):
         model.speech_tokenizer.has_encoder = False
         ref_audio = mx.random.normal((24000,))
 
-        with patch.object(model, "_generate_icl") as mock_icl:
-            mock_icl.return_value = iter([])
-            # This will fall through to the non-ICL base path
-            # which would call _generate_base or similar
-            try:
-                list(
-                    model.generate(
-                        text="Hello",
-                        ref_audio=ref_audio,
-                        ref_text="Ref",
-                    )
+        with (
+            patch.object(model, "_generate_icl") as mock_icl,
+            patch.object(
+                model,
+                "_prepare_generation_inputs",
+                wraps=model._prepare_generation_inputs,
+            ) as prepare_base,
+        ):
+            list(
+                model.generate(
+                    text="Hello", ref_audio=ref_audio, ref_text="Ref", max_tokens=1
                 )
-            except Exception:
-                pass  # May fail in non-ICL path, that's fine
+            )
 
-        # Should NOT have called _generate_icl
+        prepare_base.assert_called_once()
         mock_icl.assert_not_called()
 
     def test_generate_routing_no_icl_without_ref_text(self):
@@ -3922,19 +3925,21 @@ class TestQwen3TTSGenerateICL(unittest.TestCase):
         model = self._make_icl_model()
         ref_audio = mx.random.normal((24000,))
 
-        with patch.object(model, "_generate_icl") as mock_icl:
-            mock_icl.return_value = iter([])
-            try:
-                list(
-                    model.generate(
-                        text="Hello",
-                        ref_audio=ref_audio,
-                        ref_text=None,
-                    )
+        with (
+            patch.object(model, "_generate_icl") as mock_icl,
+            patch.object(
+                model,
+                "_prepare_generation_inputs",
+                wraps=model._prepare_generation_inputs,
+            ) as prepare_base,
+        ):
+            list(
+                model.generate(
+                    text="Hello", ref_audio=ref_audio, ref_text=None, max_tokens=1
                 )
-            except Exception:
-                pass
+            )
 
+        prepare_base.assert_called_once()
         mock_icl.assert_not_called()
 
     def test_batch_supports_shared_ref_but_not_continuous(self):

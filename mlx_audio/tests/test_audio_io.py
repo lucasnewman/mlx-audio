@@ -502,13 +502,13 @@ if __name__ == "__main__":
 class TestAudioIOCAF:
     """Test reading Core Audio Format, the macOS native recording container."""
 
-    @pytest.fixture
-    def caf_file(self, tmp_path):
+    @pytest.fixture(scope="class")
+    def caf_file(self, tmp_path_factory):
         """Encode one second of 440 Hz mono audio into a CAF container."""
         samplerate = 16000
         t = np.linspace(0, 1.0, samplerate, endpoint=False)
         pcm = (np.sin(2 * np.pi * 440 * t) * 0.5 * 32767).astype(np.int16)
-        path = tmp_path / "recording.caf"
+        path = tmp_path_factory.mktemp("caf") / "recording.caf"
         subprocess.run(
             [
                 "ffmpeg",
@@ -593,10 +593,10 @@ def _dominant_frequency(samples, rate):
 class TestAudioIOMultiTrack:
     """ffmpeg uses the metadata of the first track it can decode samples from."""
 
-    @pytest.fixture
-    def two_track_mp4(self, tmp_path):
+    @pytest.fixture(scope="class")
+    def two_track_mp4(self, tmp_path_factory):
         """Track a:0 is 400 Hz at 16 kHz mono; a:1, the default, is 800 Hz stereo."""
-        path = tmp_path / "two_tracks.mp4"
+        path = tmp_path_factory.mktemp("multi-track") / "two_tracks.mp4"
         subprocess.run(
             [
                 "ffmpeg",
@@ -811,6 +811,7 @@ class TestAudioIOFormatDetection:
             data, read_rate = read(source, dtype="int16")
             assert read_rate == rate
             np.testing.assert_array_equal(data, expected)
+        return expected
 
     def test_wav(self, tmp_path):
         path = tmp_path / "clip.wav"
@@ -901,10 +902,9 @@ class TestAudioIOFormatDetection:
         tagged = tmp_path / f"tagged{plain.suffix}"
         tagged.write_bytes(self._id3_tag(300) + self._id3_tag(120) + plain.read_bytes())
 
-        np.testing.assert_array_equal(
-            read(tagged, dtype="int16")[0], read(plain, dtype="int16")[0]
-        )
-        self._assert_detected(tagged, ".wav", tmp_path)
+        tagged_audio = self._assert_detected(tagged, ".wav", tmp_path)
+        plain_audio, _ = read(plain, dtype="int16")
+        np.testing.assert_array_equal(tagged_audio, plain_audio)
 
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_padding_after_id3_tag(self, tmp_path):
@@ -913,10 +913,9 @@ class TestAudioIOFormatDetection:
         tagged = tmp_path / "tagged.aac"
         tagged.write_bytes(self._id3_tag(64) + bytes(417) + plain.read_bytes())
 
-        np.testing.assert_array_equal(
-            read(tagged, dtype="int16")[0], read(plain, dtype="int16")[0]
-        )
-        self._assert_detected(tagged, ".wav", tmp_path)
+        tagged_audio = self._assert_detected(tagged, ".wav", tmp_path)
+        plain_audio, _ = read(plain, dtype="int16")
+        np.testing.assert_array_equal(tagged_audio, plain_audio)
 
     def test_extension_names_the_format_after_id3_tag(self, tmp_path, monkeypatch):
         """Unknown bytes after the tag: an .ogg file goes to ffmpeg, not to MP3."""

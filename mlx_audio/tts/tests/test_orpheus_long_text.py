@@ -44,7 +44,7 @@ END_OF_SPEECH = 128258
 
 
 def run_generate(text, tokens, **kwargs):
-    with patch("transformers.AutoTokenizer"):
+    with patch.object(llama.AutoTokenizer, "from_pretrained"):
         model = llama.Model(
             llama.ModelConfig(
                 model_type="llama",
