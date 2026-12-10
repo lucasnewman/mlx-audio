@@ -151,7 +151,7 @@ include-package-data = true
 where = ["."]
 include = ["mlx_audio", "mlx_audio.*"]
 # The UI is package data. Skip npm dependencies during Python package discovery.
-exclude = ["mlx_audio.ui", "mlx_audio.ui.*"]
+exclude = ["mlx_audio.ui.node_modules", "mlx_audio.ui.node_modules.*"]
 
 [tool.setuptools.package-data]
 mlx_audio = [
