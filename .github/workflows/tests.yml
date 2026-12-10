@@ -77,7 +77,7 @@ jobs:
 
       - name: Run STT tests
         if: *deps_ready
-        run: pytest -s mlx_audio/stt/tests/
+        run: pytest -n 4 --dist=worksteal mlx_audio/stt/tests/
 
       - name: Run STS tests
         if: *deps_ready

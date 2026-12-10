@@ -82,9 +82,10 @@ def test_cancel_mid_stream_then_reset():
 
 
 def test_feed_from_another_thread_matches_single_thread():
+    mx.random.seed(90)
     model = _unified_model()
     audio = _audio(40 * 1280 + 500)
-    expected = _run(model.create_streaming_session(language="en-US"), audio, feed=1280)
+    reference = model.create_streaming_session(language="en-US")
     session = model.create_streaming_session(language="en-US")
 
     def producer():
@@ -94,11 +95,23 @@ def test_feed_from_another_thread_matches_single_thread():
 
     t = threading.Thread(target=producer)
     t.start()
-    parts = []
+    parts, expected = [], []
+    consumed = 0
     while not session.done:
         parts.extend(session.step(max_decode_tokens=3))
+        # Replay the same batches from the original PCM. Different GPU batch shapes
+        # can round near-tied logits differently even on a single thread.
+        end = session._buffered.total_samples
+        if end > consumed:
+            reference.feed(audio[consumed:end])
+            consumed = end
+        if session.done:
+            reference.close()
+        expected.extend(reference.step(max_decode_tokens=3))
     t.join()
-    assert "".join(parts) == expected
+    assert consumed == audio.size
+    assert reference.done and expected
+    assert "".join(parts) == "".join(expected)
 
 
 def test_two_sessions_interleaved_do_not_share_state():
@@ -183,7 +196,7 @@ def test_server_pattern_keeps_up_with_large_messages(message_ms):
         session.feed(audio[start : start + message])
         session.step(max_decode_tokens=8)
         assert session._pending_frames == 0
-    assert session._queued < 2 * message + session._buffered.chunk_samples
+        assert session._queued < 2 * message + session._buffered.chunk_samples
 
 
 def test_undecoded_frames_count_against_the_input_limit():

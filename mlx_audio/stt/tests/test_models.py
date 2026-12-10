@@ -9,6 +9,7 @@ from unittest.mock import ANY, MagicMock, PropertyMock, patch
 
 import mlx.core as mx
 import numpy as np
+import pytest
 
 from mlx_audio.audio_io import write as audio_write
 
@@ -123,9 +124,19 @@ class TestWhisperModel(unittest.TestCase):
         }
         mock_mx_load.return_value = dummy_weights
 
-        model_instance = self.Model.from_pretrained(
-            path_or_hf_repo="mlx-community/whisper-tiny-asr-fp16", dtype=mx.float32
-        )
+        with (
+            patch(
+                "transformers.WhisperProcessor.from_pretrained",
+                side_effect=OSError("processor files are missing"),
+            ) as load_processor,
+            pytest.warns(UserWarning, match="Could not load WhisperProcessor"),
+        ):
+            model_instance = self.Model.from_pretrained(
+                path_or_hf_repo="mlx-community/whisper-tiny-asr-fp16", dtype=mx.float32
+            )
+
+        load_processor.assert_called_once_with("dummy_path")
+        self.assertIsNone(model_instance._processor)
 
         self.assertIsInstance(model_instance, self.Model)
         self.assertEqual(model_instance.dims.n_mels, dummy_config["n_mels"])
