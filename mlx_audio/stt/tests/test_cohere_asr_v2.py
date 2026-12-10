@@ -1,13 +1,20 @@
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from tokenizers import Tokenizer, models
 from mlx.utils import tree_flatten
 
 from mlx_audio.convert import build_quant_predicate
-from mlx_audio.stt.models.cohere_asr_v2 import Model, ModelConfig, load_source_weights
+from mlx_audio.stt.models.cohere_asr_v2 import (
+    Model,
+    ModelConfig,
+    copy_supporting_files,
+    load_source_weights,
+)
 from mlx_audio.stt.models.cohere_asr_v2.alignment import ctc_spans
 from mlx_audio.stt.utils import MODEL_REMAPPING
 from mlx_audio.utils import get_model_class
@@ -99,12 +106,34 @@ def test_released_alignment_config(boundary_layer):
         "hidden_size": 256,
         "kernel_size": 5,
         "word_boundary_dilations": [1, 2, 4, 8],
+        "word_boundary_window_frames": 32,
+        "word_boundary_penalty": 0.08,
+        "word_boundary_min_duration_frames": 4,
     }
     parsed = ModelConfig.from_dict(config)
     assert parsed.word_timestamp_layer == 8
     assert parsed.word_timestamp_vocab_size == 14965
     assert parsed.word_boundary_layer == boundary_layer
     assert parsed.word_boundary_hidden_size == 256
+    assert parsed.word_boundary_window_frames == 32
+    assert parsed.word_boundary_penalty == 0.08
+    assert parsed.word_boundary_min_duration_frames == 4
+
+
+def test_word_timestamps_are_assigned_to_nearest_segment():
+    from mlx_audio.stt.models.cohere_asr_v2.cohere_asr_v2 import _assign_timed_words
+
+    segments = [
+        {"start": 0.0, "end": 0.24, "text": "first"},
+        {"start": 0.245, "end": 0.49, "text": "second"},
+        {"start": 0.49, "end": 0.7, "text": ""},
+    ]
+    _assign_timed_words(segments, [("edge", 0.245, 0.27)])
+    assert segments[0]["words"] == []
+    assert segments[1]["words"] == [
+        {"word": "edge", "text": "edge", "start": 0.24, "end": 0.27}
+    ]
+    assert segments[2]["words"] == []
 
 
 @pytest.mark.parametrize("sharded", [False, True])
@@ -124,6 +153,35 @@ def test_weight_loader_excludes_fp8_calibration(tmp_path, sharded):
         str(tmp_path / "fp8_scales.safetensors"), {"calibration": mx.ones(1)}
     )
     assert set(load_source_weights(tmp_path)) == {"a", "b"}
+
+
+def test_copy_supporting_files_preserves_alignment_tokenizer(tmp_path):
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    tokenizer = source / "alignment_tokenizer" / "tokenizer.json"
+    tokenizer.parent.mkdir(parents=True)
+    tokenizer.write_text('{"alignment": true}')
+
+    copy_supporting_files(source, destination)
+
+    assert (destination / "alignment_tokenizer" / "tokenizer.json").read_text() == (
+        '{"alignment": true}'
+    )
+
+
+def test_post_load_hook_loads_alignment_tokenizer(tmp_path):
+    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    alignment_dir = tmp_path / "alignment_tokenizer"
+    alignment_dir.mkdir()
+    Tokenizer(
+        models.WordLevel({"[UNK]": 0, "▁": 1}, unk_token="[UNK]")
+    ).save(str(alignment_dir / "tokenizer.json"))
+    model = SimpleNamespace(_frontend=SimpleNamespace(config=SimpleNamespace()))
+
+    Model.post_load_hook(model, tmp_path)
+
+    assert model._alignment_tokenizer.token_to_id("▁") == 1
 
 
 def test_source_alignment_weights_and_quantized_reload():

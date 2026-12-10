@@ -20,6 +20,26 @@ from mlx_audio.stt.models.cohere_asr.audio import CohereAudioFrontend
 from mlx_audio.stt.models.cohere_asr.config import PreprocessorConfig
 
 
+def _assign_timed_words(segments, timed):
+    for segment in segments:
+        segment["words"] = []
+    for word, start, end in timed:
+        segment = min(
+            segments,
+            key=lambda item: 0
+            if item["start"] <= start < item["end"]
+            else min(abs(start - item["start"]), abs(start - item["end"])),
+        )
+        segment["words"].append(
+            {
+                "word": word,
+                "text": word,
+                "start": round(start, 2),
+                "end": round(end, 2),
+            }
+        )
+
+
 @dataclass
 class ModelConfig:
     encoder_config: dict
@@ -35,6 +55,9 @@ class ModelConfig:
     word_boundary_hidden_size: int = 256
     word_boundary_kernel_size: int = 5
     word_boundary_dilations: tuple = (1, 2, 4, 8)
+    word_boundary_window_frames: int = 48
+    word_boundary_penalty: float = 0.05
+    word_boundary_min_duration_frames: int = 6
 
     @classmethod
     def from_dict(cls, value):
@@ -49,6 +72,9 @@ class ModelConfig:
             ("hidden_size", "word_boundary_hidden_size"),
             ("kernel_size", "word_boundary_kernel_size"),
             ("word_boundary_dilations", "word_boundary_dilations"),
+            ("word_boundary_window_frames", "word_boundary_window_frames"),
+            ("word_boundary_penalty", "word_boundary_penalty"),
+            ("word_boundary_min_duration_frames", "word_boundary_min_duration_frames"),
         ):
             if source in alignment:
                 value[target] = alignment[source]
@@ -314,6 +340,7 @@ class Model(nn.Module):
             self.word_boundary_head = WordBoundaryHead(c)
         self._frontend = CohereAudioFrontend(PreprocessorConfig())
         self._tokenizer = None
+        self._alignment_tokenizer = None
 
     @property
     def sample_rate(self):
@@ -395,7 +422,14 @@ class Model(nn.Module):
 
     @classmethod
     def post_load_hook(cls, model, model_path):
-        model._tokenizer = Tokenizer.from_file(str(Path(model_path) / "tokenizer.json"))
+        model_path = Path(model_path)
+        model._tokenizer = Tokenizer.from_file(str(model_path / "tokenizer.json"))
+        alignment_tokenizer_path = model_path / "alignment_tokenizer" / "tokenizer.json"
+        model._alignment_tokenizer = (
+            Tokenizer.from_file(str(alignment_tokenizer_path))
+            if alignment_tokenizer_path.is_file()
+            else None
+        )
         path = Path(model_path) / "processor_config.json"
         if path.exists():
             settings = json.loads(path.read_text()).get("feature_extractor", {})
@@ -470,6 +504,16 @@ class Model(nn.Module):
             or self.config.word_boundary_layer is None
         ):
             raise ValueError("This checkpoint does not contain word timestamp heads")
+        if word_timestamps and self._alignment_tokenizer is None:
+            raise ValueError(
+                "Word timestamps require alignment_tokenizer/tokenizer.json from the checkpoint"
+            )
+        if word_timestamps:
+            blank_id = self._alignment_tokenizer.token_to_id("▁")
+            if blank_id is None or blank_id + 1 != self.config.word_timestamp_vocab_size:
+                raise ValueError(
+                    "Alignment tokenizer blank ID does not match the word timestamp head vocabulary"
+                )
         started = time.perf_counter()
         if isinstance(audio, (str, Path)):
             waveform = load_audio(str(audio), sr=self.sample_rate)
@@ -497,6 +541,9 @@ class Model(nn.Module):
             1600,
         )
         segments, generated, position = [], 0, 0
+        timestamp_chunks: list[dict] = []
+        if word_timestamps:
+            from .alignment import _detect_quiet_spans
         while position < len(waveform):
             end = min(position + chunk_size, len(waveform))
             if end < len(waveform):
@@ -529,37 +576,103 @@ class Model(nn.Module):
                 "text": text,
             }
             if word_timestamps:
-                from .alignment import WordAligner, _is_chinese_or_japanese_script
-
-                aligner = WordAligner(self._tokenizer)
+                # The reference aligns all chunks' logits in one cross-chunk pass
+                # (per-chunk independent alignment is what glitched at chunk
+                # boundaries and long silences), so the loop only collects.
                 c = self.config
                 length = int(lengths[0].item())
                 ctc = self.word_timestamp_head[c.word_timestamp_layer](
                     states[c.word_timestamp_layer].astype(mx.float32)
                 )
                 boundary = self.word_boundary_head(
-                    states[c.word_boundary_layer][:, : (length + 7) // 8].astype(
-                        mx.float32
-                    ),
+                    states[c.word_boundary_layer][
+                        :, : -(-length // c.encoder_config["subsampling_factor"])
+                    ].astype(mx.float32),
                     features[:, :length].astype(mx.float32),
                 )
-                alignment_language = language
-                if language in (None, "auto") and _is_chinese_or_japanese_script(text):
-                    alignment_language = "zh"
-                segment["words"] = aligner.align(
-                    text,
-                    alignment_language,
-                    np.array(ctc[0]),
-                    np.array(boundary[0]),
-                    length,
-                    position / self.sample_rate,
-                )
+                timestamp_chunks.append({
+                    "ctc": np.array(ctc[0], dtype=np.float32),
+                    "boundary": np.array(boundary[0], dtype=np.float32),
+                    "length": length,
+                    "offset": position / self.sample_rate,
+                    "text": text,
+                    "silence_spans": _detect_quiet_spans(
+                        np.array(waveform[position:end]), self.sample_rate
+                    ),
+                })
             segments.append(segment)
             generated += len(tokens)
             if verbose:
                 print(text, flush=True)
             position = end
-        from .alignment import _is_chinese_or_japanese_script
+        from .alignment import (
+            ReferenceAligner,
+            WordAligner,
+            _is_chinese_or_japanese_script,
+        )
+
+        unaligned_words, alignment_error = None, None
+        if word_timestamps and timestamp_chunks:
+            no_space_a = language in ("ja", "zh") or (
+                language in (None, "auto")
+                and _is_chinese_or_japanese_script(
+                    "".join(c["text"] for c in timestamp_chunks))
+            )
+            joined = ("" if no_space_a else " ").join(
+                c["text"] for c in timestamp_chunks if c["text"].strip())
+            alignment_language = language
+            if language in (None, "auto") and _is_chinese_or_japanese_script(joined):
+                alignment_language = "zh"
+            # logits memory of the cross-chunk pass: head frames x vocab x 4B;
+            # above the cap fall back to the legacy per-chunk path
+            subsampling_factor = self.config.encoder_config.get("subsampling_factor", 8)
+            head_bytes = (
+                sum(-(-c["length"] // subsampling_factor) for c in timestamp_chunks)
+                * (self.config.word_timestamp_vocab_size + 1)
+                * 4
+            )
+            if head_bytes <= 4 * 1024 ** 3:
+                aligner = ReferenceAligner(
+                    self._tokenizer,
+                    window=self.config.word_boundary_window_frames,
+                    penalty=self.config.word_boundary_penalty,
+                    min_duration=self.config.word_boundary_min_duration_frames,
+                    subsampling_factor=subsampling_factor,
+                    alignment_tokenizer=self._alignment_tokenizer,
+                    hop_duration=(
+                        self._frontend.config.hop_length
+                        / self._frontend.config.sample_rate
+                    ),
+                )
+                timed, unaligned_words, alignment_error = aligner.align_across(
+                    joined, alignment_language, timestamp_chunks)
+                _assign_timed_words(segments, timed)
+                if unaligned_words:
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "cohere asr: %d unaligned words (%s)",
+                        len(unaligned_words), alignment_error)
+            else:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "cohere asr: alignment logits too large (%.1f GiB), falling back "
+                    "to per-chunk alignment", head_bytes / 1024 ** 3)
+                legacy = WordAligner(
+                    self._tokenizer,
+                    subsampling_factor=subsampling_factor,
+                    hop_duration=(
+                        self._frontend.config.hop_length
+                        / self._frontend.config.sample_rate
+                    ),
+                    window=self.config.word_boundary_window_frames,
+                    penalty=self.config.word_boundary_penalty,
+                    min_duration=self.config.word_boundary_min_duration_frames,
+                    alignment_tokenizer=self._alignment_tokenizer,
+                )
+                for segment, chunk in zip(segments, timestamp_chunks):
+                    segment["words"] = legacy.align(
+                        chunk["text"], alignment_language, chunk["ctc"],
+                        chunk["boundary"], chunk["length"], chunk["offset"])
 
         no_space = language in ("ja", "zh") or (
             language in (None, "auto")
@@ -576,4 +689,6 @@ class Model(nn.Module):
             generation_tokens=generated,
             total_tokens=count + generated,
             total_time=elapsed,
+            unaligned_words=unaligned_words,
+            alignment_error=alignment_error,
         )

@@ -21,6 +21,8 @@ load_runtime_weights = load_source_weights
 
 
 def copy_supporting_files(source, dest):
+    source = Path(source)
+    dest = Path(dest)
     for name in (
         "tokenizer.json",
         "tokenizer_config.json",
@@ -33,4 +35,7 @@ def copy_supporting_files(source, dest):
     ):
         path = Path(source) / name
         if path.is_file():
-            shutil.copy2(path, Path(dest) / name)
+            shutil.copy2(path, dest / name)
+    alignment_tokenizer = source / "alignment_tokenizer"
+    if alignment_tokenizer.is_dir():
+        shutil.copytree(alignment_tokenizer, dest / "alignment_tokenizer", dirs_exist_ok=True)
