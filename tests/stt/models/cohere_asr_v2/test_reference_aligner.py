@@ -796,6 +796,44 @@ def test_tail_trim_keeps_short_trailing_silence():
     assert timed == [("word", 2.60, 3.30)]
 
 
+def test_head_trim_pulls_word_start_out_of_long_silence():
+    frame_rms = np.full(600, 0.0005, dtype=np.float32)
+    frame_rms[350:400] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 0.0, "length": 600}
+    timed = [("Blizzards", 2.60, 4.00)]
+
+    aligner._trim_word_heads_at_silence(chunk, timed)
+
+    assert timed == [("Blizzards", 3.48, 4.00)]
+
+
+def test_head_trim_ignores_short_leading_pause():
+    frame_rms = np.full(600, 0.0005, dtype=np.float32)
+    frame_rms[290:400] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 0.0, "length": 600}
+    timed = [("word", 2.60, 4.00)]
+
+    aligner._trim_word_heads_at_silence(chunk, timed)
+
+    assert timed == [("word", 2.60, 4.00)]
+
+
+def test_head_trim_ignores_soft_fricative():
+    # A short sub-55 dB onset (the "F" in "Fun") is not a long silence.
+    frame_rms = np.full(600, 0.0005, dtype=np.float32)
+    frame_rms[268:318] = 0.003
+    frame_rms[318:400] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 0.0, "length": 600}
+    timed = [("Fun", 2.60, 4.00)]
+
+    aligner._trim_word_heads_at_silence(chunk, timed)
+
+    assert timed == [("Fun", 2.60, 4.00)]
+
+
 def test_align_across_trims_tail_word_stretched_over_silence():
     class RepeatedAlignmentTok:
         def token_to_id(self, token):

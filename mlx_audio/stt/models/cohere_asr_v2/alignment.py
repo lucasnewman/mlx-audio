@@ -60,6 +60,10 @@ CHUNK_PREFIX_STABLE_WORDS = 2
 TAIL_TRIM_MIN_GAP = 0.5
 TAIL_TRIM_MARGIN = 0.02
 TAIL_TRIM_MIN_WORD_DURATION = 0.3
+HEAD_TRIM_MIN_GAP = 0.5
+HEAD_TRIM_MARGIN = 0.02
+HEAD_TRIM_MIN_WORD_DURATION = 0.3
+HEAD_TRIM_QUIET_DB = -55.0
 
 
 def ctc_spans(logits, labels, blank):
@@ -710,6 +714,7 @@ class ReferenceAligner:
             chunk_timed = refined[word_offset : word_offset + count]
             self._refine_chunk_quiet_onsets(chunk, chunk_timed)
             self._refine_compressed_word_splits(chunk, chunk_timed)
+            self._trim_word_heads_at_silence(chunk, chunk_timed)
             refined[word_offset : word_offset + count] = chunk_timed
             word_offset += count
         refined = self._refine_chunk_tail_alignment(
@@ -765,6 +770,52 @@ class ReferenceAligner:
                     continue
                 refined[index] = (word, start, new_end)
         return refined
+
+    def _trim_word_heads_at_silence(self, chunk, timed):
+        """Pull a word start forward across a long leading silence.
+
+        A word label can start at the previous word's end and swallow a
+        multi-second pause (``Blizzards`` after ``Blizzard country`` is a real
+        example).  Only a sustained leading quiet run is trimmed, so soft
+        fricatives such as the ``F`` in ``Fun`` are left alone.
+        """
+        frame_rms = chunk.get("frame_rms")
+        if frame_rms is None or len(frame_rms) < 3:
+            return
+        offset = chunk.get("offset", 0.0)
+        quiet_level = 10.0 ** (HEAD_TRIM_QUIET_DB / 20.0)
+        voiced_level = 10.0 ** (QUIET_NOTCH_VOICED_DB / 20.0)
+        quiet = frame_rms < quiet_level
+        voiced = frame_rms > voiced_level
+        chunk_end = offset + len(frame_rms) * QUIET_FRAME_SECONDS
+        for index, (word, start, end) in enumerate(timed):
+            if end <= start or start < offset or start >= chunk_end:
+                continue
+            left = int(round((start - offset) / QUIET_FRAME_SECONDS))
+            right = min(
+                len(frame_rms),
+                int(round((end - offset) / QUIET_FRAME_SECONDS)),
+            )
+            if right - left < 3:
+                continue
+            run = 0
+            while left + run < right and quiet[left + run]:
+                run += 1
+            if run * QUIET_FRAME_SECONDS < HEAD_TRIM_MIN_GAP:
+                continue
+            position = left + run
+            while position < right and not voiced[position]:
+                position += 1
+            if position >= right:
+                continue
+            new_start = (
+                offset + position * QUIET_FRAME_SECONDS - HEAD_TRIM_MARGIN
+            )
+            if new_start - start < HEAD_TRIM_MIN_GAP:
+                continue
+            if end - new_start < HEAD_TRIM_MIN_WORD_DURATION:
+                continue
+            timed[index] = (word, new_start, end)
 
     def _chunk_word_ranges(self, words, chunks, language):
         """Return `(first_word, chunk_words)` for each chunk, or `None` if the
