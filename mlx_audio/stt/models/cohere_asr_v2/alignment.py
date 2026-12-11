@@ -16,12 +16,50 @@ BYTE_FALLBACK_PIECE = re.compile(r"<0x[0-9A-Fa-f]{2}>")
 CTC_UNKNOWN_PIECE = "<unk>"
 QUIET_FRAME_SECONDS = 0.01
 QUIET_MIN_DURATION = 2.5
+QUIET_EDGE_MIN_DURATION = 0.1
+QUIET_NOTCH_WINDOW_SECONDS = 0.25
+QUIET_NOTCH_LEVEL_PERCENTILE = 90
+QUIET_NOTCH_LEVEL_RATIO = 0.2
+QUIET_NOTCH_MIN_DURATION = 0.04
+QUIET_NOTCH_MAX_DURATION = 0.30
+QUIET_NOTCH_MAX_AFTER_PREVIOUS = 0.10
+QUIET_NOTCH_MIN_VOICED_FRACTION = 0.25
+QUIET_NOTCH_MIN_VOICED_DURATION = 0.30
+QUIET_NOTCH_VOICED_DB = -45.0
+QUIET_NOTCH_MIN_WORD_DURATION = 0.40
+QUIET_NOTCH_MIN_PULLBACK = 0.20
+QUIET_NOTCH_MAX_PULLBACK = 1.0
+QUIET_NOTCH_MAX_DURATION_RATIO = 2.5
+NUMERIC_WORD = re.compile(r"^\d[\d.,]*$")
+COMPRESSED_WORD_MAX_DURATION = 0.12
+COMPRESSED_WORD_NEXT_MIN_DURATION = 0.30
+COMPRESSED_WORD_MAX_GAP = 0.15
+COMPRESSED_WORD_MIN_COMBINED = 0.40
+COMPRESSED_WORD_NOTCH_EDGE_MARGIN = 0.05
+COMPRESSED_WORD_MIN_SWALLOWED = 0.10
+COMPRESSED_WORD_MIN_NEW_DURATION = 0.15
+COMPRESSED_WORD_MIN_NEXT_DURATION = 0.05
+FUNCTION_WORDS = frozenset(
+    "a an the and or but if in on at to of for from by with as is are was were "
+    "be been being it its he she they them his her their our your my we you i "
+    "this that these those there here what which who whom whose when where why "
+    "how not no yes do does did done can could may might must shall should will "
+    "would have has had".split()
+)
 SILENCE_EDGE_MARGIN = 0.75
 SILENCE_CUT_SEARCH_WORDS = 8
 SILENCE_CUT_SCORE_MARGIN = 20.0
 SILENCE_REALIGN_CONTEXT_WORDS = 3
+SILENCE_EDGE_CONTEXT_WORDS = 5
+CHUNK_TAIL_CONTEXT_WORDS = 8
+CHUNK_TAIL_MIN_WORD_DURATION = 0.12
+CHUNK_TAIL_MIN_LOCAL_DURATION = 0.15
+CHUNK_TAIL_MIN_DURATION_GAIN = 0.25
 CHUNK_PREFIX_ALIGNMENT_TOLERANCE = 0.25
 CHUNK_PREFIX_STABLE_WORDS = 2
+TAIL_TRIM_MIN_GAP = 0.5
+TAIL_TRIM_MARGIN = 0.02
+TAIL_TRIM_MIN_WORD_DURATION = 0.3
 
 
 def ctc_spans(logits, labels, blank):
@@ -325,6 +363,57 @@ def _detect_quiet_spans(
     return spans
 
 
+def _frame_rms(waveform, sample_rate: int) -> np.ndarray:
+    """Per-10ms RMS amplitude, used by the short internal-notch detector."""
+    waveform = np.asarray(waveform, dtype=np.float32).reshape(-1)
+    frame_samples = max(1, round(sample_rate * QUIET_FRAME_SECONDS))
+    frame_count = len(waveform) // frame_samples
+    if not frame_count:
+        return np.zeros(0, dtype=np.float32)
+    frames = waveform[: frame_count * frame_samples].reshape(
+        frame_count, frame_samples
+    )
+    return np.sqrt(np.mean(frames * frames, axis=1)).astype(np.float32)
+
+
+def _quiet_notch_spans(frame_rms: np.ndarray):
+    """Short low-energy runs relative to the surrounding speech level.
+
+    Unlike :func:`_detect_quiet_spans`, which uses an absolute fraction of the
+    whole chunk's RMS, this tracks a local 90th-percentile speech level so that
+    a 50-100 ms inter-word notch is visible even when the chunk also contains
+    loud speech.  Returns the spans in seconds.
+    """
+    frame_rms = np.asarray(frame_rms, dtype=np.float32).reshape(-1)
+    if len(frame_rms) < 3:
+        return []
+    half = max(1, round(QUIET_NOTCH_WINDOW_SECONDS / QUIET_FRAME_SECONDS / 2))
+    padded = np.pad(frame_rms, (half, half), mode="edge")
+    windows = np.lib.stride_tricks.sliding_window_view(padded, 2 * half + 1)
+    level = np.percentile(windows, QUIET_NOTCH_LEVEL_PERCENTILE, axis=1)
+    quiet = frame_rms < np.maximum(level * QUIET_NOTCH_LEVEL_RATIO, 1e-4)
+    spans, start = [], None
+    for index, is_quiet in enumerate(np.append(quiet, False)):
+        if is_quiet and start is None:
+            start = index
+        elif not is_quiet and start is not None:
+            duration = (index - start) * QUIET_FRAME_SECONDS
+            if QUIET_NOTCH_MIN_DURATION <= duration <= QUIET_NOTCH_MAX_DURATION:
+                spans.append(
+                    (start * QUIET_FRAME_SECONDS, index * QUIET_FRAME_SECONDS)
+                )
+            start = None
+    return spans
+
+
+def _is_numeric_word(word: str) -> bool:
+    return bool(NUMERIC_WORD.fullmatch(word.strip(".,!?;:'\"()[]")))
+
+
+def _is_function_word(word: str) -> bool:
+    return word.casefold().strip(".,!?;:'\"()[]") in FUNCTION_WORDS
+
+
 def _is_chinese_or_japanese_char(char: str) -> bool:
     """
     Return True for CJK ideographs, in the ranges of Qwen3 ASR's `_is_cjk_char`, and for Japanese kana: hiragana,
@@ -618,7 +707,264 @@ class ReferenceAligner:
             )
             for index, value in updates.items():
                 refined[word_offset + index] = value
+            chunk_timed = refined[word_offset : word_offset + count]
+            self._refine_chunk_quiet_onsets(chunk, chunk_timed)
+            self._refine_compressed_word_splits(chunk, chunk_timed)
+            refined[word_offset : word_offset + count] = chunk_timed
             word_offset += count
+        refined = self._refine_chunk_tail_alignment(
+            timeable_words, refined, chunks, language
+        )
+        refined = self._refine_chunk_edge_silences(
+            timeable_words, refined, chunks, language
+        )
+        return self._trim_word_tails_at_silence(refined, chunks)
+
+    def _trim_word_tails_at_silence(self, timed, chunks):
+        """Trim a chunk-tail word that swallowed the pause before the cut.
+
+        The cross-chunk CTC pass can stretch the last word of a chunk to the
+        chunk edge even when the speaker stopped several seconds earlier
+        (``Portuguese.`` followed by a 3.4 s pause is a real example).  When
+        the word ends more than ``TAIL_TRIM_MIN_GAP`` seconds after its last
+        voiced frame, move the end back to that frame.  The threshold leaves
+        ordinary trailing breath untouched.
+        """
+        if not timed or not chunks:
+            return timed
+        threshold = 10.0 ** (QUIET_NOTCH_VOICED_DB / 20.0)
+        refined = list(timed)
+        for chunk in chunks:
+            frame_rms = chunk.get("frame_rms")
+            if frame_rms is None or len(frame_rms) < 3:
+                continue
+            offset = chunk.get("offset", 0.0)
+            chunk_end = offset + chunk["length"] * self.hop_duration
+            for index, (word, start, end) in enumerate(refined):
+                if end <= start or end <= offset or end > chunk_end + 1e-6:
+                    continue
+                left = max(
+                    0, int(round((start - offset) / QUIET_FRAME_SECONDS))
+                )
+                right = min(
+                    len(frame_rms),
+                    int(round((end - offset) / QUIET_FRAME_SECONDS)),
+                )
+                if right - left < 3:
+                    continue
+                voiced = np.flatnonzero(frame_rms[left:right] > threshold)
+                if not len(voiced):
+                    continue
+                voiced_end = (
+                    offset + (left + int(voiced[-1]) + 1) * QUIET_FRAME_SECONDS
+                )
+                if end - voiced_end < TAIL_TRIM_MIN_GAP:
+                    continue
+                new_end = min(end, voiced_end + TAIL_TRIM_MARGIN)
+                if new_end - start < TAIL_TRIM_MIN_WORD_DURATION:
+                    continue
+                refined[index] = (word, start, new_end)
+        return refined
+
+    def _chunk_word_ranges(self, words, chunks, language):
+        """Return `(first_word, chunk_words)` for each chunk, or `None` if the
+        chunks' texts do not concatenate to `words`."""
+        chunk_ranges = []
+        word_offset = 0
+        for chunk in chunks:
+            chunk_words, _, _ = self._alignment_targets(
+                chunk.get("text", ""), language
+            )
+            chunk_words = [(word, labels) for word, labels in chunk_words if labels]
+            word_end = word_offset + len(chunk_words)
+            if word_end > len(words) or any(
+                words[word_offset + index][0] != word
+                for index, (word, _) in enumerate(chunk_words)
+            ):
+                return None
+            chunk_ranges.append((word_offset, chunk_words))
+            word_offset = word_end
+        if word_offset != len(words):
+            return None
+        return chunk_ranges
+
+    def _refine_chunk_tail_alignment(self, words, timed, chunks, language):
+        """Replace a compressed cross-chunk tail with the chunk-local alignment.
+
+        When the blank-on-both-sides cut at a chunk boundary is not available,
+        the global CTC pass can pull the next chunk's labels into the previous
+        chunk's tail.  The last words then collapse (the ``strong poison``
+        boundary is a real example: ``strong`` gets 60 ms and ``poison`` starts
+        0.62 s early).  The chunk-local row alignment is authoritative for the
+        words that belong to the chunk, so use it when the cross-chunk tail is
+        materially shorter and at least one tail word was squeezed.
+        """
+        if len(chunks) < 2 or not timed:
+            return timed
+        chunk_ranges = self._chunk_word_ranges(words, chunks, language)
+        if chunk_ranges is None:
+            return timed
+
+        refined = list(timed)
+        for chunk_index in range(len(chunks) - 1):
+            chunk = chunks[chunk_index]
+            first_word, chunk_words = chunk_ranges[chunk_index]
+            if not chunk_words:
+                continue
+            labels = [
+                label for _, word_labels in chunk_words for label in word_labels
+            ]
+            repeats = sum(
+                left == right for left, right in zip(labels, labels[1:])
+            )
+            label_spans, _ = self._align_row_spans(
+                labels, repeats, chunk["ctc"], chunk["length"]
+            )
+            if label_spans is None:
+                continue
+            local_timed, _ = self._time_words(
+                chunk_words,
+                label_spans,
+                chunk["boundary"][: chunk["length"]],
+                chunk["length"],
+            )
+            if len(local_timed) != len(chunk_words):
+                continue
+
+            tail_start = max(0, len(chunk_words) - CHUNK_TAIL_CONTEXT_WORDS)
+            cross = refined[
+                first_word + tail_start : first_word + len(chunk_words)
+            ]
+            local = local_timed[tail_start:]
+            if not cross or len(cross) != len(local):
+                continue
+            cross_duration = cross[-1][2] - cross[0][1]
+            local_duration = local[-1][1] - local[0][0]
+            if local_duration - cross_duration < CHUNK_TAIL_MIN_DURATION_GAIN:
+                continue
+
+            replace_from = next(
+                (
+                    index
+                    for index, ((_, old_start, old_end), (start, end)) in enumerate(
+                        zip(cross, local)
+                    )
+                    if old_end - old_start < CHUNK_TAIL_MIN_WORD_DURATION
+                    and end - start >= CHUNK_TAIL_MIN_LOCAL_DURATION
+                ),
+                None,
+            )
+            if replace_from is None:
+                replace_from = next(
+                    (
+                        index
+                        for index, ((_, old_start, _), (start, _)) in enumerate(
+                            zip(cross, local)
+                        )
+                        if abs(start - (old_start - chunk["offset"])) > 0.25
+                    ),
+                    None,
+                )
+            if replace_from is None:
+                continue
+
+            offset = chunk["offset"]
+            chunk_end = offset + chunk["length"] * self.hop_duration
+            previous_end = (
+                refined[first_word + tail_start + replace_from - 1][2]
+                if tail_start + replace_from > 0
+                else offset
+            )
+            for index in range(tail_start + replace_from, len(chunk_words)):
+                start, end = local_timed[index]
+                start += offset
+                end += offset
+                if start < previous_end - 0.05 or end > chunk_end + 0.05:
+                    break
+                refined[first_word + index] = (chunk_words[index][0], start, end)
+                previous_end = end
+        return refined
+
+    def _refine_chunk_edge_silences(self, words, timed, chunks, language):
+        chunk_ranges = self._chunk_word_ranges(words, chunks, language)
+        if chunk_ranges is None:
+            return timed
+
+        refined = list(timed)
+        for chunk_index in range(len(chunks) - 1):
+            left, right = chunks[chunk_index : chunk_index + 2]
+            left_duration = left["length"] * self.hop_duration
+            left_spans = left.get(
+                "edge_silence_spans", left.get("silence_spans", ())
+            )
+            right_spans = right.get(
+                "edge_silence_spans", right.get("silence_spans", ())
+            )
+            tail = [
+                (start, end)
+                for start, end in left_spans
+                if end >= left_duration - 0.12
+            ]
+            head = [
+                (start, end) for start, end in right_spans if start <= 0.12
+            ]
+            if not tail or not head:
+                continue
+            gap_start = left["offset"] + min(start for start, _ in tail)
+            gap_end = right["offset"] + max(end for _, end in head)
+            if gap_end - gap_start < 0.4:
+                continue
+
+            for current_index, edge in (
+                (chunk_index, "tail"),
+                (chunk_index + 1, "head"),
+            ):
+                chunk = chunks[current_index]
+                first_word, chunk_words = chunk_ranges[current_index]
+                if not chunk_words:
+                    continue
+                labels = [
+                    label for _, word_labels in chunk_words for label in word_labels
+                ]
+                repeats = sum(
+                    left_label == right_label
+                    for left_label, right_label in zip(labels, labels[1:])
+                )
+                label_spans, _ = self._align_row_spans(
+                    labels, repeats, chunk["ctc"], chunk["length"]
+                )
+                if label_spans is None:
+                    continue
+                local_timed, _ = self._time_words(
+                    chunk_words,
+                    label_spans,
+                    chunk["boundary"][: chunk["length"]],
+                    chunk["length"],
+                )
+                affected = []
+                for index in range(len(chunk_words)):
+                    _, start, _ = refined[first_word + index]
+                    if gap_start - 0.15 <= start <= gap_end + 0.15:
+                        affected.append(index)
+                if not affected:
+                    continue
+                first_affected = min(affected)
+                last_affected = min(
+                    len(chunk_words), first_affected + SILENCE_EDGE_CONTEXT_WORDS
+                )
+                for index in range(first_affected, last_affected):
+                    word, old_start, old_end = refined[first_word + index]
+                    start, end = local_timed[index]
+                    start += chunk["offset"]
+                    end += chunk["offset"]
+                    stays_on_side = (
+                        end <= gap_start + 0.15
+                        if edge == "tail"
+                        else start >= gap_end - 0.15
+                    )
+                    drift = max(abs(start - old_start), abs(end - old_end))
+                    if stays_on_side and drift > 0.25:
+                        refined[first_word + index] = (word, start, end)
         return refined
 
     def _refine_chunk_prefix_alignment(self, chunk, words, timed):
@@ -846,6 +1192,149 @@ class ReferenceAligner:
                         + end_time,
                     )
         return updates
+
+    def _refine_chunk_quiet_onsets(self, chunk, timed):
+        """Pull a numeric token's onset back over a skipped spoken word.
+
+        The transcript can collapse a multi-word number ("two hundred") into a
+        single numeric token ("200").  CTC sometimes anchors that token on the
+        second spoken word, leaving the first one unlabelled; the token then
+        starts 0.5-0.7 s late.  When the short pause immediately after the
+        previous word is followed by enough voiced material before the token's
+        CTC start, move the start back to the first voiced frame after that
+        pause.  Only numeric tokens are eligible, so ordinary words are left
+        untouched.
+        """
+        frame_rms = chunk.get("frame_rms")
+        if frame_rms is None or len(frame_rms) < 3 or len(timed) < 2:
+            return
+        spans = _quiet_notch_spans(frame_rms)
+        if not spans:
+            return
+        db = 20.0 * np.log10(np.maximum(frame_rms, 1e-6))
+        offset = chunk.get("offset", 0.0)
+        for index in range(1, len(timed)):
+            word, start, end = timed[index]
+            if not _is_numeric_word(word):
+                continue
+            duration = end - start
+            if duration < QUIET_NOTCH_MIN_WORD_DURATION:
+                continue
+            previous_end = timed[index - 1][2]
+            if start - previous_end < QUIET_NOTCH_MIN_PULLBACK:
+                continue
+            best = None
+            for notch_start, notch_end in spans:
+                notch_start += offset
+                notch_end += offset
+                notch_duration = notch_end - notch_start
+                if not (
+                    QUIET_NOTCH_MIN_DURATION
+                    <= notch_duration
+                    <= QUIET_NOTCH_MAX_DURATION
+                ):
+                    continue
+                if notch_end > start - 0.18:
+                    continue
+                if notch_start < previous_end - 0.03:
+                    continue
+                if notch_start > previous_end + QUIET_NOTCH_MAX_AFTER_PREVIOUS:
+                    continue
+                if notch_start > start - QUIET_NOTCH_MIN_PULLBACK:
+                    continue
+                low = max(
+                    0, int(round((notch_end - offset) / QUIET_FRAME_SECONDS))
+                )
+                high = min(
+                    len(db),
+                    int(round((start - offset) / QUIET_FRAME_SECONDS)),
+                )
+                if high <= low:
+                    continue
+                voiced = db[low:high] > QUIET_NOTCH_VOICED_DB
+                voiced_duration = int(voiced.sum()) * QUIET_FRAME_SECONDS
+                if (
+                    voiced.mean() < QUIET_NOTCH_MIN_VOICED_FRACTION
+                    or voiced_duration < QUIET_NOTCH_MIN_VOICED_DURATION
+                ):
+                    continue
+                voiced_indices = np.flatnonzero(voiced)
+                if not len(voiced_indices):
+                    continue
+                onset = (
+                    offset
+                    + (low + int(voiced_indices[0])) * QUIET_FRAME_SECONDS
+                )
+                if best is None or notch_start < best[0]:
+                    best = (notch_start, notch_end, onset)
+            if best is None:
+                continue
+            new_start = max(previous_end, best[2])
+            pullback = start - new_start
+            if not (
+                QUIET_NOTCH_MIN_PULLBACK
+                <= pullback
+                <= QUIET_NOTCH_MAX_PULLBACK
+            ):
+                continue
+            if end - new_start > QUIET_NOTCH_MAX_DURATION_RATIO * duration:
+                continue
+            timed[index] = (word, new_start, end)
+
+    def _refine_compressed_word_splits(self, chunk, timed):
+        """Split a compressed content word swallowed by the next fragment.
+
+        The word timestamp head occasionally squeezes a short content word
+        ("jack") into a few frames and lets the next fragment ("o'") absorb its
+        audio.  When the over-long fragment contains a short quiet notch, that
+        notch is the real word boundary.  Function words are excluded because
+        they are naturally short (e.g. "the", "are").
+        """
+        frame_rms = chunk.get("frame_rms")
+        if frame_rms is None or len(frame_rms) < 3 or len(timed) < 2:
+            return
+        spans = _quiet_notch_spans(frame_rms)
+        if not spans:
+            return
+        offset = chunk.get("offset", 0.0)
+        for index in range(len(timed) - 1):
+            word, start, end = timed[index]
+            next_word, next_start, next_end = timed[index + 1]
+            if _is_function_word(word) or _is_function_word(next_word):
+                continue
+            duration = end - start
+            next_duration = next_end - next_start
+            if duration >= COMPRESSED_WORD_MAX_DURATION:
+                continue
+            if next_duration <= COMPRESSED_WORD_NEXT_MIN_DURATION:
+                continue
+            if next_start - end >= COMPRESSED_WORD_MAX_GAP:
+                continue
+            if next_end - start <= COMPRESSED_WORD_MIN_COMBINED:
+                continue
+            best = None
+            for notch_start, notch_end in spans:
+                notch_start += offset
+                notch_end += offset
+                if notch_start <= next_start + COMPRESSED_WORD_NOTCH_EDGE_MARGIN:
+                    continue
+                if notch_end >= next_end - COMPRESSED_WORD_NOTCH_EDGE_MARGIN:
+                    continue
+                if notch_start - end < COMPRESSED_WORD_MIN_SWALLOWED:
+                    continue
+                if notch_end - next_start < COMPRESSED_WORD_MIN_NEW_DURATION:
+                    continue
+                if best is None or notch_start > best[0]:
+                    best = (notch_start, notch_end)
+            if best is None:
+                continue
+            new_boundary = best[1]
+            if new_boundary - start < COMPRESSED_WORD_MIN_NEW_DURATION:
+                continue
+            if next_end - new_boundary < COMPRESSED_WORD_MIN_NEXT_DURATION:
+                continue
+            timed[index] = (word, start, new_boundary)
+            timed[index + 1] = (next_word, new_boundary, next_end)
 
     def _align_labels_across_chunks(self, labels, num_frames, chunks):
         """Align labels in chunk windows, accepting cuts only across two blanks."""

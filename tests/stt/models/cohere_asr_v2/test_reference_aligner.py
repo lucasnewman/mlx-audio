@@ -378,6 +378,172 @@ def test_quiet_span_detection_finds_only_long_low_energy_regions():
     assert _detect_quiet_spans(waveform, sample_rate=1000) == [(1.0, 4.0)]
 
 
+def test_quiet_span_detection_can_keep_short_chunk_edge_fragments():
+    waveform = np.concatenate(
+        [np.full(200, 0.1), np.zeros(200), np.full(200, 0.1)]
+    )
+    assert _detect_quiet_spans(
+        waveform, sample_rate=1000, min_duration=0.1
+    ) == [(0.2, 0.4)]
+
+
+def test_chunk_edge_silence_realigns_words_to_each_side():
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    words, _, _ = aligner._alignment_targets("hello world", "en")
+    chunks = [
+        {
+            "ctc": np.zeros((10, 10), dtype=np.float32),
+            "boundary": _boundary(),
+            "length": 80,
+            "offset": 0.0,
+            "text": "hello",
+            "edge_silence_spans": [(0.4, 0.8)],
+        },
+        {
+            "ctc": np.zeros((10, 10), dtype=np.float32),
+            "boundary": _boundary(),
+            "length": 80,
+            "offset": 0.8,
+            "text": "world",
+            "edge_silence_spans": [(0.0, 0.3)],
+        },
+    ]
+    baseline = [("hello", 0.55, 0.60), ("world", 0.95, 1.00)]
+
+    with patch.object(aligner, "_align_row_spans", return_value=([(0, 1)], None)):
+        with patch.object(
+            aligner,
+            "_time_words",
+            side_effect=lambda row_words, *_: (
+                [(0.2, 0.24)] if row_words[0][0] == "hello" else [(0.4, 0.44)],
+                None,
+            ),
+        ):
+            refined = aligner._refine_internal_silences(
+                words, baseline, chunks, "en"
+            )
+
+    assert [word for word, _, _ in refined] == ["hello", "world"]
+    np.testing.assert_allclose(
+        [(start, end) for _, start, end in refined],
+        [(0.2, 0.24), (1.2, 1.24)],
+    )
+
+
+def test_chunk_edge_silence_preserves_words_already_outside_gap():
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    words, _, _ = aligner._alignment_targets("hello world", "en")
+    chunks = [
+        {
+            "ctc": np.zeros((10, 10), dtype=np.float32),
+            "boundary": _boundary(),
+            "length": 80,
+            "offset": 0.0,
+            "text": "hello",
+            "edge_silence_spans": [(0.4, 0.8)],
+        },
+        {
+            "ctc": np.zeros((10, 10), dtype=np.float32),
+            "boundary": _boundary(),
+            "length": 80,
+            "offset": 0.8,
+            "text": "world",
+            "edge_silence_spans": [(0.0, 0.3)],
+        },
+    ]
+    baseline = [("hello", 0.2, 0.24), ("world", 1.2, 1.24)]
+
+    with patch.object(aligner, "_align_row_spans", return_value=([(0, 1)], None)):
+        with patch.object(
+            aligner,
+            "_time_words",
+            side_effect=lambda row_words, *_: (
+                [(0.2, 0.24)] if row_words[0][0] == "hello" else [(0.4, 0.44)],
+                None,
+            ),
+        ):
+            refined = aligner._refine_internal_silences(
+                words, baseline, chunks, "en"
+            )
+
+    assert refined == baseline
+
+
+def test_compressed_chunk_tail_uses_local_alignment():
+    # A failed double-blank cut lets the next chunk's labels leak into the
+    # previous tail: "hello" collapses to 60 ms and "world" absorbs it.
+    # The chunk-local row alignment must restore both words.
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    words, _, _ = aligner._alignment_targets("hello world", "en")
+    chunks = [
+        {
+            "ctc": np.zeros((10, 10), dtype=np.float32),
+            "boundary": _boundary(),
+            "length": 160,
+            "offset": 0.0,
+            "text": "hello world",
+        },
+        {
+            "ctc": np.zeros((10, 10), dtype=np.float32),
+            "boundary": _boundary(),
+            "length": 80,
+            "offset": 1.6,
+            "text": "",
+        },
+    ]
+    baseline = [("hello", 0.30, 0.36), ("world", 0.36, 1.00)]
+
+    with patch.object(
+        aligner, "_align_row_spans", return_value=([(0, 1), (1, 2)], None)
+    ):
+        with patch.object(
+            aligner,
+            "_time_words",
+            return_value=([(0.30, 0.95), (0.96, 1.50)], None),
+        ):
+            refined = aligner._refine_internal_silences(
+                words, baseline, chunks, "en"
+            )
+
+    assert refined == [("hello", 0.30, 0.95), ("world", 0.96, 1.50)]
+
+
+def test_normal_chunk_tail_is_not_rewritten():
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    words, _, _ = aligner._alignment_targets("hello world", "en")
+    chunks = [
+        {
+            "ctc": np.zeros((10, 10), dtype=np.float32),
+            "boundary": _boundary(),
+            "length": 160,
+            "offset": 0.0,
+            "text": "hello world",
+        },
+        {
+            "ctc": np.zeros((10, 10), dtype=np.float32),
+            "boundary": _boundary(),
+            "length": 80,
+            "offset": 1.6,
+            "text": "",
+        },
+    ]
+    baseline = [("hello", 0.30, 0.95), ("world", 0.96, 1.50)]
+
+    with patch.object(
+        aligner, "_align_row_spans", return_value=([(0, 1), (1, 2)], None)
+    ):
+        with patch.object(
+            aligner,
+            "_time_words",
+            return_value=([(0.30, 0.95), (0.96, 1.50)], None),
+        ):
+            refined = aligner._refine_internal_silences(
+                words, baseline, chunks, "en"
+            )
+
+    assert refined == baseline
+
+
 def test_internal_silence_resegmentation_recovers_misplaced_words():
     alignment_tokenizer = FakeAlignmentTok()
     aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=alignment_tokenizer)
@@ -472,6 +638,201 @@ def test_chunk_prefix_leak_uses_single_chunk_alignment():
     assert refined[1][0] == "world"
     assert abs(refined[1][1] - 0.32) < 1e-6
     assert abs(refined[1][2] - 0.40) < 1e-6
+
+
+def _notch_frame_rms():
+    frame_rms = np.full(600, 0.005, dtype=np.float32)
+    frame_rms[0:300] = 0.1
+    frame_rms[300:308] = 0.005
+    frame_rms[308:360] = 0.1
+    frame_rms[360:375] = 0.005
+    frame_rms[375:450] = 0.1
+    return frame_rms
+
+
+def test_numeric_onset_pulls_back_to_short_pause_after_previous_word():
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": _notch_frame_rms(), "offset": 0.0}
+    timed = [("than", 2.90, 3.00), ("200", 3.75, 4.46)]
+
+    aligner._refine_chunk_quiet_onsets(chunk, timed)
+
+    assert timed[0] == ("than", 2.90, 3.00)
+    assert timed[1][0] == "200"
+    assert abs(timed[1][1] - 3.08) < 1e-6
+    assert timed[1][2] == 4.46
+
+
+def test_numeric_onset_keeps_pause_not_adjacent_to_previous_word():
+    # The 1977-style case: 0.2 s of speech between the previous word and the
+    # notch means the notch is not the pause before the number's first word.
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": _notch_frame_rms(), "offset": 0.0}
+    timed = [("In", 2.70, 2.80), ("1977,", 3.75, 4.46)]
+
+    aligner._refine_chunk_quiet_onsets(chunk, timed)
+
+    assert timed == [("In", 2.70, 2.80), ("1977,", 3.75, 4.46)]
+
+
+def test_quiet_onset_rule_ignores_non_numeric_words():
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": _notch_frame_rms(), "offset": 0.0}
+    timed = [("than", 2.90, 3.00), ("hundred", 3.75, 4.46)]
+
+    aligner._refine_chunk_quiet_onsets(chunk, timed)
+
+    assert timed == [("than", 2.90, 3.00), ("hundred", 3.75, 4.46)]
+
+
+def test_numeric_onset_starts_at_first_voiced_frame_after_long_silence():
+    # "2,000" = "two" + "thousand": the pause after the previous word is
+    # followed by silence, then the first spoken word.  The start must move to
+    # the first voiced frame, not into the silence.
+    frame_rms = np.full(600, 0.005, dtype=np.float32)
+    frame_rms[0:300] = 0.1
+    frame_rms[360:420] = 0.1
+    frame_rms[450:600] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 0.0}
+    timed = [("almost", 2.85, 3.00), ("2,000", 4.50, 5.20)]
+
+    aligner._refine_chunk_quiet_onsets(chunk, timed)
+
+    assert timed[0] == ("almost", 2.85, 3.00)
+    assert timed[1][0] == "2,000"
+    assert abs(timed[1][1] - 3.60) < 1e-6
+    assert timed[1][2] == 5.20
+
+
+def test_numeric_onset_does_not_pull_into_silence_before_current_start():
+    frame_rms = np.full(600, 0.005, dtype=np.float32)
+    frame_rms[0:300] = 0.1
+    frame_rms[375:600] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 0.0}
+    timed = [("Minute", 2.90, 3.00), ("0.62", 3.75, 4.46)]
+
+    aligner._refine_chunk_quiet_onsets(chunk, timed)
+
+    assert timed == [("Minute", 2.90, 3.00), ("0.62", 3.75, 4.46)]
+
+
+def test_compressed_word_split_uses_internal_notch():
+    frame_rms = np.full(600, 0.005, dtype=np.float32)
+    frame_rms[0:300] = 0.1
+    frame_rms[306:335] = 0.1
+    frame_rms[343:355] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 0.0}
+    timed = [("jack", 2.95, 3.01), ("o'", 3.01, 3.55)]
+
+    aligner._refine_compressed_word_splits(chunk, timed)
+
+    assert timed[0] == ("jack", 2.95, 3.43)
+    assert timed[1] == ("o'", 3.43, 3.55)
+
+
+def test_compressed_word_split_ignores_function_words():
+    frame_rms = np.full(600, 0.005, dtype=np.float32)
+    frame_rms[0:300] = 0.1
+    frame_rms[306:335] = 0.1
+    frame_rms[343:355] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 0.0}
+    timed = [("are", 2.95, 3.01), ("12", 3.01, 3.55)]
+
+    aligner._refine_compressed_word_splits(chunk, timed)
+
+    assert timed == [("are", 2.95, 3.01), ("12", 3.01, 3.55)]
+
+
+def test_compressed_word_split_requires_internal_notch():
+    frame_rms = np.full(600, 0.005, dtype=np.float32)
+    frame_rms[0:300] = 0.1
+    frame_rms[306:355] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 0.0}
+    timed = [("jack", 2.95, 3.01), ("o'", 3.01, 3.55)]
+
+    aligner._refine_compressed_word_splits(chunk, timed)
+
+    assert timed == [("jack", 2.95, 3.01), ("o'", 3.01, 3.55)]
+
+
+def test_tail_trim_pulls_word_end_out_of_long_silence():
+    frame_rms = np.full(600, 0.005, dtype=np.float32)
+    frame_rms[0:300] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 0.0, "length": 600}
+    timed = [("Portuguese.", 2.60, 6.00)]
+
+    timed = aligner._trim_word_tails_at_silence(timed, [chunk])
+
+    assert timed == [("Portuguese.", 2.60, 3.02)]
+
+
+def test_tail_trim_uses_chunk_offset():
+    frame_rms = np.full(600, 0.005, dtype=np.float32)
+    frame_rms[0:300] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 10.0, "length": 600}
+    timed = [("trembling.", 12.60, 16.00)]
+
+    timed = aligner._trim_word_tails_at_silence(timed, [chunk])
+
+    assert timed == [("trembling.", 12.60, 13.02)]
+
+
+def test_tail_trim_keeps_short_trailing_silence():
+    frame_rms = np.full(600, 0.005, dtype=np.float32)
+    frame_rms[0:300] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 0.0, "length": 600}
+    timed = [("word", 2.60, 3.30)]
+
+    timed = aligner._trim_word_tails_at_silence(timed, [chunk])
+
+    assert timed == [("word", 2.60, 3.30)]
+
+
+def test_align_across_trims_tail_word_stretched_over_silence():
+    class RepeatedAlignmentTok:
+        def token_to_id(self, token):
+            return 9 if token == "▁" else None
+
+        def encode(self, text, add_special_tokens=False):
+            class Result:
+                ids = {"hello": [8, 8]}.get(text, [7])
+
+            return Result()
+
+    head_frames = 250
+    ctc = np.full((head_frames, 10), -8.0, dtype=np.float32)
+    ctc[:, 9] = 0.0
+    ctc[0, 8] = 0.0
+    ctc[190, 8] = 0.0
+    ctc[0, 9] = -8.0
+    ctc[190, 9] = -8.0
+    frame_rms = np.full(2000, 0.005, dtype=np.float32)
+    frame_rms[:50] = 0.1
+    chunk = {
+        "ctc": ctc,
+        "boundary": np.zeros((2000, 2), dtype=np.float32),
+        "length": 2000,
+        "offset": 0.0,
+        "text": "hello",
+        "frame_rms": frame_rms,
+    }
+
+    timed, unaligned, error = ReferenceAligner(
+        FakeTok(),
+        alignment_tokenizer=RepeatedAlignmentTok(),
+        min_duration=0,
+    ).align_across("hello", "en", [chunk])
+
+    assert not unaligned and error is None
+    assert timed == [("hello", 0.0, 0.52)]
 
 
 if __name__ == "__main__":

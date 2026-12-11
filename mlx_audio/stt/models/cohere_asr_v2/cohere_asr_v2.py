@@ -543,7 +543,11 @@ class Model(nn.Module):
         segments, generated, position = [], 0, 0
         timestamp_chunks: list[dict] = []
         if word_timestamps:
-            from .alignment import _detect_quiet_spans
+            from .alignment import (
+                QUIET_EDGE_MIN_DURATION,
+                _detect_quiet_spans,
+                _frame_rms,
+            )
         while position < len(waveform):
             end = min(position + chunk_size, len(waveform))
             if end < len(waveform):
@@ -597,6 +601,14 @@ class Model(nn.Module):
                     "offset": position / self.sample_rate,
                     "text": text,
                     "silence_spans": _detect_quiet_spans(
+                        np.array(waveform[position:end]), self.sample_rate
+                    ),
+                    "edge_silence_spans": _detect_quiet_spans(
+                        np.array(waveform[position:end]),
+                        self.sample_rate,
+                        min_duration=QUIET_EDGE_MIN_DURATION,
+                    ),
+                    "frame_rms": _frame_rms(
                         np.array(waveform[position:end]), self.sample_rate
                     ),
                 })
