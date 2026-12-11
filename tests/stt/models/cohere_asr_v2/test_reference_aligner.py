@@ -760,6 +760,51 @@ def test_compressed_word_split_requires_internal_notch():
     assert timed == [("jack", 2.95, 3.01), ("o'", 3.01, 3.55)]
 
 
+def test_orphaned_repeat_moves_stub_into_following_speech():
+    frame_rms = np.full(600, 0.0005, dtype=np.float32)
+    frame_rms[185:287] = 0.1
+    boundary = np.full((600, 2), -5.0, dtype=np.float32)
+    boundary[250] = 5.0
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {
+        "frame_rms": frame_rms,
+        "boundary": boundary,
+        "offset": 0.0,
+        "length": 600,
+    }
+    timed = [
+        ("Norden.", 1.00, 1.20),
+        ("Long,", 1.20, 1.26),
+        ("long", 1.85, 2.87),
+    ]
+
+    aligner._refine_orphaned_repeat_words(chunk, timed)
+
+    assert timed == [
+        ("Norden.", 1.00, 1.20),
+        ("Long,", 1.85, 2.50),
+        ("long", 2.50, 2.87),
+    ]
+
+
+def test_orphaned_repeat_keeps_voiced_stub():
+    frame_rms = np.full(600, 0.0005, dtype=np.float32)
+    frame_rms[120:287] = 0.1
+    aligner = ReferenceAligner(FakeTok())
+    chunk = {"frame_rms": frame_rms, "offset": 0.0, "length": 600}
+    timed = [
+        ("Long,", 1.20, 1.26),
+        ("long", 1.85, 2.87),
+    ]
+
+    aligner._refine_orphaned_repeat_words(chunk, timed)
+
+    assert timed == [
+        ("Long,", 1.20, 1.26),
+        ("long", 1.85, 2.87),
+    ]
+
+
 def test_tail_trim_pulls_word_end_out_of_long_silence():
     frame_rms = np.full(600, 0.005, dtype=np.float32)
     frame_rms[0:300] = 0.1

@@ -39,6 +39,10 @@ COMPRESSED_WORD_NOTCH_EDGE_MARGIN = 0.05
 COMPRESSED_WORD_MIN_SWALLOWED = 0.10
 COMPRESSED_WORD_MIN_NEW_DURATION = 0.15
 COMPRESSED_WORD_MIN_NEXT_DURATION = 0.05
+ORPHANED_REPEAT_MAX_DURATION = 0.15
+ORPHANED_REPEAT_MIN_GAP = 0.35
+ORPHANED_REPEAT_MIN_NEXT_DURATION = 0.50
+ORPHANED_REPEAT_MIN_PART_DURATION = 0.12
 FUNCTION_WORDS = frozenset(
     "a an the and or but if in on at to of for from by with as is are was were "
     "be been being it its he she they them his her their our your my we you i "
@@ -714,6 +718,7 @@ class ReferenceAligner:
             chunk_timed = refined[word_offset : word_offset + count]
             self._refine_chunk_quiet_onsets(chunk, chunk_timed)
             self._refine_compressed_word_splits(chunk, chunk_timed)
+            self._refine_orphaned_repeat_words(chunk, chunk_timed)
             self._trim_word_heads_at_silence(chunk, chunk_timed)
             refined[word_offset : word_offset + count] = chunk_timed
             word_offset += count
@@ -1386,6 +1391,75 @@ class ReferenceAligner:
                 continue
             timed[index] = (word, start, new_boundary)
             timed[index + 1] = (next_word, new_boundary, next_end)
+
+    def _refine_orphaned_repeat_words(self, chunk, timed):
+        """Move a silent duplicate-word stub into the following speech run.
+
+        When the transcript repeats a word and the repeated CTC label has only
+        a short spurious occurrence before a long pause, the first copy can be
+        timed in the silence while the next copy's span covers both spoken
+        words (``Long, long ago`` is a real example).  Merge the stub into the
+        following span, then use the boundary head to split it.
+        """
+        frame_rms = chunk.get("frame_rms")
+        if frame_rms is None or len(frame_rms) < 3 or len(timed) < 2:
+            return
+        offset = chunk.get("offset", 0.0)
+        hop = self.hop_duration
+        boundary = chunk.get("boundary")
+        voiced_level = 10.0 ** (QUIET_NOTCH_VOICED_DB / 20.0)
+        for index in range(len(timed) - 1):
+            word, start, end = timed[index]
+            next_word, next_start, next_end = timed[index + 1]
+            duration = end - start
+            next_duration = next_end - next_start
+            if duration > ORPHANED_REPEAT_MAX_DURATION:
+                continue
+            if next_duration < ORPHANED_REPEAT_MIN_NEXT_DURATION:
+                continue
+            if next_start - end < ORPHANED_REPEAT_MIN_GAP:
+                continue
+            surface = _normalize_ctc_text(word, keep_spaces=False)
+            if not surface or surface != _normalize_ctc_text(
+                next_word, keep_spaces=False
+            ):
+                continue
+            gap_left = max(0, int(round((end - offset) / hop)))
+            gap_right = min(len(frame_rms), int(round((next_start - offset) / hop)))
+            if gap_right <= gap_left:
+                continue
+            if float(np.mean(frame_rms[gap_left:gap_right] <= voiced_level)) < 0.80:
+                continue
+            next_left = max(0, int(round((next_start - offset) / hop)))
+            next_right = min(
+                len(frame_rms),
+                int(round((next_start + 0.1 - offset) / hop)),
+            )
+            if not np.any(frame_rms[next_left:next_right] > voiced_level):
+                continue
+            min_part = ORPHANED_REPEAT_MIN_PART_DURATION
+            low_time = next_start + min_part
+            high_time = next_end - min_part
+            if low_time >= high_time:
+                continue
+            split = next_start + next_duration / 2.0
+            if boundary is not None and len(boundary):
+                scores = -np.logaddexp(
+                    0.0, -np.asarray(boundary, dtype=np.float64)
+                )
+                low = max(
+                    0, int(math.ceil((low_time - offset) / hop))
+                )
+                high = min(
+                    len(scores) - 1,
+                    int(math.floor((high_time - offset) / hop)),
+                )
+                if low <= high:
+                    positions = np.arange(low, high + 1)
+                    values = scores[positions, 0] + scores[positions, 1]
+                    split = offset + int(positions[int(np.argmax(values))]) * hop
+            timed[index] = (word, next_start, split)
+            timed[index + 1] = (next_word, split, next_end)
 
     def _align_labels_across_chunks(self, labels, num_frames, chunks):
         """Align labels in chunk windows, accepting cuts only across two blanks."""
