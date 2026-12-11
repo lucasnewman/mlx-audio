@@ -40,6 +40,8 @@ def model_type_from_config(config: dict) -> Optional[str]:
         and "stft_cfg" in config
     ):
         return "nemotron_reuse"
+    if model_type is None and config.get("format") == "mtsidon":
+        return "mt_sidon"
     if model_type is None and {"flow_lm", "mimi"}.issubset(config):
         return "pocket_tts"
     if model_type in {None, "qwen2", "mimo_audio"} and (
@@ -162,7 +164,8 @@ def classify_model(model_type: str, model_name: str = "") -> Optional[str]:
     if len(folder_hits) == 1:
         return folder_hits[0]
 
-    segments = _segments(model_name)
+    # Preserve exact hyphenated repository aliases alongside the individual words.
+    segments = [Path(model_name).name.lower(), *_segments(model_name)]
     for kind in available:
         if _matches(kind, model_type, segments):
             return kind

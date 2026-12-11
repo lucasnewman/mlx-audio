@@ -122,6 +122,7 @@ nav:
       - MiMo-Audio: models/sts/mimo-audio.md
       - DialogueSidon: models/sts/dialogue-sidon.md
       - FastDialogueSidon: models/sts/fast-dialogue-sidon.md
+      - MT-Sidon: models/sts/mt-sidon.md
     - Voice Activity Detection: models/vad/index.md
   - Guides:
     - guides/index.md

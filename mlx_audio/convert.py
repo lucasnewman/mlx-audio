@@ -357,7 +357,7 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
     2. Config key matching
     3. Path pattern matching
     """
-    if model_type_from_config(config) == "mimo_audio":
+    if model_type_from_config(config) in {"mimo_audio", "mt_sidon"}:
         return Domain.STS
     model_identifier = _get_model_identifier(config)
 

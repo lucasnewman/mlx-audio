@@ -40,7 +40,9 @@ class ResidualUnit(nn.Module):
 
 
 class DecoderBlock(nn.Module):
-    def __init__(self, dim: int, stride: int, snake_eps: float = 0.0):
+    def __init__(
+        self, dim: int, stride: int, snake_eps: float = 0.0, exact_length: bool = True
+    ):
         super().__init__()
         self.block = [
             Snake1d(dim, snake_eps),
@@ -50,7 +52,7 @@ class DecoderBlock(nn.Module):
                 kernel_size=2 * stride,
                 stride=stride,
                 padding=(stride + 1) // 2,
-                output_padding=stride % 2,
+                output_padding=stride % 2 if exact_length else 0,
             ),
             ResidualUnit(dim // 2, dilation=1, snake_eps=snake_eps),
             ResidualUnit(dim // 2, dilation=3, snake_eps=snake_eps),
@@ -73,6 +75,7 @@ class PlainDACDecoder(nn.Module):
         rates: Sequence[int],
         *,
         snake_eps: float = 1e-9,
+        exact_length: bool = True,
     ):
         super().__init__()
         if any(stride < 1 for stride in rates) or channels < 2 ** len(rates):
@@ -89,7 +92,7 @@ class PlainDACDecoder(nn.Module):
 
         self.model = [nn.Conv1d(latent_dim, channels, kernel_size=7, padding=3)]
         for stride in rates:
-            self.model.append(DecoderBlock(channels, stride, snake_eps))
+            self.model.append(DecoderBlock(channels, stride, snake_eps, exact_length))
             channels //= 2
         self.model.extend(
             [
