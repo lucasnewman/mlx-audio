@@ -51,6 +51,7 @@ FUNCTION_WORDS = frozenset(
     "would have has had".split()
 )
 SILENCE_EDGE_MARGIN = 0.75
+SILENCE_CUT_EDGE_MIN_DURATION = 1.0
 SILENCE_CUT_SEARCH_WORDS = 8
 SILENCE_CUT_SCORE_MARGIN = 20.0
 SILENCE_REALIGN_CONTEXT_WORDS = 3
@@ -1068,9 +1069,24 @@ class ReferenceAligner:
             timed[index] = (words[index][0], local_start, local_end)
 
     def _resegment_chunk_silences(self, chunk, words, baseline):
-        quiet_spans = chunk.get("silence_spans", ())
+        """Reassign words to the audio intervals around long pauses.
+
+        ``silence_spans`` only keeps pauses of 2.5 s or more.  A 1-2.5 s pause
+        can still separate word groups, and when words are anchored on the
+        wrong side of it the preceding word's span swallows them.  Add the
+        near-miss long pauses from ``edge_silence_spans`` and include the word
+        before a moved cut in the realignment so its end is retimed too.
+        """
+        quiet_spans = list(chunk.get("silence_spans", ()))
+        for span in chunk.get("edge_silence_spans", ()):
+            if (
+                span[1] - span[0] >= SILENCE_CUT_EDGE_MIN_DURATION
+                and span not in quiet_spans
+            ):
+                quiet_spans.append(span)
         if not quiet_spans:
             return {}
+        quiet_spans.sort()
         factor = self.subsampling_factor
         frame_duration = self.hop_duration * factor
         valid_frames = min(
@@ -1191,7 +1207,7 @@ class ReferenceAligner:
                 continue
             changed_indices.update(
                 range(
-                    min(baseline_cut, selected_cut),
+                    max(0, min(baseline_cut, selected_cut) - 1),
                     min(
                         len(words),
                         max(baseline_cut, selected_cut)

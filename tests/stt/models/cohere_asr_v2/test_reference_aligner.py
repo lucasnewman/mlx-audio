@@ -469,6 +469,51 @@ def test_chunk_edge_silence_preserves_words_already_outside_gap():
     assert refined == baseline
 
 
+def test_internal_pause_realigns_swallowed_words_and_retimes_previous():
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    words, _, _ = aligner._alignment_targets("hello world hello world there", "en")
+    head_frames = 100
+    logits = np.full((head_frames, 10), -8.0, dtype=np.float32)
+    logits[:, ALIGNMENT_BLANK] = 4.0
+    logits[30:, :] = -100.0
+    for frame, label in (
+        [(frame, HELLO) for frame in range(0, 10)]
+        + [(frame, WORLD) for frame in range(12, 17)]
+        + [(frame, HELLO) for frame in range(20, 25)]
+        + [(frame, WORLD) for frame in range(25, 30)]
+        + [(frame, 7) for frame in range(70, 75)]
+    ):
+        logits[frame, :] = -8.0
+        logits[frame, label] = 8.0
+    chunk = {
+        "ctc": logits,
+        "boundary": np.zeros((head_frames * 8, 2), dtype=np.float32),
+        "length": head_frames * 8,
+        "offset": 0.0,
+        "text": "hello world hello world there",
+        "silence_spans": [],
+        "edge_silence_spans": [(2.4, 4.8)],
+    }
+    baseline = [
+        ("hello", 0.0, 0.8),
+        ("world", 0.96, 2.5),
+        ("hello", 2.5, 5.0),
+        ("world", 4.9, 5.2),
+        ("there", 5.2, 6.0),
+    ]
+
+    updates = aligner._resegment_chunk_silences(chunk, words, baseline)
+
+    assert set(updates) == {1, 2, 3, 4}
+    np.testing.assert_allclose(
+        [(updates[i][1], updates[i][2]) for i in sorted(updates)],
+        [(0.96, 1.36), (1.6, 1.68), (1.68, 2.4), (4.8, 6.0)],
+        atol=1e-6,
+    )
+    chunk["edge_silence_spans"] = [(2.4, 3.2)]
+    assert aligner._resegment_chunk_silences(chunk, words, baseline) == {}
+
+
 def test_compressed_chunk_tail_uses_local_alignment():
     # A failed double-blank cut lets the next chunk's labels leak into the
     # previous tail: "hello" collapses to 60 ms and "world" absorbs it.
