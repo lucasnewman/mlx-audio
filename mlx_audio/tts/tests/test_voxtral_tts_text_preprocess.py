@@ -84,3 +84,10 @@ def test_sanitize_tts_input_text_for_demo_rejects_empty_after_sanitization(
 ) -> None:
     with pytest.raises(ValueError, match="Speech input is empty after sanitization"):
         sanitize_tts_input_text_for_demo(input_text)
+
+
+def test_sanitize_tts_input_text_for_demo_outer_quotes_match_unquoted() -> None:
+    sentence = "Nothing taught by force remains in the mind."
+    assert sanitize_tts_input_text_for_demo(
+        f"'{sentence}'"
+    ) == sanitize_tts_input_text_for_demo(sentence)
