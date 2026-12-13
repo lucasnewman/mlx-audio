@@ -443,7 +443,7 @@ print(result.text)
 
 # Access parsed segments
 for seg in result.segments:
-    print(f"[{seg['start_time']:.1f}-{seg['end_time']:.1f}] Speaker {seg['speaker_id']}: {seg['text']}")
+    print(f"[{seg['start']:.1f}-{seg['end']:.1f}] Speaker {seg['speaker_id']}: {seg['text']}")
 ```
 
 **Streaming transcription:**
