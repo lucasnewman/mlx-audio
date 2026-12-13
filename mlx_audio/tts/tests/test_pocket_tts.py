@@ -841,3 +841,34 @@ def test_closing_quote_does_not_start_the_next_chunk():
 def test_prompt_ends_with_terminal_punctuation(text, expected):
     prompt, _ = prepare_text_prompt(text)
     assert prompt.strip() == expected
+
+
+@pytest.mark.parametrize(
+    "chunks, expected",
+    [
+        # A short first sentence must not give the long ones its longer tail.
+        (["Hello world.", "Another test with many more words here."], [5, 3]),
+        # A long first sentence must not cut the tail of a short one.
+        (["Another test with many more words here.", "Hello world."], [3, 5]),
+    ],
+)
+def test_frames_after_eos_is_guessed_per_chunk(config, chunks, expected):
+    model = Model(config)
+    seen = []
+
+    def record(*, model_state, text_to_generate, frames_after_eos):
+        seen.append(frames_after_eos)
+        yield mx.zeros((1,))
+
+    with (
+        patch.object(pocket_tts, "split_into_best_sentences", return_value=chunks),
+        patch.object(model, "_get_flow_cache_num_frames", return_value=0),
+        patch.object(model, "_slice_flow_cache"),
+        patch.object(model, "_generate_audio_stream_short_text", side_effect=record),
+    ):
+        list(model.generate_audio_stream({}, " ".join(chunks)))
+        assert seen == expected
+
+        seen.clear()
+        list(model.generate_audio_stream({}, " ".join(chunks), frames_after_eos=7))
+        assert seen == [7, 7]
