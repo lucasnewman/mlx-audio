@@ -168,6 +168,39 @@ app.router.lifespan_context = app_lifespan
 _MAX_REQUEST_SEED = 2**32 - 1
 
 
+def _ref_audio_is_b64(value: str) -> bool:
+    """True when *value* decodes as strict base64 (the breeze ref_audio convention)."""
+    try:
+        return bool(base64.b64decode(value, validate=True))
+    except Exception:
+        return False
+
+
+def _resolve_ref_audio(model, value):
+    """One ref_audio entry: a path is loaded, base64 is decoded, else passed through."""
+    if not isinstance(value, str):
+        return value
+    if os.path.exists(value):
+        from mlx_audio.tts.generate import (
+            _model_preserves_ref_audio_paths,
+            load_audio,
+        )
+
+        if not _model_preserves_ref_audio_paths(model):
+            return load_audio(
+                value,
+                sample_rate=model.sample_rate,
+                volume_normalize=getattr(model, "model_type", None) == "spark",
+            )
+        return value
+    if _ref_audio_is_b64(value):
+        audio, _ = audio_read(io.BytesIO(base64.b64decode(value)), always_2d=False)
+        return audio
+    raise HTTPException(
+        status_code=400, detail=f"Reference audio file not found: {value}"
+    )
+
+
 # Request schemas for OpenAI-compatible endpoints
 class SpeechRequest(BaseModel):
     model: str
@@ -723,24 +756,11 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         model = self._get_model_for_request(request)
 
         ref_audio = speech_request.ref_audio
-        if ref_audio and isinstance(ref_audio, str):
-            if not os.path.exists(ref_audio):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Reference audio file not found: {ref_audio}",
-                )
-
-            from mlx_audio.tts.generate import (
-                _model_preserves_ref_audio_paths,
-                load_audio,
-            )
-
-            if not _model_preserves_ref_audio_paths(model):
-                ref_audio = load_audio(
-                    ref_audio,
-                    sample_rate=model.sample_rate,
-                    volume_normalize=getattr(model, "model_type", None) == "spark",
-                )
+        if ref_audio:
+            if isinstance(ref_audio, list):
+                ref_audio = [_resolve_ref_audio(model, item) for item in ref_audio]
+            else:
+                ref_audio = _resolve_ref_audio(model, ref_audio)
 
         audio_chunks = []
         sample_rate = None
@@ -1085,7 +1105,9 @@ async def remove_model(model_name: str):
 async def tts_speech(payload: SpeechRequest, request: Request):
     """Generate speech audio following the OpenAI text-to-speech API."""
     if payload.ref_audio and isinstance(payload.ref_audio, str):
-        if not os.path.exists(payload.ref_audio):
+        if not os.path.exists(payload.ref_audio) and not _ref_audio_is_b64(
+            payload.ref_audio
+        ):
             raise HTTPException(
                 status_code=400,
                 detail=f"Reference audio file not found: {payload.ref_audio}",
