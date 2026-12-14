@@ -283,13 +283,19 @@ class Model(nn.Module):
         )
         for chunk in chunks:
             self._slice_flow_cache(model_state, prompt_num_frames)
+            # Guess the tail for each chunk from its own word count. Writing
+            # the guess back into ``frames_after_eos`` would reuse the first
+            # chunk's value for every later chunk.
             _, frames_after_eos_guess = prepare_text_prompt(chunk)
-            if frames_after_eos is None:
-                frames_after_eos = frames_after_eos_guess + 2
+            chunk_frames_after_eos = (
+                frames_after_eos
+                if frames_after_eos is not None
+                else frames_after_eos_guess + 2
+            )
             yield from self._generate_audio_stream_short_text(
                 model_state=model_state,
                 text_to_generate=chunk,
-                frames_after_eos=frames_after_eos,
+                frames_after_eos=chunk_frames_after_eos,
             )
 
     def _generate_audio_stream_short_text(
