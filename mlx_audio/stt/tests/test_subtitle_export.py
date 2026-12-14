@@ -129,6 +129,20 @@ def test_subtitles_preserve_timed_text(writer, extension, separator, tmp_path):
     )
 
 
+def test_json_preserves_alignment_diagnostics(tmp_path):
+    output = STTOutput(
+        text="hello",
+        segments=[{"text": "hello", "start": 0.0, "end": 0.01, "words": []}],
+        unaligned_words=[{"text": "hello", "index": 0}],
+        alignment_error="Too few frames",
+    )
+    path = tmp_path / "transcript"
+    save_as_json(output, str(path))
+    saved = json.loads(path.with_suffix(".json").read_text())
+    assert saved["unaligned_words"] == output.unaligned_words
+    assert saved["alignment_error"] == output.alignment_error
+
+
 def test_json_preserves_missing_null_and_numeric_timestamps(tmp_path):
     output = SimpleNamespace(
         text="one two three",

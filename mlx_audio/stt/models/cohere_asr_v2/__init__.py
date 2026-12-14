@@ -38,4 +38,6 @@ def copy_supporting_files(source, dest):
             shutil.copy2(path, dest / name)
     alignment_tokenizer = source / "alignment_tokenizer"
     if alignment_tokenizer.is_dir():
-        shutil.copytree(alignment_tokenizer, dest / "alignment_tokenizer", dirs_exist_ok=True)
+        shutil.copytree(
+            alignment_tokenizer, dest / "alignment_tokenizer", dirs_exist_ok=True
+        )

@@ -17,12 +17,13 @@
 #     `(start, end)` span (end exclusive), exactly what the reference feeds to
 #     `_time_words` as per-word label spans.
 #
-# The DP is O(T * U) with the label axis vectorized; a 35 s chunk (~3500 head
+# The DP is O(T * U) with the label axis vectorized; a 35 s chunk (~438 head
 # frames, few hundred labels) runs in milliseconds.
 
 from __future__ import annotations
 
 import numpy as np
+
 
 def ctc_forced_align(
     log_probs: np.ndarray,
@@ -53,8 +54,8 @@ def ctc_forced_align(
     states[1::2] = targets
     skip = np.zeros(len(states), dtype=bool)
     skip[2:] = (states[2:] != blank) & (states[2:] != states[:-2])
-    state_ids = np.arange(len(states), dtype=np.int32)
-    backpointers = np.full((t_count, len(states)), -1, dtype=np.int32)
+    # Each transition advances zero, one or two states.
+    backpointers = np.empty((t_count, len(states)), dtype=np.uint8)
     previous = np.full(len(states), -np.inf)
     previous[0] = log_probs[0, blank]
     previous[1] = log_probs[0, targets[0]]
@@ -66,7 +67,7 @@ def ctc_forced_align(
         skip_ahead = np.where(skip, skip_ahead, -np.inf)
         transitions = np.stack((stay, advance, skip_ahead))
         best_transition = np.argmax(transitions, axis=0)
-        backpointers[frame] = state_ids - best_transition
+        backpointers[frame] = best_transition
         previous = np.max(transitions, axis=0) + log_probs[frame, states]
 
     final_states = np.array([len(states) - 1, len(states) - 2])
@@ -83,7 +84,7 @@ def ctc_forced_align(
         frame_labels[t] = states[state]
         frame_scores[t] = log_probs[t, frame_labels[t]]
         if t:
-            state = int(backpointers[t, state])
+            state -= int(backpointers[t, state])
     return frame_labels, frame_scores
 
 

@@ -7,10 +7,10 @@ import unicodedata
 import warnings
 from itertools import pairwise
 
-from .ctc_align import ctc_forced_align, merge_tokens
+import numpy as np
 from tokenizers.pre_tokenizers import Metaspace
 
-import numpy as np
+from .ctc_align import ctc_forced_align, merge_tokens
 
 _NO_SPACE_LANGS = {"ja", "zh"}
 SPM_WORD_START = "▁"
@@ -111,10 +111,16 @@ def ctc_spans(logits, labels, blank, *, split=1):
 
 
 class WordAligner:
-    def __init__(self, tokenizer, subsampling_factor: int = 8,
-                 hop_duration: float = 0.01, window: int = 48,
-                 penalty: float = 0.05, min_duration: int = 6,
-                 alignment_tokenizer=None):
+    def __init__(
+        self,
+        tokenizer,
+        subsampling_factor: int = 8,
+        hop_duration: float = 0.01,
+        window: int = 48,
+        penalty: float = 0.05,
+        min_duration: int = 6,
+        alignment_tokenizer=None,
+    ):
         self.tokenizer = tokenizer
         self.alignment_tokenizer = alignment_tokenizer
         self.subsampling_factor = subsampling_factor
@@ -138,50 +144,49 @@ class WordAligner:
                 if normalized and normalized not in self.vocab:
                     self.vocab[normalized] = len(self.vocab)
 
+        self.blank = len(self.vocab)
+
+    def _piece_words(self, text, no_space):
+        encoded = self.tokenizer.encode(text, add_special_tokens=False)
+        ids = encoded.ids
+        start = 0
+        for group in _group_word_pieces(encoded.tokens, no_space):
+            end = start + len(group)
+            yield self.tokenizer.decode(ids[start:end], skip_special_tokens=False)
+            start = end
+
+    def _word_labels(self, word, language):
+        if self.alignment_tokenizer is not None:
+            normalized = unicodedata.normalize("NFKC", word).casefold()
+            encoded = self.alignment_tokenizer.encode(
+                normalized, add_special_tokens=False
+            )
+            return [label for label in encoded.ids if label != self.blank]
+
+        # Earlier MLX conversions only copied the transcription tokenizer.
+        normalized = _normalize_ctc_text(word, language=language)
+        if not normalized:
+            return []
+        labels = []
+        for piece in self.tokenizer.encode(normalized, add_special_tokens=False).tokens:
+            if piece != CTC_UNKNOWN_PIECE:
+                piece = _normalize_ctc_piece(piece)
+            if piece in self.vocab:
+                labels.append(self.vocab[piece])
+            elif piece:
+                raise ValueError(f"Piece outside CTC vocabulary: {piece}")
+        return labels
+
     def align(self, text, language, logits, boundary_logits, length, offset=0.0):
         row_words = []
-        pieces = self.tokenizer.encode(text, add_special_tokens=False).tokens
-        for group in _group_word_pieces(pieces, language):
-            word = self.tokenizer.decode(
-                [self.tokenizer.token_to_id(p) for p in group],
-                skip_special_tokens=False,
-            )
-            normalized = _normalize_ctc_text(word, language=language)
-            if self.alignment_tokenizer is not None:
-                labels = [
-                    label
-                    for label in self.alignment_tokenizer.encode(
-                        normalized, add_special_tokens=False
-                    ).ids
-                    if label != self.blank
-                ]
-            else:
-                labels = []
-                for piece in (
-                    self.tokenizer.encode(normalized, add_special_tokens=False).tokens
-                    if normalized
-                    else []
-                ):
-                    piece = (
-                        CTC_UNKNOWN_PIECE
-                        if piece == "<unk>"
-                        else _normalize_ctc_piece(piece)
-                    )
-                    if piece in self.vocab:
-                        labels.append(self.vocab[piece])
-                    elif piece:
-                        raise ValueError(f"Piece outside CTC vocabulary: {piece}")
+        for word in self._piece_words(text, language in _NO_SPACE_LANGS):
+            labels = self._word_labels(word, language)
             if labels:
                 row_words.append((word, labels))
         labels = [label for _, word_labels in row_words for label in word_labels]
         if not labels:
             return []
-        expected_vocab = (
-            self.blank + 1
-            if self.alignment_tokenizer is not None
-            else len(self.vocab) + 1
-        )
-        if logits.shape[-1] != expected_vocab:
+        if logits.shape[-1] != self.blank + 1:
             raise ValueError("Tokenizer and word timestamp vocabulary do not match")
         logits = logits[: -(-length // self.subsampling_factor)]
         # CTC needs a blank between adjacent equal labels. For fast speech,
@@ -195,7 +200,7 @@ class WordAligner:
             return []
         split = 2 if required > len(logits) else 1
         step = self.subsampling_factor // split
-        spans = iter(ctc_spans(logits, labels, expected_vocab - 1, split=split))
+        spans = iter(ctc_spans(logits, labels, self.blank, split=split))
         anchors = []
         for _, word_labels in row_words:
             word_spans = [next(spans) for _ in word_labels]
@@ -203,8 +208,12 @@ class WordAligner:
         scores = -np.logaddexp(0.0, -boundary_logits[:length].astype(np.float64))
         scores = np.concatenate((scores, scores[-1:]))
         boundaries = _place_word_boundaries(
-            scores[:, 0], scores[:, 1], anchors,
-            self.window, self.penalty, self.min_duration,
+            scores[:, 0],
+            scores[:, 1],
+            anchors,
+            self.window,
+            self.penalty,
+            self.min_duration,
         )
         if boundaries is None:
             # Keep the CTC times if the minimum word durations do not fit.
@@ -271,9 +280,8 @@ def _normalize_ctc_piece(piece: str) -> str:
     return prefix + body if body else ""
 
 
-def _group_word_pieces(pieces: list[str], language: str) -> list[list[str]]:
+def _group_word_pieces(pieces: list[str], no_space: bool) -> list[list[str]]:
     """Group by word starts, or by decoded piece in Chinese and Japanese."""
-    no_space = language in _NO_SPACE_LANGS
     words = []
     for piece in pieces:
         if no_space:
@@ -383,9 +391,7 @@ def _detect_quiet_spans(
             start = index
         elif not is_quiet and start is not None:
             if (index - start) * QUIET_FRAME_SECONDS >= min_duration:
-                spans.append(
-                    (start * QUIET_FRAME_SECONDS, index * QUIET_FRAME_SECONDS)
-                )
+                spans.append((start * QUIET_FRAME_SECONDS, index * QUIET_FRAME_SECONDS))
             start = None
     return spans
 
@@ -397,9 +403,7 @@ def _frame_rms(waveform, sample_rate: int) -> np.ndarray:
     frame_count = len(waveform) // frame_samples
     if not frame_count:
         return np.zeros(0, dtype=np.float32)
-    frames = waveform[: frame_count * frame_samples].reshape(
-        frame_count, frame_samples
-    )
+    frames = waveform[: frame_count * frame_samples].reshape(frame_count, frame_samples)
     return np.sqrt(np.mean(frames * frames, axis=1)).astype(np.float32)
 
 
@@ -426,9 +430,7 @@ def _quiet_notch_spans(frame_rms: np.ndarray):
         elif not is_quiet and start is not None:
             duration = (index - start) * QUIET_FRAME_SECONDS
             if QUIET_NOTCH_MIN_DURATION <= duration <= QUIET_NOTCH_MAX_DURATION:
-                spans.append(
-                    (start * QUIET_FRAME_SECONDS, index * QUIET_FRAME_SECONDS)
-                )
+                spans.append((start * QUIET_FRAME_SECONDS, index * QUIET_FRAME_SECONDS))
             start = None
     return spans
 
@@ -473,98 +475,60 @@ def _is_chinese_or_japanese_script(text: str) -> bool:
     )
 
 
-class ReferenceAligner:
-    """Faithful numpy port of the official alignment driver.
+class ReferenceAligner(WordAligner):
+    """Align a transcript across chunks using CTC, boundary logits and pauses."""
 
-    Mirrors transformers ``models/cohere_asr_v2/processing_cohere_asr_v2.py``
-    (``CohereAsrV2Processor.align_word_timestamps`` and friends): CTC forced
-    alignment over the word-timestamp head (``ctc_align.ctc_forced_align`` +
-    ``merge_tokens`` in place of ``torchaudio.functional``), fast-speech frame
-    splitting, word-boundary refinement on the boundary head, cross-chunk label
-    alignment for long audio, and ``unaligned_words`` / ``alignment_error``
-    reporting instead of raising.
+    def __init__(
+        self,
+        tokenizer,
+        window: int = 48,
+        penalty: float = 0.05,
+        min_duration: int = 6,
+        subsampling_factor: int = 8,
+        hop_duration: float = 0.01,
+        alignment_tokenizer=None,
+    ):
+        super().__init__(
+            tokenizer,
+            subsampling_factor=subsampling_factor,
+            hop_duration=hop_duration,
+            window=window,
+            penalty=penalty,
+            min_duration=min_duration,
+            alignment_tokenizer=alignment_tokenizer,
+        )
 
-    Differences from the old per-chunk ``WordAligner`` (all bug fixes):
-      * chunks are aligned as one sequence (the old per-chunk DP mis-placed
-        words at chunk boundaries and long silences);
-      * boundary window / penalty / min duration are parameters, not hardcoded;
-      * words that cannot be timed are reported, not fatal.
-    """
-
-    def __init__(self, tokenizer, window: int = 48, penalty: float = 0.05,
-                 min_duration: int = 6, subsampling_factor: int = 8,
-                 hop_duration: float = 0.01, alignment_tokenizer=None):
-        self._inner = WordAligner(tokenizer, alignment_tokenizer=alignment_tokenizer)
-        self.tokenizer = tokenizer
-        self.alignment_tokenizer = alignment_tokenizer
-        self.vocab = self._inner.vocab
-        self.blank = self._inner.blank if alignment_tokenizer is not None else len(self.vocab)
-        self.window = window
-        self.penalty = penalty
-        self.min_duration = min_duration
-        self.subsampling_factor = subsampling_factor
-        self.hop_duration = hop_duration
-
-    # ── targets ────────────────────────────────────────────────────────
     def _split_words(self, text: str, no_space: bool) -> list[str]:
         if no_space:
-            encoded = self.tokenizer.encode(text, add_special_tokens=False)
-            return [
-                self.tokenizer.decode([token_id], skip_special_tokens=False)
-                for token_id in encoded.ids
-            ]
-        else:
-            normalizer = getattr(self.tokenizer, "normalizer", None)
-            normalized = normalizer.normalize_str(text) if normalizer else text
-            pieces = [
-                piece
-                for piece, _ in Metaspace(
-                    replacement=SPM_WORD_START,
-                    prepend_scheme="never",
-                    split=True,
-                ).pre_tokenize_str(normalized)
-            ]
-        return [piece.removeprefix(SPM_WORD_START) for piece in pieces]
-
-    def _map_to_ctc_labels(self, text: str, no_space: bool):
-        words = []
-        for word in self._split_words(text, no_space):
-            normalized = unicodedata.normalize("NFKC", word).casefold()
-            if self.alignment_tokenizer is not None:
-                labels = [
-                    label
-                    for label in self.alignment_tokenizer.encode(
-                        normalized, add_special_tokens=False
-                    ).ids
-                    if label != self.blank
-                ]
-            else:
-                labels = []
-                for piece in (
-                    self.tokenizer.encode(normalized, add_special_tokens=False).tokens
-                    if normalized else []
-                ):
-                    piece = CTC_UNKNOWN_PIECE if piece == "<unk>" else _normalize_ctc_piece(piece)
-                    if piece in self.vocab:
-                        labels.append(self.vocab[piece])
-            words.append((word, labels))
-        return words
+            return list(self._piece_words(text, no_space))
+        normalizer = getattr(self.tokenizer, "normalizer", None)
+        normalized = normalizer.normalize_str(text) if normalizer else text
+        splitter = Metaspace(
+            replacement=SPM_WORD_START, prepend_scheme="never", split=True
+        )
+        return [
+            piece.removeprefix(SPM_WORD_START)
+            for piece, _ in splitter.pre_tokenize_str(normalized)
+        ]
 
     def _alignment_targets(self, text: str, language):
-        no_space = _is_chinese_or_japanese_script(text) if language is None else (
-            language in ("ja", "zh"))
-        words = self._map_to_ctc_labels(text, no_space)
+        no_space = language in _NO_SPACE_LANGS or (
+            language in (None, "auto") and _is_chinese_or_japanese_script(text)
+        )
+        words = [
+            (word, self._word_labels(word, language))
+            for word in self._split_words(text, no_space)
+        ]
         labels = [label for _, word_labels in words for label in word_labels]
-        repeats = sum(a == b for a, b in zip(labels, labels[1:]))
-        return words, labels, repeats
+        return words, labels, sum(a == b for a, b in pairwise(labels))
 
-    # ── per-row CTC ────────────────────────────────────────────────────
-    def _align_row_spans(self, labels: list[int], repeats: int, ctc: np.ndarray,
-                         length: int):
-        """Head-frame spans of the labels, or (None, error)."""
+    def _align_row_spans(
+        self, labels: list[int], repeats: int, ctc: np.ndarray, length: int
+    ):
+        """Return spectrogram-frame spans of the labels, or (None, error)."""
         if ctc.shape[-1] != self.blank + 1:
             raise ValueError("Tokenizer and word timestamp vocabulary do not match")
-        head_frames = -(-length // self.subsampling_factor)
+        head_frames = min(len(ctc), -(-length // self.subsampling_factor))
         for split in (1, 2):
             if head_frames * split >= len(labels) + repeats:
                 break
@@ -573,13 +537,7 @@ class ReferenceAligner:
                 f"{head_frames} frames are too few for {len(labels)} CTC labels with "
                 f"{repeats} adjacent repeats, even with each frame split in two."
             )
-        log_probs = _log_softmax(ctc[:head_frames])
-        if split > 1:
-            log_probs = np.repeat(log_probs, split, axis=0)
-        frame_labels, _ = ctc_forced_align(
-            log_probs, np.asarray(labels), self.blank, require_complete=True
-        )
-        spans = merge_tokens(frame_labels, np.zeros(len(frame_labels)), self.blank)
+        spans = ctc_spans(ctc[:head_frames], labels, self.blank, split=split)
         step = self.subsampling_factor // split
         return [(s * step, e * step) for s, e in spans], None
 
@@ -594,110 +552,142 @@ class ReferenceAligner:
             got = [next(spans) for _ in word_labels]
             if got:
                 word_spans.append((got[0][0], got[-1][1]))
-        ctc_timed = [(s * hop, min(e, length) * hop) for s, e in word_spans]
-        if boundary is None:
-            return ctc_timed, None
-        scores = -np.logaddexp(0.0, -boundary[:length].astype(np.float64))
-        scores = np.concatenate((scores, scores[-1:]))
-        windows = [
-            self.window + 2 * self.subsampling_factor
-            if end - start <= self.subsampling_factor
-            else self.window
-            for start, end in word_spans
-        ]
-        boundaries = _place_word_boundaries(
-            scores[:, 0], scores[:, 1], list(word_spans),
-            window=windows, penalty=self.penalty,
-            min_duration=self.min_duration,
-        )
-        if boundaries is None:
-            return ctc_timed, (
+        if boundary is not None:
+            scores = -np.logaddexp(0.0, -boundary[:length].astype(np.float64))
+            scores = np.concatenate((scores, scores[-1:]))
+            windows = [
+                (
+                    self.window + 2 * self.subsampling_factor
+                    if end - start <= self.subsampling_factor
+                    else self.window
+                )
+                for start, end in word_spans
+            ]
+            boundaries = _place_word_boundaries(
+                scores[:, 0],
+                scores[:, 1],
+                list(word_spans),
+                window=windows,
+                penalty=self.penalty,
+                min_duration=self.min_duration,
+            )
+            if boundaries is not None and all(start < end for start, end in boundaries):
+                return [(start * hop, end * hop) for start, end in boundaries], None
+
+        # The final split CTC frame may start past the valid spectrogram.
+        if word_spans[-1][0] >= length:
+            return [], "The last word would start in spectrogram padding."
+        error = None
+        if boundary is not None:
+            error = (
                 f"Infeasible word boundary placement: {len(word_spans)} words in "
                 f"{length} spectrogram frames with min_duration={self.min_duration} "
                 f"and window={self.window}; keeping the word timestamp head's times."
             )
-        return [(bs * hop, be * hop) for bs, be in boundaries], None
+        return [(s * hop, min(e, length) * hop) for s, e in word_spans], error
 
     # ── cross-chunk ────────────────────────────────────────────────────
-    def align_across(self, text: str, language, chunks: list[dict]):
+    def align_across(self, text: str | None, language, chunks: list[dict]):
         """Time one transcript over the chunks of one audio.
 
+        With ``text=None``, group the decoded words separately for each chunk.
         ``chunks`` entries: ``ctc`` (T_head, V) raw logits, ``boundary`` (L, 2)
         logits, ``length`` spectrogram frames, ``offset`` seconds, ``text``.
         Returns ``(timed_words, unaligned_words, error)``; timed words carry
         global seconds.
         """
-        words, labels, repeats = self._alignment_targets(text, language)
-        if not labels:
+        if text is None:
+            # Choose word grouping per decoded chunk, even when the recording
+            # switches between spaced and unspaced languages.
+            words = [
+                word
+                for chunk in chunks
+                for word in self._alignment_targets(chunk["text"], language)[0]
+            ]
+        else:
+            words, _, _ = self._alignment_targets(text, language)
+        words = [(word, ids) for word, ids in words if ids]
+        if not words:
             return [], [], None
+        labels = [label for _, ids in words for label in ids]
 
+        def unaligned_from(first):
+            return [
+                {"text": word, "index": i}
+                for i, (word, _) in enumerate(words[first:], first)
+            ]
+
+        if not chunks:
+            return (
+                [],
+                unaligned_from(0),
+                "No audio frames are available for CTC alignment.",
+            )
         if len(chunks) == 1:
             chunk = chunks[0]
+            repeats = sum(a == b for a, b in pairwise(labels))
             label_spans, error = self._align_row_spans(
                 labels, repeats, chunk["ctc"], chunk["length"]
             )
             if label_spans is None:
-                unaligned = [
-                    {"text": word, "index": index}
-                    for index, (word, word_labels) in enumerate(
-                        (item for item in words if item[1])
-                    )
-                ]
-                return [], unaligned, error
+                return [], unaligned_from(0), error
             timed, error = self._time_words(
-                words,
-                label_spans,
-                chunk["boundary"][: chunk["length"]],
-                chunk["length"],
+                words, label_spans, chunk["boundary"], chunk["length"]
             )
+            if not timed:
+                return [], unaligned_from(0), error
             timed = [
                 (word, chunk["offset"] + start, chunk["offset"] + end)
-                for (word, _), (start, end) in zip(
-                    (item for item in words if item[1]), timed
-                )
+                for (word, _), (start, end) in zip(words, timed)
             ]
-            return self._refine_internal_silences(
-                words, timed, chunks, language
-            ), [], error
-
-        if not chunks:
-            timeable = [word for word, word_labels in words if word_labels]
-            return [], [
-                {"text": word, "index": index}
-                for index, word in enumerate(timeable)
-            ], "No audio frames are available for CTC alignment."
+            return (
+                self._refine_internal_silences(words, timed, chunks, language),
+                [],
+                error,
+            )
 
         num_frames = [-(-c["length"] // self.subsampling_factor) for c in chunks]
         lengths = [c["length"] for c in chunks]
         spans = self._align_labels_across_chunks(labels, num_frames, chunks)
         kept_words, kept_labels = [], 0
         for word, word_labels in words:
-            if not word_labels:
-                continue  # punctuation-only words are neither timed nor unaligned
             if kept_labels + len(word_labels) > len(spans):
                 break
             kept_words.append((word, word_labels))
             kept_labels += len(word_labels)
-        timeable = [w for w, wl in words if wl]
-        unaligned = [{"text": w, "index": i}
-                     for i, w in enumerate(timeable) if i >= sum(1 for _, wl in kept_words if wl)]
-        label_spans = self._spectrogram_spans(
-            spans[:kept_labels], lengths, num_frames
+        unaligned = unaligned_from(len(kept_words))
+        label_spans = self._spectrogram_spans(spans[:kept_labels], lengths, num_frames)
+        boundary = np.concatenate([c["boundary"][: c["length"]] for c in chunks])
+        timed_rel, error = self._time_words(
+            kept_words, label_spans, boundary, sum(lengths)
         )
-        boundary = np.concatenate(
-            [c["boundary"][: c["length"]] for c in chunks]
-        ) if chunks else np.zeros((0, 2))
-        timed_rel, error = self._time_words(kept_words, label_spans, boundary, sum(lengths))
         timed = [
-            (w, self._chunk_time(s, chunks, lengths), self._chunk_time(e, chunks, lengths))
+            (
+                w,
+                self._chunk_time(s, chunks, lengths),
+                self._chunk_time(e, chunks, lengths),
+            )
             for (w, _), (s, e) in zip(kept_words, timed_rel)
         ]
         timed = self._refine_internal_silences(words, timed, chunks, language)
         if unaligned:
-            leftover = (f"The last {len(unaligned)} words of the text could not be "
-                        "aligned; it may not match the audio.")
+            leftover = (
+                f"The last {len(unaligned)} words of the text could not be "
+                "aligned; it may not match the audio."
+            )
             error = leftover if error is None else f"{leftover} {error}"
         return timed, unaligned, error
+
+    def _local_times(self, chunk, words):
+        if not words:
+            return []
+        labels = [label for _, ids in words for label in ids]
+        repeats = sum(a == b for a, b in pairwise(labels))
+        spans, _ = self._align_row_spans(labels, repeats, chunk["ctc"], chunk["length"])
+        if spans is None:
+            return []
+        times, _ = self._time_words(words, spans, chunk["boundary"], chunk["length"])
+        return times
 
     def _refine_internal_silences(self, words, timed, chunks, language):
         if not timed:
@@ -705,49 +695,75 @@ class ReferenceAligner:
         timeable_words = [(word, labels) for word, labels in words if labels]
         if len(timed) != len(timeable_words):
             return timed
+        chunk_ranges = self._chunk_word_ranges(timeable_words, chunks, language)
+        if chunk_ranges is None:
+            return timed
+
+        # A whole word across the cut beyond the boundary search window can
+        # displace both transcripts. Recover both sides from their own audio.
+        restore = set()
+        tolerance = self.window * self.hop_duration
+        for index in range(1, len(chunks)):
+            cut = chunks[index]["offset"]
+            first, _ = chunk_ranges[index]
+            if (first and timed[first - 1][1] > cut + tolerance) or (
+                first < len(timed) and timed[first][2] < cut - tolerance
+            ):
+                restore.update((index - 1, index))
+
         refined = list(timed)
-        word_offset = 0
-        for chunk in chunks:
-            chunk_words, _, _ = self._alignment_targets(
-                chunk.get("text", ""), language
-            )
-            chunk_words = [(word, labels) for word, labels in chunk_words if labels]
+        local_times = []
+        for index, (chunk, (word_offset, chunk_words)) in enumerate(
+            zip(chunks, chunk_ranges)
+        ):
+            local = self._local_times(chunk, chunk_words) if len(chunks) > 1 else []
+            local_times.append(local)
             count = len(chunk_words)
             if not count:
                 continue
-            global_words = timeable_words[word_offset : word_offset + count]
-            if len(global_words) != count or any(
-                local[0] != aligned[0]
-                for local, aligned in zip(chunk_words, global_words)
-            ):
-                word_offset += count
-                continue
             chunk_timed = refined[word_offset : word_offset + count]
-            if len(chunk_timed) != count:
-                break
-            self._refine_chunk_prefix_alignment(
-                chunk, chunk_words, chunk_timed
-            )
-            refined[word_offset : word_offset + count] = chunk_timed
-            updates = self._resegment_chunk_silences(
-                chunk, chunk_words, chunk_timed
-            )
-            for index, value in updates.items():
-                refined[word_offset + index] = value
-            chunk_timed = refined[word_offset : word_offset + count]
+            if local and index in restore:
+                chunk_timed = [
+                    (word, chunk["offset"] + start, chunk["offset"] + end)
+                    for (word, _), (start, end) in zip(chunk_words, local)
+                ]
+            elif local:
+                self._refine_chunk_prefix_alignment(chunk, chunk_timed, local)
+            updates = self._resegment_chunk_silences(chunk, chunk_words, chunk_timed)
+            for position, value in updates.items():
+                chunk_timed[position] = value
             self._refine_chunk_quiet_onsets(chunk, chunk_timed)
             self._refine_compressed_word_splits(chunk, chunk_timed)
             self._refine_orphaned_repeat_words(chunk, chunk_timed)
             self._trim_word_heads_at_silence(chunk, chunk_timed)
             refined[word_offset : word_offset + count] = chunk_timed
-            word_offset += count
         refined = self._refine_chunk_tail_alignment(
-            timeable_words, refined, chunks, language
+            refined, chunks, chunk_ranges, local_times
         )
         refined = self._refine_chunk_edge_silences(
-            timeable_words, refined, chunks, language
+            refined, chunks, chunk_ranges, local_times
         )
-        return self._trim_word_tails_at_silence(refined, chunks)
+        refined = self._trim_word_tails_at_silence(refined, chunks)
+
+        # A local alignment may disagree with an adjacent global boundary.
+        # Accept each run of edits together, including both neighboring checks.
+        index = 0
+        while index < len(refined):
+            if refined[index] == timed[index]:
+                index += 1
+                continue
+            first = index
+            previous_end = timed[first - 1][2] if first else 0.0
+            valid = True
+            while index < len(refined) and refined[index] != timed[index]:
+                _, start, end = refined[index]
+                if start < previous_end or end <= start:
+                    valid = False
+                previous_end = end
+                index += 1
+            if not valid or (index < len(timed) and previous_end > timed[index][1]):
+                refined[first:index] = timed[first:index]
+        return refined
 
     def _trim_word_tails_at_silence(self, timed, chunks):
         """Trim a chunk-tail word that swallowed the pause before the cut.
@@ -772,9 +788,7 @@ class ReferenceAligner:
             for index, (word, start, end) in enumerate(refined):
                 if end <= start or end <= offset or end > chunk_end + 1e-6:
                     continue
-                left = max(
-                    0, int(round((start - offset) / QUIET_FRAME_SECONDS))
-                )
+                left = max(0, int(round((start - offset) / QUIET_FRAME_SECONDS)))
                 right = min(
                     len(frame_rms),
                     int(round((end - offset) / QUIET_FRAME_SECONDS)),
@@ -784,9 +798,7 @@ class ReferenceAligner:
                 voiced = np.flatnonzero(frame_rms[left:right] > threshold)
                 if not len(voiced):
                     continue
-                voiced_end = (
-                    offset + (left + int(voiced[-1]) + 1) * QUIET_FRAME_SECONDS
-                )
+                voiced_end = offset + (left + int(voiced[-1]) + 1) * QUIET_FRAME_SECONDS
                 if end - voiced_end < TAIL_TRIM_MIN_GAP:
                     continue
                 new_end = min(end, voiced_end + TAIL_TRIM_MARGIN)
@@ -832,9 +844,7 @@ class ReferenceAligner:
                 position += 1
             if position >= right:
                 continue
-            new_start = (
-                offset + position * QUIET_FRAME_SECONDS - HEAD_TRIM_MARGIN
-            )
+            new_start = offset + position * QUIET_FRAME_SECONDS - HEAD_TRIM_MARGIN
             if new_start - start < HEAD_TRIM_MIN_GAP:
                 continue
             if end - new_start < HEAD_TRIM_MIN_WORD_DURATION:
@@ -847,9 +857,7 @@ class ReferenceAligner:
         chunk_ranges = []
         word_offset = 0
         for chunk in chunks:
-            chunk_words, _, _ = self._alignment_targets(
-                chunk.get("text", ""), language
-            )
+            chunk_words, _, _ = self._alignment_targets(chunk.get("text", ""), language)
             chunk_words = [(word, labels) for word, labels in chunk_words if labels]
             word_end = word_offset + len(chunk_words)
             if word_end > len(words) or any(
@@ -863,7 +871,7 @@ class ReferenceAligner:
             return None
         return chunk_ranges
 
-    def _refine_chunk_tail_alignment(self, words, timed, chunks, language):
+    def _refine_chunk_tail_alignment(self, timed, chunks, chunk_ranges, local_times):
         """Replace a compressed cross-chunk tail with the chunk-local alignment.
 
         When the blank-on-both-sides cut at a chunk boundary is not available,
@@ -874,42 +882,16 @@ class ReferenceAligner:
         words that belong to the chunk, so use it when the cross-chunk tail is
         materially shorter and at least one tail word was squeezed.
         """
-        if len(chunks) < 2 or not timed:
-            return timed
-        chunk_ranges = self._chunk_word_ranges(words, chunks, language)
-        if chunk_ranges is None:
-            return timed
-
         refined = list(timed)
         for chunk_index in range(len(chunks) - 1):
             chunk = chunks[chunk_index]
             first_word, chunk_words = chunk_ranges[chunk_index]
-            if not chunk_words:
-                continue
-            labels = [
-                label for _, word_labels in chunk_words for label in word_labels
-            ]
-            repeats = sum(
-                left == right for left, right in zip(labels, labels[1:])
-            )
-            label_spans, _ = self._align_row_spans(
-                labels, repeats, chunk["ctc"], chunk["length"]
-            )
-            if label_spans is None:
-                continue
-            local_timed, _ = self._time_words(
-                chunk_words,
-                label_spans,
-                chunk["boundary"][: chunk["length"]],
-                chunk["length"],
-            )
-            if len(local_timed) != len(chunk_words):
+            local_timed = local_times[chunk_index]
+            if not local_timed:
                 continue
 
             tail_start = max(0, len(chunk_words) - CHUNK_TAIL_CONTEXT_WORDS)
-            cross = refined[
-                first_word + tail_start : first_word + len(chunk_words)
-            ]
+            cross = refined[first_word + tail_start : first_word + len(chunk_words)]
             local = local_timed[tail_start:]
             if not cross or len(cross) != len(local):
                 continue
@@ -960,29 +942,19 @@ class ReferenceAligner:
                 previous_end = end
         return refined
 
-    def _refine_chunk_edge_silences(self, words, timed, chunks, language):
-        chunk_ranges = self._chunk_word_ranges(words, chunks, language)
-        if chunk_ranges is None:
-            return timed
-
+    def _refine_chunk_edge_silences(self, timed, chunks, chunk_ranges, local_times):
         refined = list(timed)
         for chunk_index in range(len(chunks) - 1):
             left, right = chunks[chunk_index : chunk_index + 2]
             left_duration = left["length"] * self.hop_duration
-            left_spans = left.get(
-                "edge_silence_spans", left.get("silence_spans", ())
-            )
+            left_spans = left.get("edge_silence_spans", left.get("silence_spans", ()))
             right_spans = right.get(
                 "edge_silence_spans", right.get("silence_spans", ())
             )
             tail = [
-                (start, end)
-                for start, end in left_spans
-                if end >= left_duration - 0.12
+                (start, end) for start, end in left_spans if end >= left_duration - 0.12
             ]
-            head = [
-                (start, end) for start, end in right_spans if start <= 0.12
-            ]
+            head = [(start, end) for start, end in right_spans if start <= 0.12]
             if not tail or not head:
                 continue
             gap_start = left["offset"] + min(start for start, _ in tail)
@@ -996,26 +968,9 @@ class ReferenceAligner:
             ):
                 chunk = chunks[current_index]
                 first_word, chunk_words = chunk_ranges[current_index]
-                if not chunk_words:
+                local_timed = local_times[current_index]
+                if not local_timed:
                     continue
-                labels = [
-                    label for _, word_labels in chunk_words for label in word_labels
-                ]
-                repeats = sum(
-                    left_label == right_label
-                    for left_label, right_label in zip(labels, labels[1:])
-                )
-                label_spans, _ = self._align_row_spans(
-                    labels, repeats, chunk["ctc"], chunk["length"]
-                )
-                if label_spans is None:
-                    continue
-                local_timed, _ = self._time_words(
-                    chunk_words,
-                    label_spans,
-                    chunk["boundary"][: chunk["length"]],
-                    chunk["length"],
-                )
                 affected = []
                 for index in range(len(chunk_words)):
                     _, start, _ = refined[first_word + index]
@@ -1042,7 +997,7 @@ class ReferenceAligner:
                         refined[first_word + index] = (word, start, end)
         return refined
 
-    def _refine_chunk_prefix_alignment(self, chunk, words, timed):
+    def _refine_chunk_prefix_alignment(self, chunk, timed, local_timed):
         """Replace a leaked cross-chunk prefix with its local row alignment."""
         offset = chunk["offset"]
         first_leaked = next(
@@ -1056,19 +1011,6 @@ class ReferenceAligner:
         if first_leaked is None:
             return
 
-        labels = [label for _, word_labels in words for label in word_labels]
-        repeats = sum(left == right for left, right in zip(labels, labels[1:]))
-        spans, _ = self._align_row_spans(
-            labels, repeats, chunk["ctc"], chunk["length"]
-        )
-        if spans is None:
-            return
-        local_timed, _ = self._time_words(
-            words,
-            spans,
-            chunk["boundary"][: chunk["length"]],
-            chunk["length"],
-        )
         stable_words = 0
         for index in range(first_leaked, len(timed)):
             local_start = offset + local_timed[index][0]
@@ -1084,7 +1026,7 @@ class ReferenceAligner:
                     break
                 continue
             stable_words = 0
-            timed[index] = (words[index][0], local_start, local_end)
+            timed[index] = (timed[index][0], local_start, local_end)
 
     def _resegment_chunk_silences(self, chunk, words, baseline):
         """Reassign words to the audio intervals around long pauses.
@@ -1107,16 +1049,11 @@ class ReferenceAligner:
         quiet_spans.sort()
         factor = self.subsampling_factor
         frame_duration = self.hop_duration * factor
-        valid_frames = min(
-            len(chunk["ctc"]), -(-chunk["length"] // factor)
-        )
+        valid_frames = min(len(chunk["ctc"]), -(-chunk["length"] // factor))
         duration = chunk["length"] * self.hop_duration
         gaps = []
         for start, end in quiet_spans:
-            if (
-                start < SILENCE_EDGE_MARGIN
-                or duration - end < SILENCE_EDGE_MARGIN
-            ):
+            if start < SILENCE_EDGE_MARGIN or duration - end < SILENCE_EDGE_MARGIN:
                 continue
             left = max(0, int(math.floor(start / frame_duration)))
             right = min(valid_frames, int(math.ceil(end / frame_duration)))
@@ -1139,7 +1076,7 @@ class ReferenceAligner:
         candidates.extend(
             set(
                 range(
-                    max(1, center - SILENCE_CUT_SEARCH_WORDS),
+                    max(0, center - SILENCE_CUT_SEARCH_WORDS),
                     min(len(words), center + SILENCE_CUT_SEARCH_WORDS) + 1,
                 )
             )
@@ -1150,7 +1087,9 @@ class ReferenceAligner:
         log_probs = _log_softmax(chunk["ctc"][:valid_frames])
         word_labels = [labels for _, labels in words]
         flat_labels = [label for labels in word_labels for label in labels]
-        label_offsets = np.cumsum([0] + [len(labels) for labels in word_labels]).tolist()
+        label_offsets = np.cumsum(
+            [0] + [len(labels) for labels in word_labels]
+        ).tolist()
         score_cache, path_cache = {}, {}
 
         def score(segment, first_word, last_word):
@@ -1160,7 +1099,11 @@ class ReferenceAligner:
                 labels = flat_labels[
                     label_offsets[first_word] : label_offsets[last_word]
                 ]
-                if not labels or end <= start:
+                if not labels:
+                    # Noise or music between pauses can have no transcript. Score
+                    # every frame as blank so this cut competes on equal terms.
+                    score_cache[key] = float(log_probs[start:end, self.blank].sum())
+                elif end <= start:
                     score_cache[key] = -1e100
                 else:
                     classes = np.unique(
@@ -1194,7 +1137,7 @@ class ReferenceAligner:
             next_states = {}
             for last_word in candidates[segment + 1]:
                 for first_word, (previous_score, previous_cuts) in states.items():
-                    if first_word >= last_word:
+                    if first_word > last_word:
                         continue
                     segment_score = score(segment, first_word, last_word)
                     candidate_score = previous_score + segment_score
@@ -1228,8 +1171,7 @@ class ReferenceAligner:
                     max(0, min(baseline_cut, selected_cut) - 1),
                     min(
                         len(words),
-                        max(baseline_cut, selected_cut)
-                        + SILENCE_REALIGN_CONTEXT_WORDS,
+                        max(baseline_cut, selected_cut) + SILENCE_REALIGN_CONTEXT_WORDS,
                     ),
                 )
             )
@@ -1238,9 +1180,9 @@ class ReferenceAligner:
 
         updates = {}
         bounds = [0] + selected_cuts + [len(words)]
-        for segment, (first_word, last_word) in enumerate(
-            zip(bounds[:-1], bounds[1:])
-        ):
+        for segment, (first_word, last_word) in enumerate(zip(bounds[:-1], bounds[1:])):
+            if first_word == last_word:
+                continue
             frame_labels, classes, start, end = path_cache[
                 (segment, first_word, last_word)
             ]
@@ -1254,13 +1196,9 @@ class ReferenceAligner:
             boundary_end = min(chunk["length"], end * factor)
             word_spans, token_offset = [], 0
             for _, labels in words[first_word:last_word]:
-                spans = token_spans[
-                    token_offset : token_offset + len(labels)
-                ]
+                spans = token_spans[token_offset : token_offset + len(labels)]
                 token_offset += len(labels)
-                word_spans.append(
-                    (spans[0][0] * factor, spans[-1][1] * factor)
-                )
+                word_spans.append((spans[0][0] * factor, spans[-1][1] * factor))
             local_words = [(word, [0]) for word, _ in words[first_word:last_word]]
             local_times, _ = self._time_words(
                 local_words,
@@ -1268,18 +1206,14 @@ class ReferenceAligner:
                 chunk["boundary"][boundary_start:boundary_end],
                 boundary_end - boundary_start,
             )
-            for index, (start_time, end_time) in enumerate(
-                local_times, first_word
-            ):
+            for index, (start_time, end_time) in enumerate(local_times, first_word):
                 if index in changed_indices:
                     updates[index] = (
                         words[index][0],
                         chunk["offset"]
                         + boundary_start * self.hop_duration
                         + start_time,
-                        chunk["offset"]
-                        + boundary_start * self.hop_duration
-                        + end_time,
+                        chunk["offset"] + boundary_start * self.hop_duration + end_time,
                     )
         return updates
 
@@ -1332,9 +1266,7 @@ class ReferenceAligner:
                     continue
                 if notch_start > start - QUIET_NOTCH_MIN_PULLBACK:
                     continue
-                low = max(
-                    0, int(round((notch_end - offset) / QUIET_FRAME_SECONDS))
-                )
+                low = max(0, int(round((notch_end - offset) / QUIET_FRAME_SECONDS)))
                 high = min(
                     len(db),
                     int(round((start - offset) / QUIET_FRAME_SECONDS)),
@@ -1351,21 +1283,14 @@ class ReferenceAligner:
                 voiced_indices = np.flatnonzero(voiced)
                 if not len(voiced_indices):
                     continue
-                onset = (
-                    offset
-                    + (low + int(voiced_indices[0])) * QUIET_FRAME_SECONDS
-                )
+                onset = offset + (low + int(voiced_indices[0])) * QUIET_FRAME_SECONDS
                 if best is None or notch_start < best[0]:
                     best = (notch_start, notch_end, onset)
             if best is None:
                 continue
             new_start = max(previous_end, best[2])
             pullback = start - new_start
-            if not (
-                QUIET_NOTCH_MIN_PULLBACK
-                <= pullback
-                <= QUIET_NOTCH_MAX_PULLBACK
-            ):
+            if not (QUIET_NOTCH_MIN_PULLBACK <= pullback <= QUIET_NOTCH_MAX_PULLBACK):
                 continue
             if end - new_start > QUIET_NOTCH_MAX_DURATION_RATIO * duration:
                 continue
@@ -1458,16 +1383,23 @@ class ReferenceAligner:
                 next_word, keep_spaces=False
             ):
                 continue
-            gap_left = max(0, int(round((end - offset) / hop)))
-            gap_right = min(len(frame_rms), int(round((next_start - offset) / hop)))
+            stub_start = round((start - offset) / QUIET_FRAME_SECONDS)
+            gap_left = round((end - offset) / QUIET_FRAME_SECONDS)
+            if not 0 <= stub_start < gap_left <= len(frame_rms):
+                continue
+            if np.any(frame_rms[stub_start:gap_left] > voiced_level):
+                continue
+            gap_right = min(
+                len(frame_rms), round((next_start - offset) / QUIET_FRAME_SECONDS)
+            )
             if gap_right <= gap_left:
                 continue
             if float(np.mean(frame_rms[gap_left:gap_right] <= voiced_level)) < 0.80:
                 continue
-            next_left = max(0, int(round((next_start - offset) / hop)))
+            next_left = max(0, round((next_start - offset) / QUIET_FRAME_SECONDS))
             next_right = min(
                 len(frame_rms),
-                int(round((next_start + 0.1 - offset) / hop)),
+                round((next_start + 0.1 - offset) / QUIET_FRAME_SECONDS),
             )
             if not np.any(frame_rms[next_left:next_right] > voiced_level):
                 continue
@@ -1478,12 +1410,8 @@ class ReferenceAligner:
                 continue
             split = next_start + next_duration / 2.0
             if boundary is not None and len(boundary):
-                scores = -np.logaddexp(
-                    0.0, -np.asarray(boundary, dtype=np.float64)
-                )
-                low = max(
-                    0, int(math.ceil((low_time - offset) / hop))
-                )
+                scores = -np.logaddexp(0.0, -np.asarray(boundary, dtype=np.float64))
+                low = max(0, int(math.ceil((low_time - offset) / hop)))
                 high = min(
                     len(scores) - 1,
                     int(math.floor((high_time - offset) / hop)),
@@ -1499,7 +1427,8 @@ class ReferenceAligner:
         """Align labels in chunk windows, accepting cuts only across two blanks."""
         if not len(labels):
             return []
-        chunk_log_probs = []
+        if any(chunk["ctc"].shape[-1] != self.blank + 1 for chunk in chunks):
+            raise ValueError("Tokenizer and word timestamp vocabulary do not match")
         spans, first_chunk, first_label = [], 0, 0
         for cut in range(1, len(chunks) + 1):
             if first_label == len(labels):
@@ -1513,33 +1442,26 @@ class ReferenceAligner:
                 end_label = first_label + sum(
                     num_frames[index] for index in window_chunks
                 )
-            chunk_log_probs.extend(
-                _log_softmax(chunks[index]["ctc"][: num_frames[index]])
-                for index in range(first_chunk + len(chunk_log_probs), window_end)
-            )
-            if any(chunk["ctc"].shape[-1] != self.blank + 1 for chunk in chunks):
-                raise ValueError("Tokenizer and word timestamp vocabulary do not match")
             piece_labels = labels[first_label:end_label]
             piece_repeats = sum(
                 left == right for left, right in zip(piece_labels, piece_labels[1:])
             )
-            classes = np.unique(
-                np.asarray(piece_labels + [self.blank], dtype=np.int64)
-            )
+            classes = np.unique(np.asarray(piece_labels + [self.blank], dtype=np.int64))
             inverse = {int(label): index for index, label in enumerate(classes)}
             targets = np.asarray([inverse[label] for label in piece_labels])
             blank = inverse[self.blank]
-            log_probs = np.concatenate(
-                [chunk_probs[:, classes] for chunk_probs in chunk_log_probs], axis=0
+            # Every path scores each frame once, so log-softmax subtracts
+            # the same constant from every path. Slice the active columns
+            # directly instead of caching a second full-vocabulary matrix.
+            scores = np.concatenate(
+                [chunks[i]["ctc"][: num_frames[i], classes] for i in window_chunks]
             )
-            if not reaches_end or len(log_probs) < len(piece_labels) + piece_repeats:
-                free_frames = np.zeros(
-                    (len(piece_labels) + piece_repeats, len(classes)),
-                    dtype=log_probs.dtype,
-                )
-                log_probs = np.concatenate((log_probs, free_frames), axis=0)
+            required = len(piece_labels) + piece_repeats
+            if not reaches_end or len(scores) < required:
+                free_frames = np.zeros((required, len(classes)), dtype=scores.dtype)
+                scores = np.concatenate((scores, free_frames), axis=0)
             frame_labels, frame_scores = ctc_forced_align(
-                log_probs, targets, blank, require_complete=True
+                scores, targets, blank, require_complete=True
             )
             frame_labels = classes[frame_labels]
             end = sum(num_frames[first_chunk:cut])
@@ -1550,7 +1472,6 @@ class ReferenceAligner:
             offset = sum(num_frames[:first_chunk])
             kept = merge_tokens(frame_labels[:end], frame_scores[:end], self.blank)
             spans.extend((start + offset, stop + offset) for start, stop in kept)
-            chunk_log_probs = chunk_log_probs[cut - first_chunk :]
             first_chunk = cut
             first_label += len(kept)
         return spans
@@ -1560,14 +1481,20 @@ class ReferenceAligner:
         from its own chunk's start; a label ending on a chunk's last head frame
         ends with the chunk."""
         chunk_starts = np.cumsum([0] + lengths)
-        frame_starts = np.concatenate([
-            start + self.subsampling_factor * np.arange(count)
-            for start, count in zip(chunk_starts, num_frames)
-        ]).tolist()
+        frame_starts = np.concatenate(
+            [
+                start + self.subsampling_factor * np.arange(count)
+                for start, count in zip(chunk_starts, num_frames)
+            ]
+        ).tolist()
         chunk_ends = np.repeat(chunk_starts[1:], num_frames).tolist()
         return [
-            (frame_starts[start], min(frame_starts[end - 1] + self.subsampling_factor,
-                                      chunk_ends[end - 1]))
+            (
+                frame_starts[start],
+                min(
+                    frame_starts[end - 1] + self.subsampling_factor, chunk_ends[end - 1]
+                ),
+            )
             for start, end in spans
         ]
 
@@ -1586,5 +1513,8 @@ class ReferenceAligner:
 
 def _log_softmax(logits: np.ndarray) -> np.ndarray:
     x = logits.astype(np.float64)
-    return x - np.log(np.exp(x - x.max(axis=-1, keepdims=True)).sum(axis=-1, keepdims=True)) \
+    return (
+        x
+        - np.log(np.exp(x - x.max(axis=-1, keepdims=True)).sum(axis=-1, keepdims=True))
         - x.max(axis=-1, keepdims=True)
+    )
