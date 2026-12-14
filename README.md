@@ -201,6 +201,7 @@ for result in model.generate(
 | **Granite Speech** | IBM's ASR + speech translation; 5.0 adds language hints, punctuation & keyword biasing; plus adds speaker attribution & word timestamps | EN, FR, DE, ES, PT, JA | [README](mlx_audio/stt/models/granite_speech/README.md) · [5.0 2B](https://huggingface.co/ibm-granite/granite-speech-5.0-2b) · [plus](https://huggingface.co/ibm-granite/granite-speech-4.1-2b-plus) |
 | **Granite Speech 5.0 TurboCTC** | IBM's fast encoder-only CTC ASR | EN | [README](mlx_audio/stt/models/granite_speech5_ctc/README.md) |
 | **Qwen2-Audio** | Alibaba's multimodal audio understanding (ASR, captioning, emotion, translation) | Multiple | [mlx-community/Qwen2-Audio-7B-Instruct-4bit](https://huggingface.co/mlx-community/Qwen2-Audio-7B-Instruct-4bit) |
+| **Fish Realtime1-Mini-Thinker** | Streaming speech input, text replies and tool calls | EN, ZH | [fishaudio/realtime1-mini-thinker](https://huggingface.co/fishaudio/realtime1-mini-thinker) · [Usage](mlx_audio/stt/models/fish_omni/README.md) |
 | **MOSS-Music** | OpenMOSS music understanding and lyrics ASR | EN, ZH | [README](mlx_audio/stt/models/moss_music/README.md) |
 
 
@@ -209,6 +210,7 @@ for result in model.generate(
 | Model | Description | Languages | Repo |
 |-------|-------------|-----------|------|
 | **Silero VAD** | Lightweight speech/non-speech detection with streaming state | Language-agnostic | [mlx-community/silero-vad](https://huggingface.co/mlx-community/silero-vad) |
+| **Fish Realtime1-Mini-ATD** | Streaming turn detection, interruptions and backchannels every 320 ms | Unspecified | [fishaudio/realtime1-mini-atd](https://huggingface.co/fishaudio/realtime1-mini-atd) · [Usage](mlx_audio/vad/models/fish_atd/README.md) |
 | **Sortformer v1** | NVIDIA's end-to-end speaker diarization (up to 4 speakers) | Language-agnostic | [mlx-community/diar_sortformer_4spk-v1-fp32](https://huggingface.co/mlx-community/diar_sortformer_4spk-v1-fp32) |
 | **Sortformer v2.1** | NVIDIA's streaming speaker diarization with AOSC compression | Language-agnostic | [mlx-community/diar_streaming_sortformer_4spk-v2.1-fp32](https://huggingface.co/mlx-community/diar_streaming_sortformer_4spk-v2.1-fp32) |
 | **Nemotron 3 Diarization** | NVIDIA's streaming diarization for up to 8 speakers at 10 ms resolution | Language-agnostic | [mlx-community/Nemotron-3-Diarization](https://huggingface.co/mlx-community/Nemotron-3-Diarization) |
@@ -225,6 +227,7 @@ See the model READMEs for API details, streaming examples, and conversion steps.
 | [**MT-Sidon**](mlx_audio/sts/models/mt_sidon/README.md) | Speaker-guided dialogue separation and restoration | One 24 kHz track per detected speaker | [sarulab-speech/MT-Sidon](https://huggingface.co/sarulab-speech/MT-Sidon) |
 | **Liquid2.5-Audio*** | Speech-to-Speech, Text-to-Speech and Speech-to-Text | Speech interactions | [mlx-community/LFM2.5-Audio-1.5B-8bit](https://huggingface.co/mlx-community/LFM2.5-Audio-1.5B-8bit) |
 | **LFM3-Audio** | Speech-to-Speech, Text-to-Speech and Speech-to-Text | Multilingual speech and audio questions | [LiquidAI/LFM3-Audio-2B-MLX-8bit](https://huggingface.co/LiquidAI/LFM3-Audio-2B-MLX-8bit) |
+| [**Fish Realtime1-Mini**](mlx_audio/stt/models/fish_omni/README.md#live-conversation-with-s2-pro) | Voice conversation with ATD, Thinker and S2 Pro | Streaming replies, interruptions and multi-turn memory | [Fish Audio](https://huggingface.co/collections/fishaudio/fish-audio-realtime1-mini) |
 | [**Haru-4B**](mlx_audio/sts/models/haru/README.md) | Full-duplex Speech-to-Speech | Streaming dialogue with character and voice conditioning | [higurashi-ai/Haru-4B](https://huggingface.co/higurashi-ai/Haru-4B) |
 | **Ming-3.0 Audio Tiny** | Audio understanding, transcription, reasoning and spoken dialogue | English/Chinese audio and text conversations | [BF16](https://huggingface.co/mlx-community/Ming-3.0-audio-tiny-bf16), [8-bit](https://huggingface.co/mlx-community/Ming-3.0-audio-tiny-8bit), [4-bit](https://huggingface.co/mlx-community/Ming-3.0-audio-tiny-4bit), [guide](mlx_audio/sts/models/ming_v3_audio/README.md) |
 | **MiMo-Audio** | English/Chinese TTS, ASR, audio understanding and dialogue; Base few-shot speech tasks | Speech interactions and audio completion | [Instruct](https://huggingface.co/XiaomiMiMo/MiMo-Audio-7B-Instruct), [Base](https://huggingface.co/XiaomiMiMo/MiMo-Audio-7B-Base), [audio tokenizer](https://huggingface.co/XiaomiMiMo/MiMo-Audio-Tokenizer), [guide](mlx_audio/sts/models/mimo_audio/README.md) |

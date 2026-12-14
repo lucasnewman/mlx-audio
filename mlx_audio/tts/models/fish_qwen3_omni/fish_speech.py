@@ -510,9 +510,10 @@ class Model(nn.Module):
         )
         return conversation
 
-    def _prepare_reference_prompt(
+    def prepare_reference_prompt(
         self, ref_audio: Optional[mx.array], ref_text: Optional[str]
     ) -> tuple[list[str], list[mx.array]]:
+        """Encode a reusable voice prompt for successive calls to generate."""
         prompt_tokens = []
         prompt_texts = []
         if ref_audio is not None:
@@ -991,6 +992,7 @@ class Model(nn.Module):
         chunk_length: int = 300,
         verbose: bool = True,
         streaming_interval: float = 2.0,
+        reference_prompt: tuple[list[str], list[mx.array]] | None = None,
         **kwargs,
     ):
         del voice, repetition_penalty, verbose, kwargs
@@ -1000,9 +1002,11 @@ class Model(nn.Module):
         if self.codec is None:
             raise ValueError("Codec not loaded. Call post_load_hook first.")
 
-        prompt_texts, prompt_tokens = self._prepare_reference_prompt(
-            ref_audio, ref_text
-        )
+        if reference_prompt is None:
+            reference_prompt = self.prepare_reference_prompt(ref_audio, ref_text)
+        elif ref_audio is not None or ref_text is not None:
+            raise ValueError("Pass either reference_prompt or ref_audio/ref_text")
+        prompt_texts, prompt_tokens = reference_prompt
 
         base_conversation = self._build_conversation(
             prompt_texts, prompt_tokens, instruct=instruct
@@ -1265,7 +1269,7 @@ class Model(nn.Module):
 
         states = []
         for idx, text in enumerate(texts):
-            prompt_texts, prompt_tokens = self._prepare_reference_prompt(
+            prompt_texts, prompt_tokens = self.prepare_reference_prompt(
                 ref_audio_list[idx], ref_text_list[idx]
             )
             base_conversation = self._build_conversation(
