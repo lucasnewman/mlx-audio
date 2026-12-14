@@ -79,6 +79,7 @@ nav:
     - models/index.md
     - Music Generation:
       - models/music/index.md
+      - ACE Music V1 Flash: models/music/ace-music.md
       - MiniMax Music 3: models/music/minimax-music3.md
       - Stable Audio 3: models/music/stable-audio-3.md
     - Video-to-Audio:

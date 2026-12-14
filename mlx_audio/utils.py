@@ -386,7 +386,7 @@ def base_load_model(
         lazy: If False, evaluate model parameters immediately.
         strict: If True, raise an error if any weights are missing. If False,
             log a warning naming any parameters that were left unloaded.
-        **kwargs: Additional keyword arguments (revision, force_download).
+        **kwargs: Download options and overrides for declared ModelConfig fields.
 
     Returns:
         nn.Module: The loaded and initialized model.
@@ -461,13 +461,18 @@ def base_load_model(
                 model_remapping=model_remapping,
             )
 
+    config_class = getattr(model_class, "ModelConfig", None)
+    if dataclasses.is_dataclass(config_class):
+        config.update(
+            (field.name, kwargs[field.name])
+            for field in dataclasses.fields(config_class)
+            if field.init and field.name in kwargs
+        )
     config["model_path"] = str(model_path)
 
     # Get model config from model class if it exists, otherwise use the config
     model_config = (
-        model_class.ModelConfig.from_dict(config)
-        if hasattr(model_class, "ModelConfig")
-        else config
+        config_class.from_dict(config) if config_class is not None else config
     )
     model = model_class.Model(model_config)
 
@@ -491,6 +496,9 @@ def base_load_model(
     # quantization so quantized layers that receive nothing are caught too.
     initial = {} if strict else _parameter_arrays(model)
     model.load_weights(list(weights.items()), strict=strict)
+    # Post-load hooks may quantize the LM before loading other components.
+    # Let the model own the arrays so replaced dense weights can be released.
+    del weights
     missing = {
         name: value
         for name, value in _parameter_arrays(model).items()

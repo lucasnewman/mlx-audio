@@ -99,6 +99,13 @@ jobs:
         if: *deps_ready
         run: pytest -s mlx_audio/v2a/tests/
 
+      - name: Run music tests
+        if: *deps_ready
+        # The attention parity tests compare FP32 results across different shapes.
+        env:
+          MLX_ENABLE_TF32: "0"
+        run: pytest -s mlx_audio/music/tests/
+
       # Install the pinned reference after the suites that use the default mlx-lm.
       - name: Install with parity extra
         id: parity_deps
