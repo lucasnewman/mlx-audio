@@ -6,6 +6,48 @@ from mlx_audio.tts.models.voxcpm.audio_vae import AudioVAE
 from mlx_audio.tts.models.voxcpm.config import AudioVAEConfig
 
 
+def _tiny_model_args():
+    from mlx_audio.tts.models.voxcpm import ModelArgs
+    from mlx_audio.tts.models.voxcpm.config import (
+        CFMConfig,
+        DiTConfig,
+        EncoderConfig,
+        LMConfig,
+    )
+
+    return ModelArgs(
+        lm_config=LMConfig(
+            num_hidden_layers=1,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            intermediate_size=128,
+            # head_dim 16 -> 8 LongRoPE factors
+            rope_long_factor=[1.0] * 8,
+            rope_short_factor=[1.0] * 8,
+        ),
+        encoder_config=EncoderConfig(
+            num_layers=1, hidden_dim=64, ffn_dim=128, num_heads=4
+        ),
+        dit_config=DiTConfig(
+            num_layers=1,
+            hidden_dim=64,
+            ffn_dim=128,
+            num_heads=4,
+            cfm_config=CFMConfig(solver="euler"),
+        ),
+        audio_vae_config=AudioVAEConfig(
+            encoder_rates=[2],
+            decoder_rates=[2],
+            encoder_dim=16,
+            decoder_dim=16,
+            latent_dim=16,
+        ),
+        patch_size=2,
+        feat_dim=16,
+    )
+
+
 class TestVoxCPM(unittest.TestCase):
 
     def test_audio_vae_shape(self):
@@ -130,6 +172,53 @@ class TestVoxCPM(unittest.TestCase):
         x = mx.array([[1, 2, 3]])
         emb = model.base_lm.embed_tokens(x)
         self.assertEqual(emb.shape, (1, 3, 64))
+
+    def test_generate_clears_cache_before_returning_audio(self):
+        """Library callers of generate() get the MLX buffer cache released."""
+        from unittest.mock import MagicMock, patch
+
+        from mlx_audio.tts.models.voxcpm import Model
+
+        model = Model(_tiny_model_args())
+        mx.eval(model.parameters())
+        model.tokenizer = MagicMock()
+        model.tokenizer.encode = MagicMock(return_value=[1, 2, 3])
+        calls = []
+        real_eval = mx.eval
+
+        def eval_and_record(*args):
+            calls.append(("eval", args))
+            return real_eval(*args)
+
+        def clear_and_record():
+            calls.append(("clear_cache", ()))
+
+        with (
+            patch(
+                "mlx_audio.tts.models.voxcpm.voxcpm.mx.eval",
+                side_effect=eval_and_record,
+            ),
+            patch(
+                "mlx_audio.tts.models.voxcpm.voxcpm.mx.clear_cache",
+                side_effect=clear_and_record,
+            ) as mock_clear_cache,
+        ):
+            gen = model.generate(text="Hello", max_tokens=2, inference_timesteps=1)
+            result = next(gen)
+            # Cleared before the result is returned, so a caller that stops
+            # after the first result is covered too.
+            mock_clear_cache.assert_called_once_with()
+            self.assertEqual(list(gen), [])
+
+        mock_clear_cache.assert_called_once_with()
+        self.assertGreater(result.samples, 0)
+        # The audio is computed before the clear; otherwise its decode buffers
+        # would land in the cache afterwards.
+        names = [name for name, _ in calls]
+        clear_at = names.index("clear_cache")
+        self.assertGreater(clear_at, 0)
+        self.assertEqual(names[clear_at - 1], "eval")
+        self.assertIs(calls[clear_at - 1][1][0], result.audio)
 
 
 if __name__ == "__main__":

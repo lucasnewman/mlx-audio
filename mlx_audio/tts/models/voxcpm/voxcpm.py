@@ -437,6 +437,15 @@ class Model(nn.Module):
         duration_ms = int((audio_duration_seconds % 1) * 1000)
         duration_str = f"{int(audio_duration_seconds // 3600):02d}:{duration_mins:02d}:{duration_secs:02d}.{duration_ms:03d}"
 
+        # Evaluate the returned audio and release per-call buffers before yielding,
+        # including when callers consume only the first result.
+        mx.eval(audio)
+        del lm_cache, res_cache, pred_feat_seq, all_feats
+        del combined_embed, enc_outputs, residual_input, residual_outputs
+        if ref_audio is not None and ref_text is not None:
+            del audio_feat, audio_pad_feat, feat_embed, text_embed
+        mx.clear_cache()
+
         # Yield single result
         yield GenerationResult(
             audio=audio,
