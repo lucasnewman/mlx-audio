@@ -84,3 +84,47 @@ def test_sanitize_tts_input_text_for_demo_rejects_empty_after_sanitization(
 ) -> None:
     with pytest.raises(ValueError, match="Speech input is empty after sanitization"):
         sanitize_tts_input_text_for_demo(input_text)
+
+
+@pytest.mark.parametrize(
+    ("input_text", "expected"),
+    [
+        (
+            "'Nothing taught by force remains in the mind.'",
+            "Nothing taught by force remains in the mind.",
+        ),
+        ('"Hello world"', "Hello world."),
+        ("‘Hello world!’", "Hello world!"),
+        ("“Hello world?”", "Hello world?"),
+        ("  'Hello world.'  ", "Hello world."),
+        ("'I don't know.'", "I don't know."),
+        ("‘I don’t know.’", "I don’t know."),
+    ],
+)
+def test_sanitize_tts_input_text_for_demo_strips_decorative_outer_quotes(
+    input_text: str, expected: str
+) -> None:
+    assert sanitize_tts_input_text_for_demo(input_text) == expected
+
+
+def test_sanitize_tts_input_text_for_demo_outer_quotes_match_unquoted() -> None:
+    sentence = "Nothing taught by force remains in the mind."
+    assert sanitize_tts_input_text_for_demo(
+        f"'{sentence}'"
+    ) == sanitize_tts_input_text_for_demo(sentence)
+
+
+@pytest.mark.parametrize(
+    ("input_text", "expected"),
+    [
+        ("'Hi,' she said, 'bye.'", "'Hi,' she said, 'bye.'."),
+        ('"Hi," she said, "bye."', '"Hi," she said, "bye.".'),
+        ("He said 'hi'", "He said 'hi'."),
+        ("'tis the season", "'tis the season."),
+        ("''", "''."),
+    ],
+)
+def test_sanitize_tts_input_text_for_demo_keeps_non_wrapping_quotes(
+    input_text: str, expected: str
+) -> None:
+    assert sanitize_tts_input_text_for_demo(input_text) == expected

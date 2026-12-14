@@ -222,6 +222,7 @@ See the model READMEs for API details, streaming examples, and conversion steps.
 | **SAM-Audio** | Text-guided source separation | Extract specific sounds | [mlx-community/sam-audio-large](https://huggingface.co/mlx-community/sam-audio-large) |
 | [**DialogueSidon**](mlx_audio/sts/models/dialogue_sidon/README.md) | Two-speaker separation and restoration | Separate dialogue into speaker tracks | [mlx-community/DialogueSidon](https://huggingface.co/mlx-community/DialogueSidon) (FP32), [mlx-community/DialogueSidon-bf16](https://huggingface.co/mlx-community/DialogueSidon-bf16) (BF16) |
 | [**FastDialogueSidon**](mlx_audio/sts/models/fast_dialogue_sidon/README.md) | One-step two-speaker separation and restoration | Separate dialogue into speaker tracks | [higurashi-ai/FastDialogueSidon](https://huggingface.co/higurashi-ai/FastDialogueSidon) |
+| [**MT-Sidon**](mlx_audio/sts/models/mt_sidon/README.md) | Speaker-guided dialogue separation and restoration | One 24 kHz track per detected speaker | [sarulab-speech/MT-Sidon](https://huggingface.co/sarulab-speech/MT-Sidon) |
 | **Liquid2.5-Audio*** | Speech-to-Speech, Text-to-Speech and Speech-to-Text | Speech interactions | [mlx-community/LFM2.5-Audio-1.5B-8bit](https://huggingface.co/mlx-community/LFM2.5-Audio-1.5B-8bit) |
 | **LFM3-Audio** | Speech-to-Speech, Text-to-Speech and Speech-to-Text | Multilingual speech and audio questions | [LiquidAI/LFM3-Audio-2B-MLX-8bit](https://huggingface.co/LiquidAI/LFM3-Audio-2B-MLX-8bit) |
 | [**Haru-4B**](mlx_audio/sts/models/haru/README.md) | Full-duplex Speech-to-Speech | Streaming dialogue with character and voice conditioning | [higurashi-ai/Haru-4B](https://huggingface.co/higurashi-ai/Haru-4B) |
@@ -236,6 +237,7 @@ See the model READMEs for API details, streaming examples, and conversion steps.
 
 | Model | Description | Languages | Repo |
 |-------|-------------|-----------|------|
+| **ACE Music V1 Flash** | Looped Qwen3.5 planner, optional ABC scores, and streaming 48 kHz stereo music with lyrics | Multilingual lyrics | [checkpoint](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash), [guide](mlx_audio/music/models/ace_music/README.md) |
 | **MiniMax Music 3** | Hierarchical AR + flow-matching song generation with lyrics and 44.1 kHz stereo output | Multilingual lyrics | [BF16](https://huggingface.co/mlx-community/MiniMax-Music3-bf16), [8-bit](https://huggingface.co/mlx-community/MiniMax-Music3-8bit), [6-bit](https://huggingface.co/mlx-community/MiniMax-Music3-6bit), [4-bit](https://huggingface.co/mlx-community/MiniMax-Music3-4bit), [MXFP8](https://huggingface.co/mlx-community/MiniMax-Music3-mxfp8), [MXFP4](https://huggingface.co/mlx-community/MiniMax-Music3-mxfp4), [NVFP4](https://huggingface.co/mlx-community/MiniMax-Music3-nvfp4), [guide](mlx_audio/music/models/minimax_music3/README.md) |
 | **Stable Audio 3** | Text to sound effects or music, 44.1 kHz stereo, up to 380 seconds | EN | [small-sfx](https://huggingface.co/mlx-community/stable-audio-3-small-sfx), [small-music](https://huggingface.co/mlx-community/stable-audio-3-small-music), [medium](https://huggingface.co/mlx-community/stable-audio-3-medium) |
 
@@ -442,7 +444,7 @@ print(result.text)
 
 # Access parsed segments
 for seg in result.segments:
-    print(f"[{seg['start_time']:.1f}-{seg['end_time']:.1f}] Speaker {seg['speaker_id']}: {seg['text']}")
+    print(f"[{seg['start']:.1f}-{seg['end']:.1f}] Speaker {seg['speaker_id']}: {seg['text']}")
 ```
 
 **Streaming transcription:**

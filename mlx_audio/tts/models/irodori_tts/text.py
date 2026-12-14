@@ -152,3 +152,124 @@ def encode_text(
     mask_np[0, :n] = True
 
     return mx.array(ids_np), mx.array(mask_np)
+
+
+# ---------------------------------------------------------------------------
+# v5 text normalisation and annotation tags
+# Ported from Irodori-TTS/irodori_tts/text_normalization.py (v5).
+# ---------------------------------------------------------------------------
+
+# v5 changed several replacements: a tab and an ideographic space become a
+# space instead of being dropped, ";" is kept, and the dash-like characters are
+# mapped to "-" / "—" instead of being removed, so English keeps its word
+# boundaries. Kept separate from normalize_text() so v1-v4.1 stay byte-exact.
+_V5_SIMPLE_REPLACE_MAP: dict[str, str] = {
+    "\t": " ",
+    r"\[n\]": "",
+    "[n]": "",
+    "　": " ",  # ideographic space
+    "？": "?",
+    "！": "!",
+    "♥": "♡",
+    "●": "○",
+    "◯": "○",
+    "〇": "○",
+}
+
+_V5_REGEX_REPLACE_MAP: dict[re.Pattern[str], str] = {
+    # U+E63E is a private-use character that upstream's class also drops; it is
+    # written out here because it is invisible in the literal.
+    re.compile("[▼♀♂《》≪≫①②③④⑤⑥]"): "",
+    re.compile(r"[˗‐-‒⁃−]"): "-",
+    re.compile(r"[―⸺⸻]"): "—",
+    re.compile(r"[⎯⏤─━]"): "",
+    re.compile(r"[～〜]"): "ー",
+    re.compile(r"…{3,}"): "……",
+}
+
+# A complete [description] or <tag>, as written in the text.
+ANNOTATION_TAG_PATTERN = re.compile(r"\[[^\[\]]*\]|<[^<>]*>")
+
+
+def strip_annotation_tags(text: str) -> str:
+    """Remove annotation syntax and descriptions, keeping the spoken text."""
+    return ANNOTATION_TAG_PATTERN.sub("", text)
+
+
+def tag_dropout_text(text: str) -> Optional[str]:
+    """The tag-free variant of ``text``, or None when it has no tags to drop
+    (or dropping them would leave nothing to speak)."""
+    stripped = strip_annotation_tags(text)
+    return stripped if stripped != text and stripped.strip() else None
+
+
+def normalize_text_v5(text: str, *, preserve_tags: bool = False) -> str:
+    """Normalise reading text for v5, optionally keeping complete tags verbatim.
+
+    Tags are protected before whole-text normalisation so that bracket
+    stripping keeps its original scope instead of stripping brackets around
+    each text fragment. Tag names and descriptions are not interpreted here.
+    """
+    tags: list[str] = []
+    marker = ""
+    if preserve_tags:
+        marker = ""
+        while marker in text:
+            marker = chr(ord(marker) + 1)
+
+        def protect(match: re.Match) -> str:
+            tags.append(match.group())
+            return f"{marker}{len(tags) - 1}{marker}"
+
+        text = ANNOTATION_TAG_PATTERN.sub(protect, text)
+
+    for old, new in _V5_SIMPLE_REPLACE_MAP.items():
+        text = text.replace(old, new)
+
+    for pattern, replacement in _V5_REGEX_REPLACE_MAP.items():
+        text = pattern.sub(replacement, text)
+
+    text = strip_outer_brackets(text)
+
+    text = unicodedata.normalize("NFKC", text)
+
+    text = text.replace("...", "…")
+    text = text.replace("..", "…")
+
+    for index, tag in enumerate(tags):
+        text = text.replace(f"{marker}{index}{marker}", tag)
+
+    return text
+
+
+def encode_text_exact(
+    text: str,
+    tokenizer,
+    limit: int,
+    add_bos: bool = True,
+    name: str = "text",
+) -> tuple[mx.array, mx.array]:
+    """Tokenise one string to its exact length: ids (1, n) and mask (1, n).
+
+    Mirrors Irodori's ``encode_strict``: nothing is truncated, and an empty
+    result or one longer than ``limit`` tokens is an error. The mask is all
+    True; a caller that wants the condition dropped clears it.
+    """
+    if limit <= 0:
+        raise ValueError(f"{name} token limit must be positive, got {limit}")
+    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    token_ids: list[int] = tokenizer.encode(text, add_special_tokens=False)
+    if add_bos:
+        if tokenizer.bos_token_id is None:
+            raise ValueError("Tokenizer has no bos_token_id but add_bos=True.")
+        token_ids.insert(0, int(tokenizer.bos_token_id))
+    if not token_ids or len(token_ids) > limit:
+        raise ValueError(
+            f"{name}: {len(token_ids)} tokens outside [1,{limit}]; "
+            "truncation is disabled"
+        )
+
+    ids = mx.array(np.array([token_ids], dtype=np.int32))
+    return ids, mx.ones((1, len(token_ids)), dtype=mx.bool_)

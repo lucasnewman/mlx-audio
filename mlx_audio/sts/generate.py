@@ -152,6 +152,9 @@ def parse_args(argv=None):
     speech.add_argument("--audio-tokenizer-path")
 
     separation = parser.add_argument_group("Separation options")
+    separation.add_argument(
+        "--speakers", type=int, help="Known speaker count for MT-Sidon"
+    )
     separation.add_argument("--num-steps", type=int)
     separation.add_argument("--chunk-seconds", type=float)
     separation.add_argument("--overlap-seconds", type=float)

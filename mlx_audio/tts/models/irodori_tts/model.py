@@ -276,7 +276,11 @@ class JointAttention(nn.Module):
 
     def _apply_rotary_half(self, y: mx.array, freqs_cis: RotaryCache) -> mx.array:
         """Apply RoPE to the first half of head dimensions only."""
-        half = y.shape[-2] // 2
+        # Upstream splits with torch.chunk(2), which rounds the first part up,
+        # so an odd head count rotates the extra head instead of leaving it
+        # plain. Every released checkpoint has an even head count, where this
+        # is the same split as before.
+        half = (y.shape[-2] + 1) // 2
         y1 = apply_rotary_emb(y[..., :half, :], freqs_cis)
         return mx.concatenate([y1, y[..., half:, :]], axis=-2)
 

@@ -97,3 +97,9 @@ def test_language_models_are_not_audio():
     assert classify_model("gemma3", "google/gemma-3-4b") is None
     assert classify_model("", "") is None
     assert not is_supported_model("foobar", "acme/whatever")
+
+
+def test_ace_music_native_config_is_classified_as_music():
+    model_type = model_type_from_config({"model": "ace-music-v1-flash"})
+    assert model_type == "ace_music"
+    assert classify_model(model_type, "/local/renamed-checkpoint") == "music"

@@ -37,15 +37,21 @@ class ISTFTHead(nn.Module):
         mag = mx.exp(mag)
         mag = mx.clip(mag, None, 1e2)
 
+        # The reference zeroes the DC and Nyquist bins before its ISTFT.
+        mag[:, 0] = 0
+        mag[:, -1] = 0
+
         # Construct complex STFT
         S = mag * (mx.cos(p) + 1j * mx.sin(p))
 
-        # Use mlx_audio's tested ISTFT
+        # Match torch.istft(center=True) with torch.hann_window: a periodic
+        # window, and division by the summed squared window.
         audio = istft(
             S.squeeze(0),
-            window=hanning(self.n_fft),
+            window=hanning(self.n_fft, periodic=True),
             hop_length=self.hop_length,
             win_length=self.n_fft,
+            normalized=True,
         )
         return audio[None, :]  # Add batch dimension back
 

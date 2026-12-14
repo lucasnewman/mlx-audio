@@ -5,8 +5,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from tokenizers import Tokenizer, models
 from mlx.utils import tree_flatten
+from tokenizers import Tokenizer, decoders, models
 
 from mlx_audio.convert import build_quant_predicate
 from mlx_audio.stt.models.cohere_asr_v2 import (
@@ -15,7 +15,7 @@ from mlx_audio.stt.models.cohere_asr_v2 import (
     copy_supporting_files,
     load_source_weights,
 )
-from mlx_audio.stt.models.cohere_asr_v2.alignment import ctc_spans
+from mlx_audio.stt.models.cohere_asr_v2.alignment import WordAligner, ctc_spans
 from mlx_audio.stt.utils import MODEL_REMAPPING
 from mlx_audio.utils import get_model_class
 
@@ -93,6 +93,62 @@ def test_ctc_alignment_requires_blank_between_repeated_labels():
     assert ctc_spans(logits, [0, 0], blank=2) == [(1, 2), (3, 4)]
     with pytest.raises(ValueError, match="Not enough"):
         ctc_spans(logits[:2], [0, 0], blank=2)
+
+
+def test_ctc_split_matches_explicit_frame_repetition():
+    # The middle frame must cover both inner labels, leaving two steps per outer label.
+    logits = np.array(
+        [[9, 0, 0, 0, 0], [0, 8, 7, 0, 0], [0, 0, 0, 9, 0]], dtype=np.float32
+    )
+    labels = [0, 1, 2, 3]
+    expected = ctc_spans(np.repeat(logits, 2, axis=0), labels, blank=4)
+    assert ctc_spans(logits, labels, blank=4, split=2) == expected
+
+
+@pytest.fixture
+def byte_aligner():
+    vocab = {f"<0x{byte:02X}>": byte for byte in range(256)}
+    tokenizer = Tokenizer(models.BPE(vocab, [], byte_fallback=True))
+    tokenizer.decoder = decoders.ByteFallback()
+    return WordAligner(tokenizer)
+
+
+@pytest.mark.parametrize("language", ["ja", "zh"])
+@pytest.mark.parametrize("frames, midpoint", [(6, 0.24), (3, 0.12)])
+def test_word_timestamps_for_byte_fallback(byte_aligner, language, frames, midpoint):
+    # Six byte labels exactly fill six frames, or three frames split in two.
+    logits = np.zeros((frames, len(byte_aligner.vocab) + 1))
+    length = frames * 8
+    words = byte_aligner.align("捨顺", language, logits, np.zeros((length, 2)), length)
+    assert [(w["word"], w["start"], w["end"]) for w in words] == [
+        ("捨", 0.0, midpoint),
+        ("顺", midpoint, 2 * midpoint),
+    ]
+
+
+def test_byte_fallback_needs_blank_between_repeated_bytes(byte_aligner):
+    # 𠀀 ends in two 0x80 bytes, so four labels need five CTC steps.
+    logits = np.zeros((4, len(byte_aligner.vocab) + 1))
+    scores = np.zeros((32, 2))
+    words = byte_aligner.align("𠀀", "zh", logits, scores, 32)
+    assert [w["word"] for w in words] == ["𠀀"]
+    with pytest.warns(UserWarning, match="Not enough"):
+        assert byte_aligner.align("𠀀", "zh", logits, scores, 16) == []
+
+
+def test_short_segment_keeps_ctc_times_when_boundaries_do_not_fit(byte_aligner):
+    # Four words cannot each last 60 ms in 230 ms.
+    logits = np.zeros((3, len(byte_aligner.vocab) + 1))
+    words = byte_aligner.align("捨abc", "ja", logits, np.zeros((23, 2)), 23, offset=1)
+    assert [(w["start"], w["end"]) for w in words] == [
+        (1.0, 1.12),
+        (1.12, 1.16),
+        (1.16, 1.2),
+        (1.2, 1.23),
+    ]
+    # The last word would start in padding at 200 ms.
+    with pytest.warns(UserWarning, match="padding"):
+        assert byte_aligner.align("捨abc", "ja", logits, np.zeros((20, 2)), 20) == []
 
 
 @pytest.mark.parametrize("boundary_layer", [18, 24])

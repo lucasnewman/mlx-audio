@@ -62,22 +62,40 @@ class RelativeAttention(nn.Module):
             for projection in (self.linear_q, self.linear_k, self.linear_v)
         ]
         positions = mx.arange(length)
-        distance = (
-            mx.clip(positions[None, :] - positions[:, None], -self.left, self.right)
-            + self.left
-        )
-        # Project the small relative-position table first. Gathering embeddings
-        # before the projection would allocate [T, T, head_dim].
-        relative = q @ self.distance_embedding.weight.T
-        bias = mx.take_along_axis(relative, distance[None, None], axis=-1)
-        bias = bias * (self.head_dim**-0.5)
-        if attention_mask is not None:
-            bias = mx.where(
-                attention_mask[:, None, None, :], bias, mx.finfo(q.dtype).min
+        # Tile the query axis on long recordings. Every query still sees all
+        # keys, but the gathered [heads, queries, keys] bias stays bounded.
+        step = 512 if length > 2048 else length
+
+        def attend(start, stop):
+            queries = q[:, :, start:stop]
+            distance = (
+                mx.clip(
+                    positions[None, :] - positions[start:stop, None],
+                    -self.left,
+                    self.right,
+                )
+                + self.left
             )
-        out = mx.fast.scaled_dot_product_attention(
-            q, k, v, scale=1 / math.sqrt(self.head_dim), mask=bias
-        )
+            relative = queries @ self.distance_embedding.weight.T
+            bias = mx.take_along_axis(relative, distance[None, None], axis=-1)
+            bias = bias * (self.head_dim**-0.5)
+            if attention_mask is not None:
+                bias = mx.where(
+                    attention_mask[:, None, None, :], bias, mx.finfo(q.dtype).min
+                )
+            return mx.fast.scaled_dot_product_attention(
+                queries, k, v, scale=1 / math.sqrt(self.head_dim), mask=bias
+            )
+
+        if step == length:
+            out = attend(0, length)
+        else:
+            chunks = []
+            for start in range(0, length, step):
+                chunk = attend(start, start + step)
+                mx.eval(chunk)
+                chunks.append(chunk)
+            out = mx.concatenate(chunks, axis=2)
         return self.linear_out(out.transpose(0, 2, 1, 3).reshape(batch, length, dim))
 
 
@@ -133,7 +151,11 @@ class Encoder(nn.Module):
         self.layers = [EncoderLayer(config) for _ in range(config.num_hidden_layers)]
 
     def __call__(self, input_features, attention_mask=None):
-        x = self.feature_projection(input_features)
+        return self.encode_projected(
+            self.feature_projection(input_features), attention_mask
+        )
+
+    def encode_projected(self, x, attention_mask=None):
         if attention_mask is not None:
             x = mx.where(attention_mask[:, :, None], x, 0)
         for layer in self.layers:

@@ -30,7 +30,7 @@ MLX-Audio supports a wide range of TTS models optimized for Apple Silicon. Each 
 | [Ming Omni TTS](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/bailingmm/README.md) | 16.8B (A3B) / 0.5B | EN, ZH | Yes | -- | Voice cloning, style/emotion control, music & sound FX generation |
 | [TADA](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/tada/README.md) | 1B / 3B | EN (1B), EN + 9 langs (3B) | Yes | -- | HumeAI, speed control, flow matching |
 | [Echo TTS](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/echo_tts/README.md) | -- | EN | Yes | -- | Diffusion-based, fast voice cloning |
-| [Irodori TTS](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/irodori_tts/README.md) | 500M | JA | Yes | -- | Japanese-only, DiT + DACVAE |
+| [Irodori TTS](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/irodori_tts/README.md) | 500M / 1.2B (v5) | JA | Yes | -- | Japanese-only, DiT + DACVAE, 48kHz, voice design, style captions, inline tags, continuation |
 | [Fish Speech](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/fish_qwen3_omni/README.md) | -- | EN | Yes | -- | Inline control tags, multi-speaker, long-form batching |
 | [**VoxCPM2**](voxcpm2.md) | 2B | 30 languages | Yes | -- | 48kHz, voice design, voice cloning, continuation |
 

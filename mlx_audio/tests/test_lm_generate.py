@@ -371,3 +371,35 @@ def test_backendless_fallback_keeps_unsplittable_output_pending():
     # Split-point searches back off as pending tokens double instead of
     # repeating on every token.
     assert tokenizer.decoded_ids < 250_000
+
+
+def test_stream_generate_warns_when_model_is_near_the_wired_limit(monkeypatch):
+    from mlx_audio.lm import generate as lm_generate
+
+    if not mx.metal.is_available():
+        pytest.skip("wired limit is only managed on Metal")
+
+    # 4 GiB of weights against a 4 GiB recommended working set.
+    gib = 1 << 30
+    monkeypatch.setattr(
+        lm_generate,
+        "tree_reduce",
+        lambda fn, tree, initial: 4 * gib,
+    )
+    monkeypatch.setattr(
+        lm_generate.mx,
+        "device_info",
+        lambda: {"max_recommended_working_set_size": 4 * gib},
+    )
+    limits = []
+    monkeypatch.setattr(
+        lm_generate.mx, "set_wired_limit", lambda limit: limits.append(limit) or 0
+    )
+
+    with pytest.warns(UserWarning, match=r"requires 4\.00 GB.*size of 4\.00 GB"):
+        responses = list(
+            stream_generate(CycleModel(), Tok(), mx.array([1]), max_tokens=3)
+        )
+
+    assert [r.token for r in responses] == [2, 3, 4]
+    assert limits == [4 * gib, 0]
