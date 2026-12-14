@@ -3,16 +3,22 @@
 """Loop recurrence, cache isolation, conditioning and streaming seam regressions."""
 
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+import pytest
 
 from mlx_audio.music.models.ace_music import LoopConfig
+from mlx_audio.music.models.ace_music import Model as Pipeline
 from mlx_audio.music.models.ace_music.conditions import Condition, format_condition
+from mlx_audio.music.models.ace_music.config import GenerationRequest
 from mlx_audio.music.models.ace_music.dit import _refiner_constants
 from mlx_audio.music.models.ace_music.language import (
     Boundary,
@@ -119,6 +125,8 @@ class TestAceMusic(unittest.TestCase):
                     model._expand()
 
     def test_chunked_and_token_decoding_match_full_forward(self):
+        # Compare cache state without TF32 differences between GEMM and GEMV.
+        self.enterContext(mx.stream(mx.cpu))
         tokens = mx.array([[1, 5, 3, 8, 2, 6]])
         for depth in (1, 2, 3):
             with self.subTest(depth=depth):
@@ -171,7 +179,33 @@ class TestAceMusic(unittest.TestCase):
                 self.assertEqual(actual, expected)
                 self.assertTrue(set(actual) <= {1, 3, 7})
 
+    def test_music_sampling_is_independent_of_caller_rng(self):
+        pipeline = Pipeline.__new__(Pipeline)
+        nn.Module.__init__(pipeline)
+        pipeline.language_model = self.model()
+        pipeline.tokenizer = SimpleNamespace(encode=lambda *a, **kw: [0, 1, 2])
+        pipeline.first, pipeline.last, pipeline.stops = 0, 63, set()
+
+        def sample(seed, interrupt=False):
+            iterator = pipeline._sample("piano", "music", seed=seed, limit=17)
+            prefix = [next(iterator) for _ in range(6)]
+            if interrupt:
+                mx.eval(mx.random.uniform())
+            return prefix + list(iterator)
+
+        expected = sample(47)
+        self.assertEqual(sample(47, interrupt=True), expected)
+        self.assertNotEqual(sample(48), expected)
+        mx.random.seed(99)
+        control = mx.random.uniform().item()
+        mx.random.seed(99)
+        sample(47)
+        self.assertEqual(mx.random.uniform().item(), control)
+
     def test_orthogonal_boundary_against_numpy(self):
+        # Match NumPy's FP32 matrix product even on GPUs that use TF32.
+        self.enterContext(mx.stream(mx.cpu))
+
         class Identity(nn.Module):
             def __call__(self, x, mask=None, cache=None):
                 return x
@@ -329,12 +363,10 @@ class TestAceMusic(unittest.TestCase):
 
 def test_shared_loader_reads_native_components_and_runtime_options(tmp_path):
     from dataclasses import asdict
-    from unittest.mock import patch
 
     from mlx.utils import tree_flatten
 
     from mlx_audio.music import load
-    from mlx_audio.music.models.ace_music.ace_music import Model as Pipeline
 
     fixture = TestAceMusic()
     fixture.setUp()
@@ -378,8 +410,6 @@ def test_shared_loader_reads_native_components_and_runtime_options(tmp_path):
         weights = dict(tree_flatten(physical.parameters()))
         weights.pop(next(iter(weights)))
         mx.save_safetensors(str(lm / "model.safetensors"), weights)
-        import pytest
-
         with pytest.raises(ValueError, match="Missing"):
             load(root)
     finally:
@@ -387,8 +417,6 @@ def test_shared_loader_reads_native_components_and_runtime_options(tmp_path):
 
 
 def test_remote_loading_selects_only_native_weights(tmp_path):
-    from unittest.mock import patch
-
     from mlx_audio.music import load
     from mlx_audio.music.models.ace_music.config import DOWNLOAD_PATTERNS
 
@@ -408,7 +436,6 @@ def test_remote_loading_selects_only_native_weights(tmp_path):
 
 
 def test_generation_returns_standard_contiguous_chunks_and_cancels():
-    from mlx_audio.music.models.ace_music.ace_music import Model as Pipeline
     from mlx_audio.tts.models.base import GenerationResult
 
     pipeline = Pipeline.__new__(Pipeline)
@@ -436,11 +463,6 @@ def test_generation_returns_standard_contiguous_chunks_and_cancels():
 
 
 def test_cancellation_restores_stage_head():
-    from types import SimpleNamespace
-    from unittest.mock import patch
-
-    from mlx_audio.music.models.ace_music.ace_music import Model as Pipeline
-
     calls, closed = [], []
     pipeline = Pipeline.__new__(Pipeline)
     nn.Module.__init__(pipeline)
@@ -466,10 +488,6 @@ def test_cancellation_restores_stage_head():
 
 
 def test_generation_rejects_invalid_requests_before_running_models():
-    import pytest
-
-    from mlx_audio.music.models.ace_music.ace_music import Model as Pipeline
-
     pipeline = Pipeline.__new__(Pipeline)
     nn.Module.__init__(pipeline)
     for options in (
@@ -482,3 +500,116 @@ def test_generation_rejects_invalid_requests_before_running_models():
     ):
         with pytest.raises(ValueError):
             next(pipeline.generate("piano", **options))
+
+
+PLAN = (
+    "<think>\nbpm: 158\ncaption: Solo piano\nduration: 60\n"
+    "keyscale: C minor\ntimesignature: 3\n</think>"
+)
+
+
+def planning_pipeline(*responses):
+    pipeline = Pipeline.__new__(Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.tokenizer = SimpleNamespace(decode=lambda ids, **kw: ids[0])
+    pipeline._sample = Mock(side_effect=[[text] for text in responses])
+    return pipeline
+
+
+@pytest.mark.parametrize(
+    "header, expected",
+    [
+        ("M:6/8\nQ:3/8=60\nK:F#m", (90, "6", "F# minor")),
+        ("M:4/4\nQ:1/4=120\nK:Bb", (120, "4", "B♭ major")),
+        ("K:Ddor", (158, "3", "C minor")),
+    ],
+)
+def test_supplied_score_conditions_both_models(header, expected):
+    score = f"X:1\n{header}\nFGA Bcd |"
+    pipeline = planning_pipeline(PLAN)
+    prefix, condition, metadata = pipeline._plan(
+        GenerationRequest("piano", score=score, duration=4.6)
+    )
+    assert pipeline._sample.call_count == 1
+    assert prefix.endswith(metadata["plan"] + f"\n<abc>\n{score}\n</abc>\n\n")
+    plan = parse_cot_metadata(metadata["plan"])
+    for fields in (plan, condition):
+        assert (fields["bpm"], fields["timesignature"], fields["keyscale"]) == expected
+    assert plan["duration"] == condition["duration_seconds"] == 4.6
+
+
+@pytest.mark.parametrize(
+    "partial, kept",
+    [
+        ('X:1\nK:C\nCDE|GAB:|c2 "A|B" % |', "X:1\nK:C\nCDE|GAB:|"),
+        ("K:C\nV:1\nGAB|] % unfinished\nV:2\nAB", "K:C\nV:1\nGAB|]"),
+        ('K:C\n% CDEF|\n"Am|G"CDE', None),
+        ("X:1\nT:Unfinished |", None),
+    ],
+)
+def test_unclosed_score_keeps_only_complete_bars(partial, kept):
+    pipeline = planning_pipeline(PLAN, partial)
+    with pytest.warns(RuntimeWarning, match="ABC"):
+        prefix, _, metadata = pipeline._plan(
+            GenerationRequest("piano", generate_score=True)
+        )
+    assert metadata["score"] == kept
+    if kept:
+        assert "use_abc: true" in prefix
+        assert prefix.endswith(f"\n<abc>\n{kept}\n</abc>\n\n")
+    else:
+        assert "use_abc: false" in prefix
+        assert "<abc>" not in prefix
+
+
+def test_closed_score_is_preserved():
+    pipeline = planning_pipeline(PLAN, "K:C\nCDE|\n</abc>\nextra")
+    prefix, _, metadata = pipeline._plan(
+        GenerationRequest("piano", generate_score=True)
+    )
+    assert metadata["score"] == "K:C\nCDE|"
+    assert prefix.endswith("\n<abc>\nK:C\nCDE|\n</abc>\n\n")
+
+
+def test_invalid_yaml_retries_with_new_seed_and_stops_after_five_attempts():
+    invalid = "<think>\ncaption: Piano: reflective and calm\n</think>"
+    pipeline = planning_pipeline(invalid, PLAN)
+    _, condition, _ = pipeline._plan(GenerationRequest("piano", seed=7))
+    assert condition["caption"] == "Solo piano"
+    assert [c.kwargs["seed"] for c in pipeline._sample.call_args_list] == [7, 1000010]
+
+    pipeline = planning_pipeline(*([invalid] * 5))
+    with pytest.raises(ValueError, match="YAML"):
+        pipeline._plan(GenerationRequest("piano"))
+    assert pipeline._sample.call_count == 5
+
+
+def test_duration_budget_floors_only_fractional_frames():
+    assert code_generation_budget(4.6) == 115
+    assert code_generation_budget(math.nextafter(4.6, 0)) == 114
+    assert code_generation_budget(4.639) == 115
+    for frames in range(25, 15001):
+        assert code_generation_budget(frames / 25) == frames
+
+
+@pytest.mark.parametrize("total", [768, 875])
+def test_stream_metadata_is_independent_across_windows_and_final_tail(total):
+    pipeline = planning_pipeline(PLAN)
+    pipeline.first, pipeline.last, pipeline.bits = 10, 11, 8
+    pipeline._sample.side_effect = [[PLAN], (10 for _ in range(total))]
+    pipeline.dit = SimpleNamespace(
+        generate=lambda ids, *args, **kwargs: (mx.zeros((len(ids), 128)), None)
+    )
+    pipeline.decoder = SimpleNamespace(
+        decode=lambda latent: mx.zeros((len(latent) * SAMPLES_PER_FRAME, 2))
+    )
+    stream = pipeline.generate("piano", duration=total / 25)
+    first = next(stream)
+    before = json.dumps(first.prompt)
+    assert len(first.prompt["music_tokens"]) == 768
+    (final,) = stream
+    assert final.is_final_chunk
+    assert json.dumps(first.prompt) == before
+    assert final.prompt["music_tokens"] == [0] * total
+    assert first.prompt["music_tokens"] is not final.prompt["music_tokens"]
+    assert first.prompt["condition"] is not final.prompt["condition"]

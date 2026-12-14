@@ -47,10 +47,14 @@ def truncate_probs(probs, top_p, top_k):
     return mx.where(keep, probs, 0) / mx.maximum(mass, 1e-12)
 
 
-def make_sampler(temperature, top_k, top_p):
+def make_sampler(temperature, top_k, top_p, *, seed):
+    key = mx.random.key(seed % 2**32)
+
     def sample(logprobs):
+        nonlocal key
+        key, draw = mx.random.split(key)
         probs = mx.softmax(logprobs.astype(mx.float32) / temperature, axis=-1)
         probs = truncate_probs(probs, top_p, top_k)
-        return mx.random.categorical(mx.log(probs))
+        return mx.random.categorical(mx.log(probs), key=draw)
 
     return sample

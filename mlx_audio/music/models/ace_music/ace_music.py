@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import json
+import warnings
+from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
 
@@ -127,7 +129,7 @@ class Model(nn.Module):
                     token_count=samples // (self.sample_rate // 25),
                     audio_duration=f"{int(seconds // 3600):02d}:{int(seconds % 3600 // 60):02d}:{seconds % 60:06.3f}",
                     real_time_factor=elapsed / (expected_start / self.sample_rate),
-                    prompt=metadata,
+                    prompt=deepcopy(metadata),
                     audio_samples={"samples": samples, "start_sample": start},
                     processing_time_seconds=elapsed,
                     peak_memory_usage=mx.get_peak_memory() / 1e9,
@@ -165,12 +167,11 @@ class Model(nn.Module):
             model.set_head(block=(self.first, self.last))
             temperature, top_k, top_p, penalty, window = 1.0, 30, 0.9, 1.0, 0
         processors = [make_logits_processor(len(ids), penalty, window)]
-        mx.random.seed(seed % 2**32)
         iterator = generate_step(
             mx.array(ids),
             model,
             max_tokens=limit,
-            sampler=make_sampler(temperature, top_k, top_p),
+            sampler=make_sampler(temperature, top_k, top_p, seed=seed),
             logits_processors=processors,
         )
         seen = []
@@ -192,10 +193,11 @@ class Model(nn.Module):
 
     def _plan(self, request):
         user = prompting.prepare_user_prompt(request.prompt, request.lyrics)
-        use_score = request.generate_score or bool(request.score)
-        chat = prompting.build_chat_prompt(
-            user + f"\n\n# Reference\nnone\nuse_abc: {str(use_score).lower()}"
-        )
+        score = request.score.strip() if request.score else None
+        fields = prompting.score_fields(score) if score else {}
+        use_score = request.generate_score or bool(score)
+        user += "\n\n# Reference\nnone\nuse_abc: "
+        chat = prompting.build_chat_prompt(user + str(use_score).lower())
         for attempt in range(5):
             ids = list(
                 self._sample(
@@ -215,12 +217,13 @@ class Model(nn.Module):
                 plan = prompting.replace_cot_duration(
                     plan, request.duration, units_per_second=1
                 )
+                for key, value in fields.items():
+                    plan = prompting.replace_cot_field(plan, key, value)
                 meta = prompting.parse_cot_metadata(plan)
                 break
             except (TypeError, ValueError):
                 if attempt == 4:
                     raise
-        score = request.score
         if request.generate_score and not score:
             ids = list(
                 self._sample(
@@ -231,10 +234,22 @@ class Model(nn.Module):
                     progress=request.progress_callback,
                 )
             )
-            score = self.tokenizer.decode(ids, skip_special_tokens=False)
-            if "</abc>" not in score:
-                raise ValueError("The language model did not close the ABC score")
-            score = score.split("</abc>", 1)[0].rstrip()
+            generated = self.tokenizer.decode(ids, skip_special_tokens=False)
+            score, closed, _ = generated.partition("</abc>")
+            if not closed:
+                score = prompting.completed_abc_prefix(score)
+                warnings.warn(
+                    (
+                        "Incomplete ABC score. Keeping complete bars."
+                        if score
+                        else "No complete ABC bars. Continuing without a score."
+                    ),
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            score = score.rstrip() or None
+            if not score:
+                chat = prompting.build_chat_prompt(user + "false")
         suffix = f"\n<abc>\n{score}\n</abc>\n\n" if score else "\n\n"
         condition = {
             "caption": meta.get("caption") or request.prompt,
@@ -308,8 +323,6 @@ class Model(nn.Module):
             )
         yield from render(True)
         begin, audio = timeline.finish()
-        metadata.update(
-            music_tokens=codes, seconds=perf_counter() - started, weight_bits=self.bits
-        )
         if len(audio):
+            metadata["seconds"] = perf_counter() - started
             yield mx.array(audio), begin, metadata, True

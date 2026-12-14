@@ -42,8 +42,11 @@ identifier supplies a language when the plan omits one.
 - `--cfg-scale`: diffusion guidance scale, default 1.0.
 - `--weight-bits`: 4, 8 (default), or 16 for BF16 LM and text-encoder weights.
 - `--loop-depth`: 1, 2, or 3 recurrent visits; default 2 from the checkpoint.
-- `--generate-score`: generate an ABC score before the music tokens.
-- `--score-file score.abc`: condition music on a supplied ABC score.
+- `--generate-score`: generate an ABC score before the music tokens. If the score
+  ends early, generation keeps complete bars or continues without a score when
+  there are none.
+- `--score-file score.abc`: condition music on a supplied ABC score. Recognized
+  tempo (`Q:`), meter (`M:`), and key (`K:`) headers override the planner's values.
 - `--metadata-output result.json`: save the plan, score, conditions, music tokens,
   seed, and elapsed generation time.
 
@@ -77,7 +80,8 @@ for result in model.generate(text="Warm acoustic guitar", duration=35, seed=42):
     print(result.sample_rate, result.is_final_chunk)
 ```
 
-`result.prompt` contains the plan, score, conditions, seed, and music-token metadata.
+`result.prompt` is a snapshot of the plan, score, conditions, seed, and music
+tokens generated so far. The final chunk contains the entire token sequence.
 Generation runs sequentially on one GPU. The first diffusion window contains up to
 30.72 seconds; later windows overlap by 10.24 seconds, retaining a locked latent
 prefix and crossfading decoded audio. The API supports one active request per

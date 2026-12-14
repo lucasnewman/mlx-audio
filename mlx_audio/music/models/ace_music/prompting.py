@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal
 from typing import Any, Protocol
 
 import yaml
@@ -135,6 +136,47 @@ def extract_cot(text: str) -> tuple[str, bool]:
     return text, False
 
 
+def score_fields(score: str) -> dict[str, str]:
+    """Translate ABC headers into the planner's key, metre and quarter-note BPM."""
+    fields = {}
+    for line in score.splitlines():
+        line = line.partition("%")[0].strip()
+        if line.startswith("K:"):
+            key = re.fullmatch(r"K:\s*([A-G])([#b]?)\s*(m|min|minor|maj|major)?", line)
+            if key:
+                mode = "minor" if key[3] in ("m", "min", "minor") else "major"
+                fields["keyscale"] = f"{key[1]}{key[2].replace('b', '♭')} {mode}"
+            break  # The first K: ends the header. Ignore later key changes.
+        meter = re.fullmatch(r"M:\s*(\d+)/[1-9]\d*", line)
+        if meter:
+            fields["timesignature"] = meter[1]
+        tempo = re.fullmatch(r"Q:\s*(\d+)/([1-9]\d*)\s*=\s*(\d+(?:\.\d+)?)", line)
+        if tempo:
+            bpm = float(tempo[3]) * 4 * int(tempo[1]) / int(tempo[2])
+            fields["bpm"] = str(int(bpm) if bpm.is_integer() else round(bpm, 1))
+    return fields
+
+
+def completed_abc_prefix(score: str) -> str:
+    """Keep through the last complete bar when generation stops mid-score."""
+    header = re.search(r"^K:[^\n]*\n", score, re.MULTILINE)
+    if not header:
+        return ""
+    # Mask fields, chord names and comments without changing character offsets.
+    notation = re.sub(
+        r'^[ \t]*[A-Za-z]:[^\n]*|"[^"\n]*(?:"|$)|%[^\n]*',
+        lambda match: " " * len(match[0]),
+        score[header.end() :],
+        flags=re.MULTILINE,
+    )
+    end = 0
+    for bar in re.finditer(r"\|(?:\||\]|:)?|:\|", notation):
+        end = bar.end()
+    if not re.search(r"[A-Ga-gzZ]", notation[:end]):
+        return ""
+    return score[: header.end() + end]
+
+
 def parse_cot_metadata(cot_text: str) -> dict[str, Any]:
     body = cot_text.replace("<think>", "").replace("</think>", "").strip()
     try:
@@ -170,7 +212,8 @@ def code_generation_budget(
         raise ValueError(
             f"duration_seconds must be finite and in (0, {MAX_DURATION_SECONDS}]"
         )
-    budget = math.floor(duration_seconds * MUSIC_TOKEN_RATE_HZ)
+    # Binary 4.6 * 25 is just below 115. Preserve the requested decimal ceiling.
+    budget = math.floor(Decimal(str(duration_seconds)) * MUSIC_TOKEN_RATE_HZ)
     if budget < 2:
         raise ValueError("duration_seconds must allow at least one music-token pair")
     if budget > configured_max:
@@ -224,7 +267,10 @@ def replace_cot_field(cot_text: str, key: str, value: str) -> str:
     start = cot_text.index("<think>") + len("<think>")
     end = cot_text.index("</think>", start)
     body = cot_text[start:end]
-    node = yaml.compose(body)
+    try:
+        node = yaml.compose(body, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as error:
+        raise ValueError(f"CoT is not valid YAML: {error}") from error
     if not isinstance(node, yaml.MappingNode):
         raise TypeError("CoT YAML must be a mapping")
     matches = [v for k, v in node.value if k.value == key]
