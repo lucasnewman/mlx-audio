@@ -168,10 +168,17 @@ app.router.lifespan_context = app_lifespan
 _MAX_REQUEST_SEED = 2**32 - 1
 
 
+def _b64_payload(value: str) -> str:
+    """Strip an optional data: URI prefix; return the base64 payload."""
+    if value.startswith("data:") and "," in value:
+        return value.split(",", 1)[1]
+    return value
+
+
 def _ref_audio_is_b64(value: str) -> bool:
     """True when *value* decodes as strict base64 (the breeze ref_audio convention)."""
     try:
-        return bool(base64.b64decode(value, validate=True))
+        return bool(base64.b64decode(_b64_payload(value), validate=True))
     except Exception:
         return False
 
@@ -193,8 +200,13 @@ def _resolve_ref_audio(model, value):
                 volume_normalize=getattr(model, "model_type", None) == "spark",
             )
         return value
-    if _ref_audio_is_b64(value):
-        audio, _ = audio_read(io.BytesIO(base64.b64decode(value)), always_2d=False)
+    payload = _b64_payload(value)
+    if _ref_audio_is_b64(payload):
+        audio, sr = audio_read(io.BytesIO(base64.b64decode(payload)), always_2d=False)
+        if sr != model.sample_rate:
+            from mlx_audio.utils import resample_audio
+
+            audio = resample_audio(audio, sr, model.sample_rate)
         return audio
     raise HTTPException(
         status_code=400, detail=f"Reference audio file not found: {value}"

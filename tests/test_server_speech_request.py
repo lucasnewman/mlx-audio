@@ -7,6 +7,8 @@ mlx-serve ecosystem also take a base64 reference WAV in ref_audio, so base64
 strings must resolve to audio instead of 400ing on the path check.
 """
 
+from types import SimpleNamespace
+
 import base64
 import io
 
@@ -16,6 +18,7 @@ from fastapi import HTTPException
 
 from mlx_audio.server import (
     SpeechRequest,
+    _b64_payload,
     _ref_audio_is_b64,
     _resolve_ref_audio,
 )
@@ -62,6 +65,10 @@ def _wav_bytes(sample_rate: int = 44100, samples: int = 64) -> bytes:
     return buffer.getvalue()
 
 
+def _fake_model(sample_rate: int = 44100):
+    return SimpleNamespace(sample_rate=sample_rate, model_type="fish_drama3")
+
+
 def test_ref_audio_is_b64_detects_base64_but_not_paths():
     assert _ref_audio_is_b64(base64.b64encode(_wav_bytes()).decode()) is True
     assert _ref_audio_is_b64("/some/where/ref.wav") is False
@@ -70,7 +77,7 @@ def test_ref_audio_is_b64_detects_base64_but_not_paths():
 
 def test_resolve_ref_audio_decodes_base64_to_ndarray():
     raw = _wav_bytes()
-    resolved = _resolve_ref_audio(None, base64.b64encode(raw).decode())
+    resolved = _resolve_ref_audio(_fake_model(), base64.b64encode(raw).decode())
     assert isinstance(resolved, np.ndarray)
     assert resolved.ndim >= 1
     assert resolved.shape[0] == 64
@@ -85,3 +92,32 @@ def test_resolve_ref_audio_rejects_garbage_with_400():
         _resolve_ref_audio(None, "this is not base64!")
     assert exc_info.value.status_code == 400
     assert "Reference audio file not found" in exc_info.value.detail
+
+
+def test_b64_payload_strips_data_uri_prefix():
+    payload = base64.b64encode(_wav_bytes()).decode()
+    assert _b64_payload(f"data:audio/wav;base64,{payload}") == payload
+    assert _b64_payload(payload) == payload
+
+
+def test_ref_audio_is_b64_accepts_data_uri_prefix():
+    payload = base64.b64encode(_wav_bytes()).decode()
+    assert _ref_audio_is_b64(f"data:audio/wav;base64,{payload}") is True
+
+
+def test_resolve_ref_audio_decodes_data_uri_prefix():
+    raw = _wav_bytes()
+    prefixed = f"data:audio/wav;base64,{base64.b64encode(raw).decode()}"
+    resolved = _resolve_ref_audio(_fake_model(), prefixed)
+    assert isinstance(resolved, np.ndarray)
+    assert resolved.shape[0] == 64
+
+
+def test_resolve_ref_audio_resamples_wrong_rate_base64_to_model_rate():
+    raw = _wav_bytes(sample_rate=16000, samples=64)
+    resolved = _resolve_ref_audio(
+        _fake_model(sample_rate=44100), base64.b64encode(raw).decode()
+    )
+    assert isinstance(resolved, np.ndarray)
+    # 64 samples at 16 kHz -> ~176 samples at 44.1 kHz
+    assert abs(resolved.shape[0] - 176) <= 2
