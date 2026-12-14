@@ -230,6 +230,16 @@ def test_frame_cleaner_ignores_batch_padding(config, frames):
         np.testing.assert_allclose(batched[0, :n], alone[0], atol=1e-5)
 
 
+@pytest.mark.parametrize("width", [0, 16])
+def test_decode_all_empty_rows(config, width):
+    model = Model(ModelConfig.from_dict(config))
+    model.eval()
+    mel = mx.zeros((2, width, 16))
+    results = model.decode(mel, lengths=mx.array([0, 0]))
+    assert [r.text for r in results] == ["", ""]
+    assert all(not r.sentences for r in results)
+
+
 def test_direct_load_selects_dense_weights_and_requires_frame_cleaner(checkpoint):
     path, weights, _ = checkpoint
     model = load(path)

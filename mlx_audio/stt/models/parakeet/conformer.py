@@ -364,6 +364,10 @@ class Conformer(nn.Module):
         else:
             raise NotImplementedError("Unimplemented pre-encoding layer type!")
 
+        # Fluid Speech crops to the longest valid row, which can be empty.
+        if x.shape[1] == 0:
+            return x, out_lengths
+
         if cache is None:
             cache = [None] * len(self.layers)
 
