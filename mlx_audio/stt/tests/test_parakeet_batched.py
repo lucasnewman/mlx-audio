@@ -173,6 +173,19 @@ def test_steps_per_sync_does_not_change_results(model, steps_per_sync):
     assert [tokens_of(r) for r in results] == expected
 
 
+@pytest.mark.parametrize("steps_per_sync", [0, -1])
+def test_rejects_nonpositive_steps_per_sync(model, steps_per_sync, monkeypatch):
+    # Fail fast if the loop tries to queue an empty block indefinitely.
+    def unexpected_sync(*args):
+        pytest.fail("queued a block without taking a decoding step")
+
+    monkeypatch.setattr(mx, "async_eval", unexpected_sync)
+    model.decode_steps_per_sync = steps_per_sync
+    features, lengths = encoder_features()
+    with pytest.raises(ValueError, match="decode_steps_per_sync"):
+        model._greedy_decode(features, mx.array(lengths))
+
+
 def test_empty_batch_rows_decode_to_nothing(model, clips):
     padded, _ = pad_with_noise(clips[:2])
     results = model.decode(padded, lengths=mx.array([0, 0], dtype=mx.int32))

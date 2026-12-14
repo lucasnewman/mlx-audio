@@ -603,6 +603,10 @@ class ParakeetTDT(Model):
         """Decode all clips together. Each clip keeps its own frame position,
         token and decoder state; a clip stops changing once it passes its
         length. Per clip, the rules are those of NeMo's greedy TDT search."""
+        steps_per_sync = self.decode_steps_per_sync
+        if steps_per_sync <= 0:
+            raise ValueError("decode_steps_per_sync must be positive")
+
         batch_size, num_frames = features.shape[:2]
         if num_frames == 0:
             return [
@@ -650,7 +654,7 @@ class ParakeetTDT(Model):
         # finished, so the GPU never waits for Python.
         previous_done = None
         while True:
-            for _ in range(self.decode_steps_per_sync):
+            for _ in range(steps_per_sync):
                 step()
             done = mx.logical_not(mx.any(time < lengths))
             mx.async_eval(done, time, new_symbols, last_token, hidden, cell)
