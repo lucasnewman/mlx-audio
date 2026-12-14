@@ -1,4 +1,6 @@
+import json
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -8,8 +10,17 @@ from mlx.utils import tree_flatten
 from tokenizers import Tokenizer, decoders, models
 
 from mlx_audio.convert import build_quant_predicate
-from mlx_audio.stt.models.cohere_asr_v2 import Model, ModelConfig, load_source_weights
-from mlx_audio.stt.models.cohere_asr_v2.alignment import WordAligner, ctc_spans
+from mlx_audio.stt.models.cohere_asr_v2 import (
+    Model,
+    ModelConfig,
+    copy_supporting_files,
+    load_source_weights,
+)
+from mlx_audio.stt.models.cohere_asr_v2.alignment import (
+    ReferenceAligner,
+    WordAligner,
+    ctc_spans,
+)
 from mlx_audio.stt.utils import MODEL_REMAPPING
 from mlx_audio.utils import get_model_class
 
@@ -120,6 +131,21 @@ def test_word_timestamps_for_byte_fallback(byte_aligner, language, frames, midpo
     ]
 
 
+@pytest.mark.parametrize("language", ["ja", "zh", "auto", None])
+def test_reference_aligner_decodes_each_fallback_character(byte_aligner, language):
+    aligner = ReferenceAligner(byte_aligner.tokenizer)
+    chunk = {
+        "text": "捨顺",
+        "ctc": np.zeros((3, aligner.blank + 1)),
+        "boundary": np.zeros((24, 2)),
+        "offset": 0.0,
+        "length": 24,
+    }
+    timed, missed, error = aligner.align_across(None, language, [chunk])
+    assert timed == [("捨", 0.0, 0.12), ("顺", 0.12, 0.24)]
+    assert not missed and error is None
+
+
 def test_byte_fallback_needs_blank_between_repeated_bytes(byte_aligner):
     # 𠀀 ends in two 0x80 bytes, so four labels need five CTC steps.
     logits = np.zeros((4, len(byte_aligner.vocab) + 1))
@@ -156,12 +182,34 @@ def test_released_alignment_config(boundary_layer):
         "hidden_size": 256,
         "kernel_size": 5,
         "word_boundary_dilations": [1, 2, 4, 8],
+        "word_boundary_window_frames": 32,
+        "word_boundary_penalty": 0.08,
+        "word_boundary_min_duration_frames": 4,
     }
     parsed = ModelConfig.from_dict(config)
     assert parsed.word_timestamp_layer == 8
     assert parsed.word_timestamp_vocab_size == 14965
     assert parsed.word_boundary_layer == boundary_layer
     assert parsed.word_boundary_hidden_size == 256
+    assert parsed.word_boundary_window_frames == 32
+    assert parsed.word_boundary_penalty == 0.08
+    assert parsed.word_boundary_min_duration_frames == 4
+
+
+def test_word_timestamps_are_assigned_to_nearest_segment():
+    from mlx_audio.stt.models.cohere_asr_v2.cohere_asr_v2 import _assign_timed_words
+
+    segments = [
+        {"start": 0.0, "end": 0.24, "text": "first"},
+        {"start": 0.245, "end": 0.49, "text": "second"},
+        {"start": 0.49, "end": 0.7, "text": ""},
+    ]
+    _assign_timed_words(segments, [("edge", 0.245, 0.27), ("shared", 0.49, 0.55)])
+    assert segments[0]["words"] == []
+    assert segments[1]["words"] == [
+        {"word": "edge", "text": "edge", "start": 0.24, "end": 0.27}
+    ]
+    assert [word["word"] for word in segments[2]["words"]] == ["shared"]
 
 
 @pytest.mark.parametrize("sharded", [False, True])
@@ -181,6 +229,45 @@ def test_weight_loader_excludes_fp8_calibration(tmp_path, sharded):
         str(tmp_path / "fp8_scales.safetensors"), {"calibration": mx.ones(1)}
     )
     assert set(load_source_weights(tmp_path)) == {"a", "b"}
+
+
+def test_copy_supporting_files_preserves_alignment_tokenizer(tmp_path):
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    tokenizer = source / "alignment_tokenizer" / "tokenizer.json"
+    tokenizer.parent.mkdir(parents=True)
+    tokenizer.write_text('{"alignment": true}')
+
+    copy_supporting_files(source, destination)
+
+    assert (destination / "alignment_tokenizer" / "tokenizer.json").read_text() == (
+        '{"alignment": true}'
+    )
+
+
+def test_post_load_hook_loads_alignment_tokenizer(tmp_path):
+    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    alignment_dir = tmp_path / "alignment_tokenizer"
+    alignment_dir.mkdir()
+    Tokenizer(models.WordLevel({"[UNK]": 0, "▁": 1}, unk_token="[UNK]")).save(
+        str(alignment_dir / "tokenizer.json")
+    )
+    settings = {
+        "word_boundary_window_frames": 32,
+        "word_boundary_min_duration_frames": 4,
+        "word_boundary_penalty": 0.08,
+    }
+    (tmp_path / "processor_config.json").write_text(json.dumps(settings))
+    model = SimpleNamespace(
+        config=tiny_config(), _frontend=SimpleNamespace(config=SimpleNamespace())
+    )
+
+    Model.post_load_hook(model, tmp_path)
+
+    assert model._alignment_tokenizer.token_to_id("▁") == 1
+    for key, value in settings.items():
+        assert getattr(model.config, key) == value
 
 
 def test_source_alignment_weights_and_quantized_reload():
@@ -246,3 +333,48 @@ def test_alignment_empty_or_insufficient_audio():
 def test_word_timestamps_require_alignment_heads():
     with pytest.raises(ValueError, match="word timestamp heads"):
         Model(tiny_config()).generate(mx.zeros(16000), word_timestamps=True)
+
+
+@pytest.mark.parametrize("valid_frames", [0, 4])
+def test_long_audio_aligns_each_chunk_before_decoding_next(monkeypatch, valid_frames):
+    from mlx_audio.stt.models.cohere_asr_v2 import cohere_asr_v2
+
+    events = []
+
+    class Frontend:
+        config = SimpleNamespace(sample_rate=16000, hop_length=160)
+
+        def _normalize_waveform(self, x):
+            return x
+
+        def __call__(self, waveforms):
+            events.append("features")
+            return mx.zeros((1, 4, 8)), mx.array([valid_frames])
+
+    config = tiny_config()
+    config.word_timestamp_layer = 0
+    config.word_boundary_layer = 1
+    config.word_timestamp_vocab_size = 3
+    config.word_boundary_hidden_size = 32
+    model = Model(config)
+    model.eval()
+    model._frontend = Frontend()
+    # A legacy conversion has only the decoder tokenizer.
+    model._tokenizer = Tokenizer(models.WordLevel({"hello": 0}, unk_token="hello"))
+    monkeypatch.setattr(Model, "decode", lambda *args: mx.zeros((1, 1, 32)))
+    monkeypatch.setattr(cohere_asr_v2, "_MAX_ALIGNMENT_BYTES", 1)
+    original = ReferenceAligner.align_across
+
+    def record_alignment(self, text, language, chunks):
+        events.append("align")
+        assert len(chunks) == 1
+        return original(self, text, language, chunks)
+
+    monkeypatch.setattr(ReferenceAligner, "align_across", record_alignment)
+
+    # Two repeated labels require three CTC steps. At most one frame is valid.
+    result = model.generate(mx.zeros(36 * 16000), word_timestamps=True, max_tokens=2)
+    assert events == ["features", "align", "features", "align"]
+    assert result.text == "hello hello hello hello"
+    assert result.unaligned_words == [{"text": "hello", "index": i} for i in range(4)]
+    assert "too few" in result.alignment_error

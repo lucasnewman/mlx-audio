@@ -13,3 +13,7 @@ class STTOutput:
     prompt_tps: float = 0.0
     generation_tps: float = 0.0
     total_time: float = 0.0
+    # word timestamps that could not be timed (cohere v2 alignment); None-safe for
+    # every other model
+    unaligned_words: list = None
+    alignment_error: str = None

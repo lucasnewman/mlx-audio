@@ -246,6 +246,11 @@ def save_as_json(segments, output_path: str):
                 seg["speaker_id"] = s["speaker_id"]
             result["segments"].append(seg)
 
+    for key in ("unaligned_words", "alignment_error"):
+        value = getattr(segments, key, None)
+        if value is not None:
+            result[key] = value
+
     with (
         open(f"{output_path}.json", "w", encoding="utf-8")
         if output_path != "-"
