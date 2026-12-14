@@ -194,16 +194,19 @@ def test_inherited_decoder_handles_batch_lengths_and_blank_state(checkpoint):
     states = []
 
     def step(feature, token, h, c):
-        states.append(int(h[0, 0, 0]))
-        pred = mx.where(feature[0, 0, 0] == 0, model.blank_id, 3).astype(mx.int32)
-        return pred, mx.array(1), h + 1, c + 1
+        # The decoder steps every clip at once: one row per clip.
+        states.append(h[0, :, 0].tolist())
+        pred = mx.where(feature[:, 0, 0] == 0, model.blank_id, 3).astype(mx.int32)
+        return pred, mx.ones(feature.shape[0], mx.int32), h + 1, c + 1
 
     model._compiled_tdt_step = step
     results = model.decode(mx.zeros((2, 6, 8)))
     tokens = [[t for s in result.sentences for t in s.tokens] for result in results]
     assert [len(batch) for batch in tokens] == [2, 1]
     assert [[t.id for t in batch] for batch in tokens] == [[3, 3], [3]]
-    assert states == [0, 0, 1, 0, 0]
+    # The state moves on only after an emission; clip 1 stops after 2 frames.
+    assert states[:4] == [[0, 0], [0, 0], [1, 1], [2, 1]]
+    assert all(s == [2, 1] for s in states[4:])
     assert [[t.start for t in batch] for batch in tokens] == [[0.02, 0.04], [0.02]]
 
 
@@ -211,8 +214,8 @@ def test_inherited_decoder_bounds_zero_duration_emissions(checkpoint):
     model = load(checkpoint)
     model.encoder = lambda mel: (mx.zeros((1, 2, 1)), mx.array([2]))
     model._compiled_tdt_step = lambda feature, token, h, c: (
-        mx.array(3),
-        mx.array(0),
+        mx.full(feature.shape[0], 3, mx.int32),
+        mx.zeros(feature.shape[0], mx.int32),
         h + 1,
         c + 1,
     )

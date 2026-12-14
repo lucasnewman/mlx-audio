@@ -40,13 +40,18 @@ class FrameCleaner(nn.Module):
         self.mix = nn.Conv1d(dim, dim, kernel, padding=kernel // 2, groups=dim)
         self.up = nn.Linear(dim, width)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        return x + self.up(nn.gelu(self.mix(self.down(self.ln(x)))))
+    def __call__(self, x: mx.array, lengths: mx.array | None = None) -> mx.array:
+        h = self.down(self.ln(x))
+        if lengths is not None:
+            valid = mx.arange(h.shape[1])[None, :] < lengths[:, None]
+            h = mx.where(valid[..., None], h, 0)
+        return x + self.up(nn.gelu(self.mix(h)))
 
 
 class FluidSubsampling(DwStridingSubsampling):
     def __init__(self, config: ModelConfig):
         super().__init__(config.encoder)
+        self._subsampling_factor = config.encoder.subsampling_factor
         spec = config.fluid_speech
         self.fv_insert = FrameCleaner(
             config.encoder.d_model, spec["insert_dim"], spec["insert_kernel"]
@@ -54,6 +59,9 @@ class FluidSubsampling(DwStridingSubsampling):
 
     def __call__(self, x: mx.array, lengths: mx.array) -> tuple[mx.array, mx.array]:
         lengths = lengths.astype(mx.int32)
+        # On its own each clip has one extra mel frame from NeMo. Keep its
+        # projected context, but exclude any additional batch padding.
+        cleaner_lengths = lengths // self._subsampling_factor + 1
         x = x[..., None]
         # Mask before EVERY convolution, including pointwise convolutions.
         # Their biases otherwise leak padded frames into the extra block.
@@ -67,7 +75,7 @@ class FluidSubsampling(DwStridingSubsampling):
         x = self.out(x.transpose(0, 1, 3, 2).reshape(x.shape[0], x.shape[1], -1))
         # Crop only AFTER the residual block: the projected padded frame is
         # part of its right context in NeMo.
-        x = self.fv_insert(x)
+        x = self.fv_insert(x, cleaner_lengths)
         return x[:, : int(mx.max(lengths))], lengths
 
 
