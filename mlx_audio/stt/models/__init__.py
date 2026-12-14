@@ -3,6 +3,7 @@ import importlib
 __all__ = [
     "cohere_asr",
     "fireredasr2",
+    "fish_omni",
     "glmasr",
     "granite_speech",
     "granite_speech5_ctc",

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Condition, Event
@@ -62,24 +64,27 @@ class _LiveAudio:
             except BufferError as error:
                 raise RuntimeError("Speaker playback could not keep up") from error
 
+    def _capture(self, indata, status):
+        if status.input_overflow:
+            self.error = "Microphone overflow: audio input was lost"
+        else:
+            try:
+                self.input.write(indata[:, 0])
+            except BufferError:
+                self.error = (
+                    "Inference could not keep up with the microphone. "
+                    "Try an 8-bit model or close other GPU workloads."
+                )
+        if self.error is not None:
+            self.condition.notify_all()
+            raise sd.CallbackAbort
+
     def callback(self, indata, outdata, frames, callback_time, status):
         # Only copy PCM here; inference, printing, and device calls stay outside.
         outdata.fill(0)
         with self.condition:
             if not self.draining:
-                if status.input_overflow:
-                    self.error = "Microphone overflow: audio input was lost"
-                else:
-                    try:
-                        self.input.write(indata[:, 0])
-                    except BufferError:
-                        self.error = (
-                            "Inference could not keep up with the microphone. "
-                            "Try an 8-bit model or close other GPU workloads."
-                        )
-                if self.error is not None:
-                    self.condition.notify_all()
-                    raise sd.CallbackAbort
+                self._capture(indata, status)
             count = self.output.read_into(outdata[:, 0])
             if status.output_underflow or (count < frames and not self.draining):
                 self.underruns += 1
@@ -220,24 +225,263 @@ def run_session(
             print(flush=True)
 
 
+class _FishAudio(_LiveAudio):
+    """Independent 16 kHz capture and native-rate S2 playback callbacks."""
+
+    def __init__(self, output_rate, playback_buffer):
+        super().__init__(2 * 16000)
+        self.output = _AudioBuffer(output_rate)
+        self.rate = output_rate
+        self.threshold = round(output_rate * playback_buffer)
+        self.pending = deque()
+        self.played = 0
+        self.reset()
+
+    def capture(self, indata, frames, callback_time, status):
+        with self.condition:
+            if not self.draining:
+                self._capture(indata, status)
+            self.condition.notify_all()
+
+    def take(self, count):
+        with self.condition:
+            if self.error:
+                raise RuntimeError(self.error)
+            if self.input.size < count:
+                return None
+            pcm = np.empty(count, np.float32)
+            self.input.read_into(pcm)
+            return pcm
+
+    def _update_played(self):
+        now = time.monotonic()
+        while self.pending and self.pending[0][0] <= now:
+            self.played = self.pending.popleft()[1]
+
+    def reset(self):
+        with self.condition:
+            self._update_played()
+            played = self.played
+            self.output.size = 0
+            self.pending.clear()
+            self.committed = self.started = self.sealed = False
+            self.submitted = self.played = 0
+            return played
+
+    @property
+    def written(self):
+        with self.condition:
+            return self.submitted + self.output.size
+
+    @property
+    def buffered(self):
+        with self.condition:
+            # After playout starts, keep synthesizing ahead of occasional
+            # inference stalls. Leave space for the next S2 chunk.
+            return self.output.size >= 3 * self.rate // 4
+
+    @property
+    def drained(self):
+        with self.condition:
+            self._update_played()
+            return not self.output.size and not self.pending
+
+    def commit(self):
+        with self.condition:
+            self.committed = True
+
+    def seal(self):
+        with self.condition:
+            self.sealed = True
+
+    def play(self, outdata, frames, callback_time, status):
+        outdata.fill(0)
+        with self.condition:
+            if not self.committed:
+                return
+            if not self.started:
+                if self.output.size < self.threshold and not self.sealed:
+                    return
+                self.started = bool(self.output.size)
+            count = self.output.read_into(outdata[:, 0])
+            if count:
+                self.submitted += count
+                # A callback hands audio to PortAudio ahead of the DAC. Keep
+                # ATD in playing mode until the final sample has been heard.
+                delay = max(
+                    0, callback_time.outputBufferDacTime - callback_time.currentTime
+                )
+                self._update_played()
+                self.pending.append(
+                    (time.monotonic() + delay + count / self.rate, self.submitted)
+                )
+            if self.started and (
+                status.output_underflow or (count < frames and not self.sealed)
+            ):
+                self.underruns += 1
+                if count < frames:
+                    # Rebuild a cushion after a stall instead of playing
+                    # successive short fragments separated by silence.
+                    self.started = False
+            self.condition.notify_all()
+
+
+def _run_fish(
+    model,
+    vad_model,
+    tts_model,
+    *,
+    ref_audio,
+    ref_text,
+    system_prompt,
+    input_device,
+    output_device,
+    playback_buffer,
+    options,
+):
+    from mlx_audio.lm.generate import wired_limit
+    from mlx_audio.sts.fish_realtime import FishSession, load_components
+    from mlx_audio.utils import load_audio
+
+    unsupported = options.keys() - {
+        "temperature",
+        "top_k",
+        "top_p",
+        "max_tokens",
+        "thinker_bits",
+        "seed",
+        "max_frames",
+        "eager",
+    }
+    if unsupported:
+        raise ValueError(f"Unsupported Fish options: {', '.join(sorted(unsupported))}")
+    limit = options.pop("max_frames", None)
+    if limit is not None and limit < 1:
+        raise ValueError("max_frames must be positive")
+    if not 0 <= playback_buffer <= 0.5:
+        raise ValueError("playback_buffer must be between 0 and 0.5 seconds")
+    if ref_text is not None and ref_audio is None:
+        raise ValueError("--ref-text needs --ref-audio")
+    print("Loading Fish Thinker, ATD and S2 Pro…", file=sys.stderr, flush=True)
+    thinker, atd, tts = load_components(
+        model, vad_model, tts_model, thinker_bits=options.pop("thinker_bits", None)
+    )
+    if ref_audio is not None:
+        reference = str(ref_audio) if isinstance(ref_audio, Path) else ref_audio
+        ref_audio = load_audio(reference, sample_rate=tts.sample_rate)
+    bridge = _FishAudio(tts.sample_rate, playback_buffer)
+    session = FishSession(
+        thinker,
+        atd,
+        tts,
+        bridge,
+        system_prompt=system_prompt,
+        ref_audio=ref_audio,
+        ref_text=ref_text,
+        **options,
+    )
+    mic = {
+        "device": input_device,
+        "channels": 1,
+        "dtype": "float32",
+        "samplerate": 16000,
+    }
+    speaker = {
+        "device": output_device,
+        "channels": 1,
+        "dtype": "float32",
+        "samplerate": tts.sample_rate,
+    }
+    sd.check_input_settings(**mic)
+    sd.check_output_settings(**speaker)
+    with wired_limit(thinker):
+        return _run_fish_streams(session, bridge, mic, speaker, limit)
+
+
+def _run_fish_streams(session, bridge, mic, speaker, limit):
+    frames = 0
+    try:
+        print("Preparing the conversation…", file=sys.stderr, flush=True)
+        session.warmup()
+        with (
+            sd.OutputStream(**speaker, latency="low", callback=bridge.play) as out,
+            sd.InputStream(**mic, latency="low", callback=bridge.capture) as inp,
+        ):
+            print(
+                "Listening. Press Ctrl-C to stop. Use headphones to avoid feedback.",
+                file=sys.stderr,
+                flush=True,
+            )
+            while not bridge.draining or session.playing:
+                if not bridge.draining:
+                    pcm = bridge.take(session.atd.samples_needed)
+                    if pcm is not None:
+                        frames += 1
+                        if frames == limit:
+                            bridge.finish()
+                        session.feed(pcm)
+                        continue
+                if not inp.active or not out.active:
+                    raise RuntimeError("Audio stream stopped unexpectedly")
+                if not session.advance():
+                    with bridge.condition:
+                        bridge.condition.wait(timeout=0.02)
+        return LiveStats(frames=frames, underruns=bridge.underruns)
+    finally:
+        session.close()
+
+
+def _is_fish(model):
+    if isinstance(model, (str, Path)):
+        path = Path(model)
+        if (path / "config.json").is_file():
+            from mlx_audio.utils import load_config
+
+            return load_config(path).get("model_type") == "fish_omni"
+        return "realtime1-mini-thinker" in str(model).lower()
+    return getattr(model, "model_type", None) == "fish_omni"
+
+
 def run_live(
     model="higurashi-ai/Haru-4B",
     *,
     ref_audio=None,
+    ref_text=None,
+    vad_model=None,
+    tts_model=None,
     system_prompt=None,
     input_device=None,
     output_device=None,
-    playback_buffer=0.1,
+    playback_buffer=None,
     session_kwargs=None,
 ):
     """Load a supported live STS model and connect its session to audio devices."""
+    if _is_fish(model):
+        return _run_fish(
+            model,
+            vad_model,
+            tts_model,
+            ref_audio=ref_audio,
+            ref_text=ref_text,
+            system_prompt=system_prompt,
+            input_device=input_device,
+            output_device=output_device,
+            playback_buffer=0.45 if playback_buffer is None else playback_buffer,
+            options=dict(session_kwargs or {}),
+        )
+    if any(option is not None for option in (vad_model, tts_model, ref_text)) or (
+        {"eager", "max_tokens", "thinker_bits"} & (session_kwargs or {}).keys()
+    ):
+        raise ValueError("Select a Fish Realtime1-Mini Thinker to use Fish options")
     from mlx_audio.sts.utils import load_model
 
     if isinstance(model, (str, Path)):
         print(f"Loading {model}…", file=sys.stderr, flush=True)
         model = load_model(model, strict=True)
     if getattr(model, "model_type", None) != "haru":
-        raise ValueError("The live STS CLI currently supports Haru models")
+        raise ValueError(
+            "The live STS CLI supports Haru and Fish Realtime1-Mini Thinker"
+        )
 
     from mlx_audio.sts.models.haru import DuplexConfig
     from mlx_audio.sts.models.haru.audio import load_audio, prepare_reference
@@ -260,7 +504,7 @@ def run_live(
         model.sample_rate,
         input_device=input_device,
         output_device=output_device,
-        playback_buffer=playback_buffer,
+        playback_buffer=0.1 if playback_buffer is None else playback_buffer,
     )
 
 
@@ -280,12 +524,41 @@ def _positive_int(value):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Talk to a live full-duplex STS model (currently Haru)"
+        description="Talk to Haru or Fish Realtime1-Mini with S2 Pro"
     )
     parser.add_argument(
         "--model", default="higurashi-ai/Haru-4B", help="Model ID or local checkpoint"
     )
     parser.add_argument("--ref-audio", help="Reference voice clip")
+    fish = parser.add_argument_group("Fish Realtime1-Mini")
+    fish.add_argument(
+        "--vad-model", help="ATD checkpoint (default: fishaudio/realtime1-mini-atd)"
+    )
+    fish.add_argument(
+        "--tts-model",
+        help="S2 Pro checkpoint (default: mlx-community/fish-audio-s2-pro)",
+    )
+    fish.add_argument("--ref-text", help="Transcript of the S2 Pro reference clip")
+    fish.add_argument(
+        "--thinker-bits",
+        type=int,
+        choices=(4, 8),
+        default=argparse.SUPPRESS,
+        help="Quantize full-precision Thinker weights in memory at startup",
+    )
+    fish.add_argument(
+        "--max-tokens",
+        type=_positive_int,
+        default=argparse.SUPPRESS,
+        help="Thinker token limit per reply",
+    )
+    fish.add_argument(
+        "--no-eager",
+        action="store_false",
+        dest="eager",
+        default=argparse.SUPPRESS,
+        help="Wait for a confirmed end before generating",
+    )
     prompt = parser.add_mutually_exclusive_group()
     prompt.add_argument(
         "--system-prompt",
@@ -302,8 +575,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--playback-buffer",
         type=float,
-        default=0.1,
-        help="Initial playback cushion in seconds (default: 0.1, maximum: 0.5)",
+        help="Initial playback cushion in seconds (Haru: 0.1, Fish: 0.45, maximum: 0.5)",
     )
     generation = parser.add_argument_group("Session options")
     generation.add_argument(
@@ -313,7 +585,7 @@ def parse_args(argv=None):
         "--max-frames",
         type=int,
         default=argparse.SUPPRESS,
-        help="Stop after this many output frames (default: 27000, one hour)",
+        help="Limit Haru output frames or Fish 320 ms input packets",
     )
     generation.add_argument(
         "--steps",
@@ -346,6 +618,9 @@ def main(argv=None):
         for name in (
             "speak_first",
             "max_frames",
+            "max_tokens",
+            "thinker_bits",
+            "eager",
             "temperature",
             "top_k",
             "top_p",

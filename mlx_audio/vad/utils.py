@@ -5,7 +5,13 @@ import mlx.nn as nn
 
 from mlx_audio.utils import base_load_model
 
-MODEL_REMAPPING = {"silero": "silero_vad", "silero-vad": "silero_vad", "fsmn": "fsmn"}
+MODEL_REMAPPING = {
+    "silero": "silero_vad",
+    "silero-vad": "silero_vad",
+    "fsmn": "fsmn",
+    "fish_atd": "fish_atd",
+    "realtime1-mini-atd": "fish_atd",
+}
 
 
 def load_model(
