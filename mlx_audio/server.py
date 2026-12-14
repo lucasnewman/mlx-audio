@@ -178,8 +178,8 @@ class SpeechRequest(BaseModel):
     gender: str | None = "male"
     pitch: float | None = 1.0
     lang_code: str | None = None
-    ref_audio: str | None = None
-    ref_text: str | None = None
+    ref_audio: str | list[str] | None = None
+    ref_text: str | list[str] | None = None
     temperature: float | None = 0.7
     top_p: float | None = 0.95
     top_k: int | None = 40
