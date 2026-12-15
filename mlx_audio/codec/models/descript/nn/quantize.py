@@ -8,8 +8,9 @@ from .layers import WNConv1d
 
 
 def normalize(input, p=2.0, dim=1, eps=1e-12):
-    norm = mx.power(mx.sum(mx.power(mx.abs(input), p), axis=dim, keepdims=True), 1 / p)
-    return input / mx.maximum(norm, eps)
+    x = input.astype(mx.float32)
+    norm = mx.power(mx.sum(mx.power(mx.abs(x), p), axis=dim, keepdims=True), 1 / p)
+    return (x / mx.maximum(norm, eps)).astype(input.dtype)
 
 
 class VectorQuantize(nn.Module):

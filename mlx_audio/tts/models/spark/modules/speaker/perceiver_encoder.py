@@ -130,14 +130,11 @@ class RMSNorm(nn.Module):
         self.gamma = mx.ones((dim,)) if scale else None
 
     def __call__(self, x, cond=None):
-        def normalize(input, p=2.0, dim=1, eps=1e-12):
-            norm = mx.power(
-                mx.sum(mx.power(mx.abs(input), p), axis=dim, keepdims=True), 1 / p
-            )
-            return input / mx.maximum(norm, eps)
-
-        gamma = default(self.gamma, 1)
-        out = normalize(x, dim=-1) * self.scale * gamma
+        x_f32 = x.astype(mx.float32)
+        norm = mx.sqrt(mx.sum(x_f32 * x_f32, axis=-1, keepdims=True))
+        out = (x_f32 / mx.maximum(norm, 1e-12)).astype(x.dtype) * self.scale
+        if self.gamma is not None:
+            out = out * self.gamma.astype(x.dtype)
 
         if not self.cond:
             return out
