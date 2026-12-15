@@ -114,7 +114,8 @@ class WNConvTranspose1d(nn.Module):
             self.stride,
             self.padding,
             self.dilation,
-            self.groups,
+            output_padding=self.output_padding,
+            groups=self.groups,
         )
         if self.bias is not None:
             y = y + self.bias
@@ -259,8 +260,8 @@ class NoiseBlock(nn.Module):
         self.linear = WNConv1d(dim, dim, kernel_size=1, bias=False)
 
     def __call__(self, x):
-        B, C, T = x.shape
-        noise = mx.random.normal((B, 1, T))
+        B, T, C = x.shape
+        noise = mx.random.normal((B, T, 1))
         h = self.linear(x)
         n = noise * h
         x = x + n

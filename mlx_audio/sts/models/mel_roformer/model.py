@@ -504,12 +504,6 @@ def istft(
     # Reconstruct complex spectrum and split per-(batch, channel) pair.
     complex_spectra = real + 1j * imag  # [B, C, freq_bins, frames]
 
-    # Note on dsp.istft args: pass ``length=None`` (not the target length)
-    # because that branch correctly strips the center-pad; passing the target
-    # length skips center-pad removal and shifts the reconstruction by
-    # ``win_length // 2``. We trim to ``length`` ourselves below. Use
-    # ``normalized=True`` for COLA-style ``window**2`` normalization, matching
-    # PyTorch's ``torch.istft`` default.
     waveforms = []
     for b in range(B):
         for c in range(C):
@@ -519,19 +513,10 @@ def istft(
                 win_length=n_fft,
                 window=window,
                 center=True,
-                length=None,
+                length=length,
                 normalized=True,
             )
-            # dsp.istft's center-strip can leave the output a few samples
-            # short of ``length`` when the chunk size isn't an integer
-            # multiple of hop_length (e.g. ZFTurbo's 352800-sample chunks at
-            # hop=512). Pad to length with zeros — those tail samples lived
-            # in the center-pad region originally and aren't load-bearing.
-            if recon.shape[0] < length:
-                recon = mx.concatenate(
-                    [recon, mx.zeros((length - recon.shape[0],), dtype=recon.dtype)]
-                )
-            waveforms.append(recon[:length])
+            waveforms.append(recon)
 
     out = mx.stack(waveforms, axis=0).reshape(B, C, length)
     return out

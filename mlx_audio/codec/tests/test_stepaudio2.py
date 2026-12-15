@@ -1,8 +1,11 @@
 import unittest
+from pathlib import Path
+from unittest.mock import Mock
 
 import mlx.core as mx
+import numpy as np
 
-from mlx_audio.codec.models.stepaudio2 import DiT
+from mlx_audio.codec.models.stepaudio2 import DiT, StepAudio2Token2Wav
 
 
 class TestStepAudio2Codec(unittest.TestCase):
@@ -24,6 +27,47 @@ class TestStepAudio2Codec(unittest.TestCase):
         mask = mx.ones((1, 1, 3), dtype=mx.bool_)
         out = model(x, mask, mu, t, spks, cond)
         self.assertEqual(out.shape, (1, 2, 3))
+
+
+class TestToken2WavPromptCache(unittest.TestCase):
+    def setUp(self):
+        self.model = StepAudio2Token2Wav(flow=Mock(), hift=Mock())
+        self.model.prepare_prompt = Mock(
+            side_effect=lambda wav, **kw: {"wav": wav, **kw}
+        )
+        self.model.decode = lambda tokens, prompt, **kw: prompt
+
+    def test_same_path_reuses_prompt(self):
+        alice = self.model([1], "alice.wav")
+        self.assertIs(self.model([2], "alice.wav"), alice)
+        self.assertIs(self.model([3], Path("alice.wav")), alice)
+        self.model.prepare_prompt.assert_called_once()
+
+    def test_different_path_rebuilds_prompt(self):
+        self.model([1], "alice.wav")
+        bob = self.model([2], "bob.wav")
+        self.assertEqual(bob["wav"], "bob.wav")
+        self.assertEqual(self.model.prepare_prompt.call_count, 2)
+
+    def test_overrides_bypass_cache(self):
+        alice = self.model([1], "alice.wav")
+        for name in ("speaker_embedding", "prompt_tokens"):
+            with self.subTest(name=name):
+                value = mx.array([1])
+                prompt = self.model([2], "alice.wav", **{name: value})
+                self.assertIs(prompt[name], value)
+                self.assertIs(self.model([3], "alice.wav"), alice)
+
+    def test_waveforms_bypass_cache(self):
+        for wav in (mx.zeros(4), np.zeros(4, dtype=np.float32)):
+            with self.subTest(waveform=type(wav)):
+                self.assertIsNot(self.model([1], wav), self.model([2], wav))
+
+    def test_use_cache_false_refreshes_prompt(self):
+        alice = self.model([1], "alice.wav")
+        refreshed = self.model([2], "alice.wav", use_cache=False)
+        self.assertIsNot(refreshed, alice)
+        self.assertIs(self.model([3], "alice.wav"), refreshed)
 
 
 class TestCAMPPlusPooling(unittest.TestCase):

@@ -33,7 +33,7 @@ class StepAudio2Token2Wav(nn.Module):
         self.hift = hift or StepAudio2HiFTGenerator()
         self.speech_tokenizer = speech_tokenizer
         self.speaker_encoder = speaker_encoder
-        self._prompt_cache: Optional[Dict[str, mx.array]] = None
+        self._prompt_cache: Optional[tuple[str, Dict[str, mx.array]]] = None
 
     @classmethod
     def from_pretrained(
@@ -156,7 +156,7 @@ class StepAudio2Token2Wav(nn.Module):
     def __call__(
         self,
         generated_speech_tokens: mx.array | list[int],
-        prompt_wav: str | mx.array,
+        prompt_wav: str | Path | mx.array | np.ndarray,
         *,
         prompt_tokens: Optional[mx.array] = None,
         speaker_embedding: Optional[mx.array] = None,
@@ -165,17 +165,28 @@ class StepAudio2Token2Wav(nn.Module):
     ) -> mx.array:
         if not isinstance(generated_speech_tokens, mx.array):
             generated_speech_tokens = mx.array(generated_speech_tokens, dtype=mx.int32)
-        if not use_cache or self._prompt_cache is None:
-            self._prompt_cache = self.prepare_prompt(
+        if isinstance(prompt_wav, Path):
+            prompt_wav = str(prompt_wav)
+        elif isinstance(prompt_wav, np.ndarray):
+            prompt_wav = mx.array(prompt_wav)
+
+        cacheable = (
+            isinstance(prompt_wav, str)
+            and prompt_tokens is None
+            and speaker_embedding is None
+        )
+        cached = self._prompt_cache
+        if use_cache and cacheable and cached is not None and cached[0] == prompt_wav:
+            prompt = cached[1]
+        else:
+            prompt = self.prepare_prompt(
                 prompt_wav,
                 prompt_tokens=prompt_tokens,
                 speaker_embedding=speaker_embedding,
             )
-        return self.decode(
-            generated_speech_tokens,
-            self._prompt_cache,
-            n_timesteps=n_timesteps,
-        )
+            if cacheable:
+                self._prompt_cache = (prompt_wav, prompt)
+        return self.decode(generated_speech_tokens, prompt, n_timesteps=n_timesteps)
 
     def to_wav_bytes(self, wav: mx.array) -> bytes:
         wav_np = np.asarray(wav, dtype=np.float32)
