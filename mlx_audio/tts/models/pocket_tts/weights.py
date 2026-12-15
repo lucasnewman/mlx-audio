@@ -55,7 +55,7 @@ def map_weights(model, weights):
             "flow_lm.condition_provider.conditioners.transcript_in_segment.",
             "flow_lm.conditioner.",
         )
-        for name in ("num_speakers", "duration_delta"):
+        for name in ("num_speakers", "duration_delta", "voice_name"):
             key = key.replace(
                 f"flow_lm.condition_provider.conditioners.{name}.",
                 f"flow_lm.{name}.",

@@ -1,6 +1,6 @@
 import logging
 import math
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -15,7 +15,7 @@ class TokenizedText(NamedTuple):
     tokens: mx.array
 
 
-class SpeakerCountConditioner(nn.Module):
+class CategoricalConditioner(nn.Module):
     def __init__(self, n_bins: int, dim: int, output_dim: int):
         super().__init__()
         self.embed = nn.Embedding(n_bins + 1, dim)
@@ -23,6 +23,46 @@ class SpeakerCountConditioner(nn.Module):
 
     def __call__(self, tokens: mx.array) -> mx.array:
         return self.output_proj(self.embed(tokens))
+
+
+class VoiceNameConditioner(CategoricalConditioner):
+    # Gradium's 4.5M model card names the voices by catalog ID. The config
+    # appends an embedding revision and defines the actual row order.
+    _NAMES: ClassVar[dict[str, str]] = {
+        "4rdlkbxRv4m3UQTW": "Tilly",
+        "CF0NgaMwHMMrHZn0": "Reuben",
+        "6MFfc37kq0sBjBjy": "Sterling",
+        "_6Aslh2DxfmnRLmP": "Russell",
+        "dME3IWyZBvmh1n1q": "Toby",
+        "4SZHfMpw-p46Ywgs": "Harper",
+        "Bla6SbVMczYnOhfK": "Marlowe",
+        "D6COLz20Hw7uh3UK": "Brooklyn",
+        "GgfEkEJtxZR7gnpy": "Freya",
+    }
+
+    def __init__(self, lut: dict, output_dim: int):
+        super().__init__(lut["n_bins"], lut["dim"], output_dim)
+        values = lut.get("possible_values")
+        if not values or len(values) > lut["n_bins"]:
+            raise ValueError("Invalid voice_name lookup table.")
+        default = lut.get("default_value")
+        self.names = []
+        self._indices = {"default": values.index(default) if default in values else 0}
+        for index, value in enumerate(values):
+            voice_id = value.split(".", 1)[0]
+            name = self._NAMES.get(voice_id, value)
+            self.names.append(name)
+            for key in (value, voice_id, name):
+                self._indices[key.lower()] = index
+
+    def for_voice(self, voice: str | None) -> mx.array:
+        if voice is None:
+            voice = "default"
+        if not isinstance(voice, str) or voice.lower() not in self._indices:
+            raise ValueError(
+                f"Choose one of the built-in voices: {', '.join(self.names)}"
+            )
+        return self(mx.array([self._indices[voice.lower()]], dtype=mx.int32))
 
 
 class ContinuousConditioner(nn.Module):

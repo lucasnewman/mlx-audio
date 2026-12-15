@@ -1,24 +1,35 @@
 # Phonon
 
-Phonon generates 24 kHz speech on Apple Silicon and supports streaming audio generation.
+[Gradium's Phonon models](https://huggingface.co/collections/gradium/phonon) generate 24 kHz speech on Apple Silicon and support streaming audio generation.
 
 ## Supported Models
 
 | Model | Parameters | Languages |
 |---|---|---|
+| [gradium/phonon-4.5m-en-9voices](https://huggingface.co/gradium/phonon-4.5m-en-9voices) | 4.5M | English, nine built-in voices |
+| [gradium/phonon-6.8m-en](https://huggingface.co/gradium/phonon-6.8m-en) | 6.8M | English |
+| [gradium/phonon-13.3m-en](https://huggingface.co/gradium/phonon-13.3m-en) | 13.3M | English |
 | [gradium/phonon-31m-en](https://huggingface.co/gradium/phonon-31m-en) | 31M | English |
 | [gradium/phonon-40m-en](https://huggingface.co/gradium/phonon-40m-en) | 40M | English |
 | [gradium/phonon-40m-fr](https://huggingface.co/gradium/phonon-40m-fr) | 40M | French |
 | [gradium/phonon-40m-de](https://huggingface.co/gradium/phonon-40m-de) | 40M | German |
 | [gradium/phonon-40m-es](https://huggingface.co/gradium/phonon-40m-es) | 40M | Spanish |
 | [gradium/phonon-40m-pt](https://huggingface.co/gradium/phonon-40m-pt) | 40M | Portuguese |
+| [gradium/phonon-40m-ar](https://huggingface.co/gradium/phonon-40m-ar) | 40M | Arabic |
+| [gradium/phonon-40m-nl](https://huggingface.co/gradium/phonon-40m-nl) | 40M | Dutch |
+| [gradium/phonon-40m-fi](https://huggingface.co/gradium/phonon-40m-fi) | 40M | Finnish |
+| [gradium/phonon-40m-hi](https://huggingface.co/gradium/phonon-40m-hi) | 40M | Hindi |
+| [gradium/phonon-40m-it](https://huggingface.co/gradium/phonon-40m-it) | 40M | Italian |
+| [gradium/phonon-40m-ja](https://huggingface.co/gradium/phonon-40m-ja) | 40M | Japanese |
+| [gradium/phonon-40m-ko](https://huggingface.co/gradium/phonon-40m-ko) | 40M | Korean |
+| [gradium/phonon-40m-no](https://huggingface.co/gradium/phonon-40m-no) | 40M | Norwegian |
+| [gradium/phonon-40m-pl](https://huggingface.co/gradium/phonon-40m-pl) | 40M | Polish |
+| [gradium/phonon-40m-sv](https://huggingface.co/gradium/phonon-40m-sv) | 40M | Swedish |
 | [gradium/phonon-40m-multilingual](https://huggingface.co/gradium/phonon-40m-multilingual) | 40M | English, French, German, Spanish, Portuguese |
-
-For the 40M models, accept their access terms on Hugging Face and sign in before loading.
 
 ## Usage
 
-Python API:
+### Python
 
 ```python
 import numpy as np
@@ -26,7 +37,7 @@ import numpy as np
 from mlx_audio.audio_io import write
 from mlx_audio.tts.utils import load
 
-model = load("gradium/phonon-31m-en")
+model = load("gradium/phonon-6.8m-en")
 
 result = next(model.generate(
     text="Hello, this is Phonon running on Apple Silicon.",
@@ -34,11 +45,12 @@ result = next(model.generate(
 write("phonon.wav", np.array(result.audio), result.sample_rate)
 ```
 
-CLI:
+### Command line
 
 ```bash
 python -m mlx_audio.tts.generate \
-  --model gradium/phonon-31m-en \
+  --model gradium/phonon-4.5m-en-9voices \
+  --voice Harper \
   --text "Hello, this is Phonon running on Apple Silicon." \
   --play
 ```
@@ -48,6 +60,22 @@ to `model.generate()` to receive audio chunks in Python.
 
 ## Voices
 
-The official Gradium repositories include a default voice, selected when `voice`
-is omitted or set to `"default"`. To use another voice embedding, pass its local
-`.safetensors` path or an `hf://` URL as `voice`.
+Omit `voice` or pass `"default"` for the checkpoint's default voice.
+
+**4.5M** speaks only its nine built-in voices. Choose Tilly (default), Reuben,
+Sterling, Russell, Toby, Harper, Marlowe, Brooklyn or Freya with
+`model.generate(text="Hello there.", voice="Harper")` or `--voice Harper`.
+Names are case-insensitive. The [model card](https://huggingface.co/gradium/phonon-4.5m-en-9voices#voices)
+also lists the accepted `voice_name` IDs.
+
+**6.8M, 13M, 31M and 40M** accept a Phonon voice embedding from the
+[Gradium catalog](https://huggingface.co/gradium/phonon-voices) or a custom
+embedding exported from Gradium Studio. Pass the local `.safetensors` path
+or an `hf://` URL as `voice`. For example, to use Easton's voice in Python,
+pass `voice="hf://gradium/phonon-voices/voices/LMDIYE0Oa377Qh6Z.safetensors"`.
+
+## Reference
+
+[Gradium's Phonon runtime](https://github.com/gradium-ai/xn-ptts) is available
+under [MIT](https://github.com/gradium-ai/xn-ptts/blob/main/LICENSE-MIT) or
+[Apache 2.0](https://github.com/gradium-ai/xn-ptts/blob/main/LICENSE-APACHE).
