@@ -345,8 +345,10 @@ class Model(nn.Module):
             raise RuntimeError("Tokenizer not initialized. Call post_load_hook first.")
 
         start_time = time.time()
+        wav = self._load_audio(audio)
+        duration = len(wav) / self.sample_rate
         input_ids, inputs_embeds, prompt_tokens = self.get_input_embeddings(
-            audio, prompt, verbose
+            wav, prompt, verbose
         )
         prefill_time = time.time() - start_time
 
@@ -384,7 +386,7 @@ class Model(nn.Module):
 
         return STTOutput(
             text=text,
-            segments=[{"start": 0.0, "end": elapsed, "text": text}],
+            segments=[{"start": 0.0, "end": duration, "text": text}],
             prompt_tokens=prompt_tokens,
             generation_tokens=gen_tokens,
             total_tokens=prompt_tokens + gen_tokens,

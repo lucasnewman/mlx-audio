@@ -17,7 +17,18 @@ from mlx_audio.stt.utils import load_model, wired_limit
 
 def parse_args(argv: Optional[List[str]] = None):
     parser = argparse.ArgumentParser(
-        description="Generate transcriptions from audio files"
+        description="Generate transcriptions from audio files",
+        argument_default=argparse.SUPPRESS,
+    )
+    parser.set_defaults(
+        _cli_defaults={
+            "max_tokens": 8192,
+            "language": "en",
+            "chunk_duration": 30.0,
+            "frame_threshold": 25,
+            "prefill_step_size": 2048,
+            "stream": False,
+        }
     )
     parser.add_argument(
         "--model",
@@ -38,11 +49,12 @@ def parse_args(argv: Optional[List[str]] = None):
         choices=["txt", "srt", "vtt", "json"],
         help="Output format (txt, srt, vtt, or json)",
     )
-    parser.add_argument("--verbose", action="store_true", help="Verbose output")
+    parser.add_argument(
+        "--verbose", action="store_true", default=False, help="Verbose output"
+    )
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=8192,
         help="Maximum number of new tokens to generate",
     )
     parser.add_argument(
@@ -59,19 +71,16 @@ def parse_args(argv: Optional[List[str]] = None):
     parser.add_argument(
         "--language",
         type=str,
-        default="en",
         help="Language code (e.g. en, es, fr, de, etc.)",
     )
     parser.add_argument(
         "--chunk-duration",
         type=float,
-        default=30.0,
         help="Chunk duration in seconds (default: 30.0)",
     )
     parser.add_argument(
         "--frame-threshold",
         type=int,
-        default=25,
         help="Frame threshold (default: 25)",
     )
     parser.add_argument(
@@ -88,7 +97,6 @@ def parse_args(argv: Optional[List[str]] = None):
     parser.add_argument(
         "--prefill-step-size",
         type=int,
-        default=2048,
         help="Prefill step size (default: 2048)",
     )
     parser.add_argument(
@@ -291,7 +299,9 @@ def generate_transcription(
     return segments
 
 
-def _transcribe(model, audio, output_path, format, verbose, text, **kwargs):
+def _transcribe(
+    model, audio, output_path, format, verbose, text, _cli_defaults=None, **kwargs
+):
     if model is None:
         raise ValueError("Model path or model instance must be provided.")
 
@@ -316,8 +326,20 @@ def _transcribe(model, audio, output_path, format, verbose, text, **kwargs):
     if text:
         kwargs["text"] = text
 
-    signature = inspect.signature(model.generate)
-    kwargs = {k: v for k, v in kwargs.items() if k in signature.parameters}
+    parameters = inspect.signature(model.generate).parameters
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+    )
+    for key, value in (_cli_defaults or {}).items():
+        if key in parameters:
+            kwargs.setdefault(key, value)
+    if verbose or "verbose" in parameters:
+        kwargs.setdefault("verbose", verbose)
+    kwargs = {
+        k: v
+        for k, v in kwargs.items()
+        if k in parameters or (accepts_kwargs and v is not None)
+    }
 
     if kwargs.get("stream", False):
         all_segments = []
@@ -327,7 +349,7 @@ def _transcribe(model, audio, output_path, format, verbose, text, **kwargs):
         language = "en"
         prompt_tokens = 0
         generation_tokens = 0
-        for result in model.generate(audio, verbose=verbose, **kwargs):
+        for result in model.generate(audio, **kwargs):
             # Accumulate text (handles both incremental and cumulative streaming)
             accumulated_text += result.text
             pending_text += result.text
@@ -384,9 +406,9 @@ def _transcribe(model, audio, output_path, format, verbose, text, **kwargs):
             ),
         )
     else:
-        segments = model.generate(
-            audio, verbose=verbose, generation_stream=generation_stream, **kwargs
-        )
+        if "generation_stream" in parameters:
+            kwargs.setdefault("generation_stream", generation_stream)
+        segments = model.generate(audio, **kwargs)
 
     if verbose:
         if hasattr(segments, "text"):

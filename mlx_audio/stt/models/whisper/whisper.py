@@ -33,6 +33,11 @@ from .timing import add_word_timestamps
 from .tokenizer import LANGUAGES, TO_LANGUAGE_CODE
 
 _DECODING_OPTION_NAMES = frozenset(field.name for field in fields(DecodingOptions))
+_FALLBACK_PROCESSOR_REPOS = {
+    51864: "openai/whisper-tiny.en",
+    51865: "openai/whisper-tiny",
+    51866: "openai/whisper-large-v3",
+}
 
 
 def _filter_decode_options(decode_options):
@@ -802,8 +807,13 @@ class Model(nn.Module):
         try:
             from transformers import WhisperProcessor
 
-            processor = WhisperProcessor.from_pretrained(str(model_path))
-            model._processor = processor
+            try:
+                model._processor = WhisperProcessor.from_pretrained(str(model_path))
+            except Exception:
+                repo = _FALLBACK_PROCESSOR_REPOS.get(model.dims.n_vocab)
+                if repo is None:
+                    raise
+                model._processor = WhisperProcessor.from_pretrained(repo)
         except Exception as e:
             model._processor = None
             warnings.warn(f"Could not load WhisperProcessor: {e}.")
@@ -1132,6 +1142,7 @@ class Model(nn.Module):
         ) as pbar:
             last_speech_timestamp = 0.0
             for seek_clip_start, seek_clip_end in seek_clips:
+                seek = max(seek, seek_clip_start)
                 while seek < seek_clip_end:
                     time_offset = float(seek * HOP_LENGTH / SAMPLE_RATE)
                     window_end_time = float(

@@ -1,6 +1,7 @@
 import unittest
 
 import mlx.core as mx
+from mlx.utils import tree_flatten
 
 from mlx_audio.stt.models.moonshine.config import ModelConfig
 from mlx_audio.stt.models.moonshine.moonshine import (
@@ -208,6 +209,20 @@ class TestModelSanitize(unittest.TestCase):
         weights = {"model.encoder.conv1.weight": mx.zeros((32, 1, 127))}
         sanitized = self.model.sanitize(weights)
         self.assertEqual(sanitized["encoder.conv1.weight"].shape, (32, 127, 1))
+
+    def test_sanitize_round_trip(self):
+        native = dict(tree_flatten(self.model.parameters()))
+        weights = {
+            f"model.{key}": value.swapaxes(1, 2) if value.ndim == 3 else value
+            for key, value in native.items()
+        }
+        for _ in range(2):
+            model = Model(self.config)
+            sanitized = model.sanitize(weights)
+            model.load_weights(list(sanitized.items()), strict=True)
+            weights = dict(tree_flatten(model.parameters()))
+            for key, value in native.items():
+                self.assertTrue(mx.array_equal(weights[key], value).item(), key)
 
     def test_tied_weights_skip_proj(self):
         config = _small_config()

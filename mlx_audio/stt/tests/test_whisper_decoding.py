@@ -258,3 +258,48 @@ def test_timestamp_rules_track_each_batch_row_after_prefix(monkeypatch):
         [0, 1, 2, 3, 5, 10, 11],
         [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11],
     ]
+
+
+def test_clip_timestamps_skip_the_gap_between_clips(monkeypatch):
+    from mlx_audio.stt.models.whisper.decoding import DecodingResult
+    from mlx_audio.stt.models.whisper.whisper import Model, ModelDimensions
+
+    dims = ModelDimensions(
+        n_mels=80,
+        n_audio_ctx=1500,
+        n_audio_state=4,
+        n_audio_head=1,
+        n_audio_layer=1,
+        n_vocab=120,
+        n_text_ctx=8,
+        n_text_state=4,
+        n_text_head=1,
+        n_text_layer=1,
+    )
+    tokenizer = SimpleNamespace(
+        eot=99, timestamp_begin=100, decode=lambda tokens: "".join(map(str, tokens))
+    )
+
+    def decode(self, mel, options):
+        return DecodingResult(
+            audio_features=None,
+            language="en",
+            tokens=[5],
+            avg_logprob=0.0,
+            no_speech_prob=0.0,
+            temperature=0.0,
+            compression_ratio=1.0,
+        )
+
+    monkeypatch.setattr(
+        Model, "_prepare_audio", lambda self, audio: (mx.zeros((2000, 80)), 2000)
+    )
+    monkeypatch.setattr(Model, "get_tokenizer", lambda self, **_: tokenizer)
+    monkeypatch.setattr(Model, "decode", decode)
+
+    result = Model(dims).generate(None, language="en", clip_timestamps="0,5,10,15")
+
+    assert [(s["start"], s["end"]) for s in result.segments] == [
+        (0.0, 5.0),
+        (10.0, 15.0),
+    ]

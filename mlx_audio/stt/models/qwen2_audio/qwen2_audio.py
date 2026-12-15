@@ -13,6 +13,7 @@ from mlx_audio.lm.models.cache import KVCache
 from mlx_audio.lm.models.qwen2 import Model as Qwen2LM
 from mlx_audio.lm.models.qwen2 import ModelArgs as Qwen2ModelArgs
 from mlx_audio.stt.models.base import STTOutput
+from mlx_audio.stt.utils import SAMPLE_RATE
 
 from .config import EncoderConfig, ModelConfig
 
@@ -180,7 +181,6 @@ class Model(nn.Module):
         n_mels = self.config.audio_config.num_mel_bins  # 128
         n_fft = 400
         hop_length = 160
-        sample_rate = 16000
         max_source_positions = self.config.audio_config.max_source_positions  # 1500
         n_freqs = n_fft // 2 + 1  # 201
 
@@ -192,11 +192,11 @@ class Model(nn.Module):
         self._mel_window = np.hanning(n_fft + 1)[:-1].astype(np.float32)
 
         # Mel filterbank (n_mels, n_freqs) — vectorized, no inner Python loops
-        fmax = sample_rate / 2.0
+        fmax = SAMPLE_RATE / 2.0
         mel_max = 2595.0 * np.log10(1.0 + fmax / 700.0)
         mel_points = np.linspace(0.0, mel_max, n_mels + 2)
         hz_points = 700.0 * (10.0 ** (mel_points / 2595.0) - 1.0)
-        bin_points = np.floor((n_fft + 1) * hz_points / sample_rate).astype(int)
+        bin_points = np.floor((n_fft + 1) * hz_points / SAMPLE_RATE).astype(int)
 
         f = np.arange(n_freqs, dtype=np.float32)
         filterbank = np.zeros((n_mels, n_freqs), dtype=np.float32)
@@ -481,8 +481,10 @@ class Model(nn.Module):
         from mlx_audio.lm.sample_utils import make_logits_processors, make_sampler
 
         start_time = time.time()
+        audio_list = self._load_audio(audio)
+        duration = sum(max(wav.shape) for wav in audio_list if wav.size) / SAMPLE_RATE
         prompt_ids, inputs_embeds, prompt_tokens = self.get_input_embeddings(
-            audio, prompt, verbose
+            audio_list, prompt, verbose
         )
         prefill_time = time.time() - start_time
 
@@ -514,7 +516,7 @@ class Model(nn.Module):
         gen_time = time.time() - gen_start
         gen_tokens = len(tokens)
 
-        segments = [{"start": 0.0, "end": elapsed, "text": text}]
+        segments = [{"start": 0.0, "end": duration, "text": text}]
 
         return STTOutput(
             text=text,

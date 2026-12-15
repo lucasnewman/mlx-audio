@@ -7,6 +7,7 @@ from typing import Dict, List, Optional, Tuple, Union
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_flatten
 
 from mlx_audio.stt.models.base import STTOutput
 from mlx_audio.stt.utils import load_audio
@@ -551,15 +552,16 @@ class SenseVoiceSmall(nn.Module):
             ],
         )
 
-    @staticmethod
-    def sanitize(weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
+    def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
+        expected = {k: v.shape for k, v in tree_flatten(self.parameters())}
         new_weights = {}
         for k, v in weights.items():
-            new_key = k
-            new_key = new_key.replace("ctc.ctc_lo.", "ctc_lo.")
-
-            if "fsmn_block.weight" in new_key and v.ndim == 3:
-                v = v.transpose(0, 2, 1)
+            new_key = k.replace("ctc.ctc_lo.", "ctc_lo.")
+            shape = expected.get(new_key)
+            if v.ndim == 3 and v.shape != shape:
+                transposed = v.swapaxes(1, 2)
+                if transposed.shape == shape:
+                    v = transposed
 
             new_weights[new_key] = v
         return new_weights

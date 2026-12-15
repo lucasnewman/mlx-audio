@@ -46,7 +46,7 @@ class Model(nn.Module):
 
     def _tokens_to_text(self, tokens: List[int]) -> str:
         if self._processor is not None:
-            return self._processor.decode(tokens)
+            return self._processor.decode(tokens, group_tokens=False)
         if self._vocab is None:
             return " ".join(str(t) for t in tokens)
         return "".join(self._vocab.get(t, "") for t in tokens).replace("|", " ")

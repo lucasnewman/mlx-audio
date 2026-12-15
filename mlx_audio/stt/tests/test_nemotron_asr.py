@@ -20,6 +20,7 @@ from mlx_audio.stt.models.nemotron_asr import (
     Model,
     ModelConfig,
     StreamingLogMelSpectrogram,
+    streaming,
 )
 from mlx_audio.stt.models.nemotron_asr import tokenizer as tok
 from mlx_audio.stt.models.nemotron_asr.audio import (
@@ -282,6 +283,71 @@ def test_stream_matches_offline():
     offline = model.generate(audio, language="auto")
     streamed = list(model.stream_generate(audio, language="auto"))[-1]
     assert streamed.text == offline.text
+
+
+def _forbid_streaming(monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError("streaming encoder used for a short clip")
+
+    monkeypatch.setattr(streaming, "stream_encode", fail)
+    monkeypatch.setattr(streaming, "stream_encode_chunks", fail)
+
+
+def _record_streaming(monkeypatch):
+    calls = []
+
+    def record(name):
+        def stub(*args, **kwargs):
+            calls.append(name)
+            return iter([])
+
+        return stub
+
+    monkeypatch.setattr(streaming, "stream_encode", record("stream_encode"))
+    monkeypatch.setattr(
+        streaming, "stream_encode_chunks", record("stream_encode_chunks")
+    )
+    return calls
+
+
+def test_short_clip_decodes_in_one_encoder_pass(monkeypatch):
+    model = _build_tiny()
+    sr = model.preprocessor_config.sample_rate
+    audio = mx.array((np.random.randn(int(2.5 * sr)) * 0.1).astype(np.float32))
+    _forbid_streaming(monkeypatch)
+    model.decode(log_mel_spectrogram(audio, model.preprocessor_config))
+    model.generate(audio)
+    model.generate(mx.zeros((int(model.OFFLINE_MAX_SECONDS * sr),)))
+
+
+def test_one_shot_decode_matches_stream_encode():
+    model = _build_tiny()
+    sr = model.preprocessor_config.sample_rate
+    audio = mx.array((np.random.randn(int(7.3 * sr)) * 0.1).astype(np.float32))
+    mel = log_mel_spectrogram(audio, model.preprocessor_config)
+
+    encoded, lengths = model.encoder(mel, att_context_size=[56, 13])
+    one_shot = model.apply_prompt(encoded[:, : int(lengths[0])], "auto")
+    streamed = mx.concatenate(list(streaming.stream_encode(model, mel, "auto")), axis=1)
+    assert one_shot.shape == streamed.shape
+    np.testing.assert_allclose(np.array(one_shot), np.array(streamed), atol=1e-5)
+
+    expected = list(model._decode_prompted_chunks([streamed]))[-1]
+    actual = model.decode(mel, language="auto")
+    assert [t.id for s in actual.sentences for t in s.tokens] == [
+        t.id for s in expected.sentences for t in s.tokens
+    ]
+
+
+def test_long_clip_falls_back_to_stream_encode(monkeypatch):
+    model = _build_tiny()
+    args = model.preprocessor_config
+    samples = int(model.OFFLINE_MAX_SECONDS * args.sample_rate) + args.hop_length
+    calls = _record_streaming(monkeypatch)
+    mel = mx.zeros((1, samples // args.hop_length + 1, args.features))
+    assert model.decode(mel).text == ""
+    assert model.generate(mx.zeros((samples,))).text == ""
+    assert calls == ["stream_encode", "stream_encode_chunks"]
 
 
 def test_tokenizer_decode_and_lang_tags():
