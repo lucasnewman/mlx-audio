@@ -8,6 +8,7 @@ import dataclasses
 import glob
 import importlib
 import importlib.util
+import io
 import json
 import keyword
 import logging
@@ -731,7 +732,7 @@ def trim_silence(
 
 
 def load_audio(
-    audio: Union[str, mx.array],
+    audio: Union[str, io.BytesIO, mx.array],
     sample_rate: int = 24000,
     length: Optional[int] = None,
     volume_normalize: bool = False,
@@ -739,11 +740,11 @@ def load_audio(
     duration: Optional[float] = None,
     resampling_method: Literal["default", "sinc_interp_hann"] = "default",
 ) -> mx.array:
-    """Load audio from file path or return mx.array as-is.
+    """Load audio from a path or byte stream, or return mx.array as-is.
 
     Args:
         audio: Audio input - can be:
-            - str: Path to audio file (will be loaded and resampled to sample_rate)
+            - str or io.BytesIO: Audio file path or encoded audio in memory
             - mx.array: MLX array (returned as-is)
         sample_rate: Target sample rate (default 24000)
         length: Target length in samples (pad or truncate if specified)
@@ -761,13 +762,13 @@ def load_audio(
 
     Raises:
         FileNotFoundError: If audio file path does not exist
-        TypeError: If audio is not str or mx.array
+        TypeError: If audio is not str, io.BytesIO or mx.array
     """
     if isinstance(audio, mx.array):
         return audio
 
-    if not isinstance(audio, str):
-        raise TypeError(f"audio must be str or mx.array, got {type(audio)}")
+    if not isinstance(audio, (str, io.BytesIO)):
+        raise TypeError(f"audio must be str, io.BytesIO or mx.array, got {type(audio)}")
 
     import os
 
@@ -775,7 +776,7 @@ def load_audio(
 
     from mlx_audio.audio_io import read as audio_read
 
-    if not os.path.exists(audio):
+    if isinstance(audio, str) and not os.path.exists(audio):
         raise FileNotFoundError(f"Audio file not found: {audio}")
 
     if resampling_method == "sinc_interp_hann":

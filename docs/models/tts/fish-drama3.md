@@ -82,6 +82,18 @@ results = model.generate(
 )
 ```
 
+The same references work with `POST /v1/audio/speech`. Each `ref_audio` entry can be a path on the server, a base64-encoded WAV, or a `data:audio/wav;base64,...` URI. Pair each entry with a tagged transcript in the same order.
+
+```json
+{
+  "model": "mlx-community/fish-audio-drama-3-4bit",
+  "input": "<|speaker:0|> Are you coming? <|speaker:1|> Give me a minute.",
+  "ref_audio": ["anna.wav", "ben.wav"],
+  "ref_text": ["<|speaker:0|> Transcript of Anna's clip.", "<|speaker:1|> Transcript of Ben's clip."],
+  "response_format": "wav"
+}
+```
+
 Long text is split into chunks of about 300 bytes with at most three speakers each. Every chunk sees the first and the previous chunk as context, so voices stay consistent. The encoded references and their prompt prefix are cached for the four most recent voices.
 
 ## Streaming
