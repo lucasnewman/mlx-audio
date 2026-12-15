@@ -522,8 +522,6 @@ class TestGeneration(unittest.TestCase):
             before = mx.get_active_memory()
             mx.reset_peak_memory()
             result = self.model._result(codes, 0, 0.0, False, True)
-            # Decoded pieces stay alive until the last one. Their audio grows with
-            # the chunk by design, 57 KB for 1792 frames, so it is left out.
             peaks.append(mx.get_peak_memory() - before - result.audio.nbytes)
         return min(peaks)
 
@@ -553,19 +551,30 @@ class TestGeneration(unittest.TestCase):
         # Measured: pieces of 8 frames peak at a fifth to a third of one call.
         self.assertLess(decode_peak(8), 0.5 * decode_peak(56))
 
-    def test_decode_memory_does_not_grow_with_the_chunk(self):
-        def decode_peak(frames: int) -> int:
-            codes = list(mx.random.randint(0, TOWER_VOCAB, (frames, 3)))
-            mx.eval(codes)
-            return self.decode_peak(codes)
+    def test_decode_evaluates_each_piece_before_starting_the_next(self):
+        # At concatenation the pieces and the joined waveform coexist, so peak
+        # memory grows with output length even when the decoder frees each graph.
+        # Querying a buffer size requires evaluation and never triggers it.
+        codec = self.model.codec
+        step = codec.streaming_step
+        pieces = []
+
+        def checked_step(frames):
+            if pieces:
+                self.assertGreater(mx.get_array_buffer_size(pieces[-1]), 0)
+            pieces.append(step(frames))
+            return pieces[-1]
 
         mx.random.seed(19)
+        codes = list(mx.random.randint(0, TOWER_VOCAB, (19, 3)))
+        codec.reset_streaming_state()
         module = "mlx_audio.tts.models.fish_drama3.drama3"
-        with patch(f"{module}.DECODE_FRAMES", 8):
-            short, long = decode_peak(56), decode_peak(1792)
-        # Measured: 1.0 to 1.7 with each piece evaluated, 2.4 to 5 when all pieces
-        # form one lazy graph.
-        self.assertLess(long, 2 * short)
+        with (
+            patch(f"{module}.DECODE_FRAMES", 8),
+            patch.object(codec, "streaming_step", checked_step),
+        ):
+            self.model._result(codes, 0, 0.0, False, True)
+        self.assertEqual(len(pieces), 3)
 
     def test_encoding_and_every_chunk_leave_the_mlx_cache_empty(self):
         # Buffers sized by one reference, prompt or chunk rarely fit the next, so
