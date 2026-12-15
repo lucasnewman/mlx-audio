@@ -188,12 +188,8 @@ class T3(nn.Module):
             # Check for EOS - need to evaluate to check the value
             mx.eval(next_speech_token)
             if int(next_speech_token[0, 0]) == self.hp.stop_speech_token:
-                # Yield remaining tokens (excluding EOS)
-                if len(chunk_tokens) > 1:
-                    chunk = mx.concatenate(chunk_tokens[:-1], axis=1)
-                    mx.eval(chunk)
-                    yield chunk, True  # is_final=True
-                return
+                chunk_tokens.pop()
+                break
 
             # Yield chunk if we've accumulated enough tokens
             if len(chunk_tokens) >= chunk_size:
@@ -202,11 +198,12 @@ class T3(nn.Module):
                 yield chunk, False  # is_final=False
                 chunk_tokens = []
 
-        # Yield any remaining tokens
         if chunk_tokens:
             chunk = mx.concatenate(chunk_tokens, axis=1)
-            mx.eval(chunk)
-            yield chunk, True  # is_final=True
+        else:
+            chunk = mx.zeros((B, 0), dtype=mx.int32)
+        mx.eval(chunk)
+        yield chunk, True  # is_final=True
 
     def inference_turbo(
         self,

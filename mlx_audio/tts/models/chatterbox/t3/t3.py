@@ -361,7 +361,9 @@ class T3(nn.Module):
         cache = make_prompt_cache(self.tfmr)
 
         # Create sampler and logits processors
-        sampler = make_sampler(temp=temperature, top_p=top_p, min_p=min_p)
+        sampler = make_sampler(
+            temp=1.0 if temperature > 0 else 0.0, top_p=top_p, min_p=min_p
+        )
         logits_processors = make_logits_processors(
             logit_bias=None,
             repetition_penalty=repetition_penalty,
@@ -396,8 +398,10 @@ class T3(nn.Module):
                 tokens_for_penalty = mx.array([generated_ids], dtype=mx.int32)
                 logits = processor(tokens_for_penalty, logits)
 
-            # Sample next token using the sampler (handles temperature, top_p, min_p)
+            # Scale by temperature before min_p / top_p, matching upstream order
             logits = logits.astype(mx.float32)
+            if temperature > 0:
+                logits = logits / temperature
             logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
             next_token = sampler(logprobs)
 

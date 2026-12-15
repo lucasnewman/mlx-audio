@@ -1548,18 +1548,20 @@ class Model(nn.Module):
 
             # Yield any remaining tokens and clean up streaming state
             if stream:
-                if len(generated_codes) > decoded_tokens:
-                    codes_chunk = mx.stack(generated_codes[decoded_tokens:], axis=1)
-                    codes_for_decoder = mx.transpose(codes_chunk, (0, 2, 1))
-                    mx.eval(codes_for_decoder)
+                new_tokens = len(generated_codes) - decoded_tokens
+                is_last_segment = segment_idx == len(segments) - 1
+                if new_tokens > 0 or is_last_segment:
+                    audio_chunk = mx.zeros((0,), dtype=mx.float32)
+                    if new_tokens > 0:
+                        codes_chunk = mx.stack(generated_codes[decoded_tokens:], axis=1)
+                        codes_for_decoder = mx.transpose(codes_chunk, (0, 2, 1))
+                        mx.eval(codes_for_decoder)
 
-                    wav = self.speech_tokenizer.decoder.streaming_step(
-                        codes_for_decoder
-                    )
-                    audio_chunk = wav.squeeze(1)[0]
-                    mx.eval(audio_chunk)
-
-                    new_tokens = len(generated_codes) - decoded_tokens
+                        wav = self.speech_tokenizer.decoder.streaming_step(
+                            codes_for_decoder
+                        )
+                        audio_chunk = wav.squeeze(1)[0]
+                        mx.eval(audio_chunk)
 
                     chunk_elapsed = time.time() - chunk_start_time
                     chunk_audio_dur = audio_chunk.shape[0] / self.sample_rate
@@ -1592,7 +1594,7 @@ class Model(nn.Module):
                         processing_time_seconds=chunk_elapsed,
                         peak_memory_usage=mx.get_peak_memory() / 1e9,
                         is_streaming_chunk=True,
-                        is_final_chunk=True,
+                        is_final_chunk=is_last_segment,
                     )
                 self.speech_tokenizer.decoder.reset_streaming_state()
                 continue
@@ -2085,8 +2087,9 @@ class Model(nn.Module):
         # Emit remaining streaming chunks
         if stream:
             for b in range(batch_size):
-                if generated_codes[b] and len(generated_codes[b]) > decoded_tokens[b]:
-                    remaining_tokens = len(generated_codes[b]) - decoded_tokens[b]
+                remaining_tokens = len(generated_codes[b]) - decoded_tokens[b]
+                audio_chunk = mx.zeros((0,), dtype=mx.float32)
+                if remaining_tokens > 0:
                     context_tokens = min(streaming_context_size, decoded_tokens[b])
                     start_idx = decoded_tokens[b] - context_tokens
                     codes_chunk = mx.stack(generated_codes[b][start_idx:], axis=1)
@@ -2104,20 +2107,20 @@ class Model(nn.Module):
                         if trim_samples < audio_chunk.shape[0]:
                             audio_chunk = audio_chunk[trim_samples:]
 
-                    yield BatchGenerationResult(
-                        audio=audio_chunk,
-                        sequence_idx=b,
-                        samples=audio_chunk.shape[0],
-                        sample_rate=self.sample_rate,
-                        token_count=remaining_tokens,
-                        audio_duration=format_duration(
-                            audio_chunk.shape[0] / self.sample_rate
-                        ),
-                        processing_time_seconds=time.time() - start_time,
-                        peak_memory_usage=mx.get_peak_memory() / 1e9,
-                        is_streaming_chunk=True,
-                        is_final_chunk=True,
-                    )
+                yield BatchGenerationResult(
+                    audio=audio_chunk,
+                    sequence_idx=b,
+                    samples=audio_chunk.shape[0],
+                    sample_rate=self.sample_rate,
+                    token_count=remaining_tokens,
+                    audio_duration=format_duration(
+                        audio_chunk.shape[0] / self.sample_rate
+                    ),
+                    processing_time_seconds=time.time() - start_time,
+                    peak_memory_usage=mx.get_peak_memory() / 1e9,
+                    is_streaming_chunk=True,
+                    is_final_chunk=True,
+                )
             mx.clear_cache()
             return
 
@@ -2493,7 +2496,9 @@ class Model(nn.Module):
 
         # Yield any remaining tokens and clean up streaming state
         if stream:
-            if len(generated_codes) > decoded_tokens:
+            new_tokens = len(generated_codes) - decoded_tokens
+            audio_chunk = mx.zeros((0,), dtype=mx.float32)
+            if new_tokens > 0:
                 codes_chunk = mx.stack(generated_codes[decoded_tokens:], axis=1)
                 codes_for_decoder = mx.transpose(codes_chunk, (0, 2, 1))
                 mx.eval(codes_for_decoder)
@@ -2502,39 +2507,35 @@ class Model(nn.Module):
                 audio_chunk = wav.squeeze(1)[0]
                 mx.eval(audio_chunk)
 
-                new_tokens = len(generated_codes) - decoded_tokens
+            chunk_elapsed = time.time() - chunk_start_time
+            chunk_audio_dur = audio_chunk.shape[0] / self.sample_rate
+            chunk_rtf = chunk_audio_dur / chunk_elapsed if chunk_elapsed > 0 else 0
 
-                chunk_elapsed = time.time() - chunk_start_time
-                chunk_audio_dur = audio_chunk.shape[0] / self.sample_rate
-                chunk_rtf = chunk_audio_dur / chunk_elapsed if chunk_elapsed > 0 else 0
-
-                yield GenerationResult(
-                    audio=audio_chunk,
-                    samples=audio_chunk.shape[0],
-                    sample_rate=self.sample_rate,
-                    segment_idx=0,
-                    token_count=new_tokens,
-                    audio_duration=format_duration(chunk_audio_dur),
-                    real_time_factor=chunk_rtf,
-                    prompt={
-                        "tokens": new_tokens,
-                        "tokens-per-sec": (
-                            new_tokens / chunk_elapsed if chunk_elapsed > 0 else 0
-                        ),
-                    },
-                    audio_samples={
-                        "samples": audio_chunk.shape[0],
-                        "samples-per-sec": (
-                            audio_chunk.shape[0] / chunk_elapsed
-                            if chunk_elapsed > 0
-                            else 0
-                        ),
-                    },
-                    processing_time_seconds=chunk_elapsed,
-                    peak_memory_usage=mx.get_peak_memory() / 1e9,
-                    is_streaming_chunk=True,
-                    is_final_chunk=True,
-                )
+            yield GenerationResult(
+                audio=audio_chunk,
+                samples=audio_chunk.shape[0],
+                sample_rate=self.sample_rate,
+                segment_idx=0,
+                token_count=new_tokens,
+                audio_duration=format_duration(chunk_audio_dur),
+                real_time_factor=chunk_rtf,
+                prompt={
+                    "tokens": new_tokens,
+                    "tokens-per-sec": (
+                        new_tokens / chunk_elapsed if chunk_elapsed > 0 else 0
+                    ),
+                },
+                audio_samples={
+                    "samples": audio_chunk.shape[0],
+                    "samples-per-sec": (
+                        audio_chunk.shape[0] / chunk_elapsed if chunk_elapsed > 0 else 0
+                    ),
+                },
+                processing_time_seconds=chunk_elapsed,
+                peak_memory_usage=mx.get_peak_memory() / 1e9,
+                is_streaming_chunk=True,
+                is_final_chunk=True,
+            )
             self.speech_tokenizer.decoder.reset_streaming_state()
             mx.clear_cache()
             return
@@ -2800,7 +2801,9 @@ class Model(nn.Module):
 
         # Yield any remaining tokens and clean up streaming state
         if stream:
-            if len(generated_codes) > decoded_tokens:
+            new_tokens = len(generated_codes) - decoded_tokens
+            audio_chunk = mx.zeros((0,), dtype=mx.float32)
+            if new_tokens > 0:
                 codes_chunk = mx.stack(generated_codes[decoded_tokens:], axis=1)
                 codes_for_decoder = mx.transpose(codes_chunk, (0, 2, 1))
                 mx.eval(codes_for_decoder)
@@ -2809,39 +2812,35 @@ class Model(nn.Module):
                 audio_chunk = wav.squeeze(1)[0]
                 mx.eval(audio_chunk)
 
-                new_tokens = len(generated_codes) - decoded_tokens
+            chunk_elapsed = time.time() - chunk_start_time
+            chunk_audio_dur = audio_chunk.shape[0] / self.sample_rate
+            chunk_rtf = chunk_audio_dur / chunk_elapsed if chunk_elapsed > 0 else 0
 
-                chunk_elapsed = time.time() - chunk_start_time
-                chunk_audio_dur = audio_chunk.shape[0] / self.sample_rate
-                chunk_rtf = chunk_audio_dur / chunk_elapsed if chunk_elapsed > 0 else 0
-
-                yield GenerationResult(
-                    audio=audio_chunk,
-                    samples=audio_chunk.shape[0],
-                    sample_rate=self.sample_rate,
-                    segment_idx=0,
-                    token_count=new_tokens,
-                    audio_duration=format_duration(chunk_audio_dur),
-                    real_time_factor=chunk_rtf,
-                    prompt={
-                        "tokens": new_tokens,
-                        "tokens-per-sec": (
-                            new_tokens / chunk_elapsed if chunk_elapsed > 0 else 0
-                        ),
-                    },
-                    audio_samples={
-                        "samples": audio_chunk.shape[0],
-                        "samples-per-sec": (
-                            audio_chunk.shape[0] / chunk_elapsed
-                            if chunk_elapsed > 0
-                            else 0
-                        ),
-                    },
-                    processing_time_seconds=chunk_elapsed,
-                    peak_memory_usage=mx.get_peak_memory() / 1e9,
-                    is_streaming_chunk=True,
-                    is_final_chunk=True,
-                )
+            yield GenerationResult(
+                audio=audio_chunk,
+                samples=audio_chunk.shape[0],
+                sample_rate=self.sample_rate,
+                segment_idx=0,
+                token_count=new_tokens,
+                audio_duration=format_duration(chunk_audio_dur),
+                real_time_factor=chunk_rtf,
+                prompt={
+                    "tokens": new_tokens,
+                    "tokens-per-sec": (
+                        new_tokens / chunk_elapsed if chunk_elapsed > 0 else 0
+                    ),
+                },
+                audio_samples={
+                    "samples": audio_chunk.shape[0],
+                    "samples-per-sec": (
+                        audio_chunk.shape[0] / chunk_elapsed if chunk_elapsed > 0 else 0
+                    ),
+                },
+                processing_time_seconds=chunk_elapsed,
+                peak_memory_usage=mx.get_peak_memory() / 1e9,
+                is_streaming_chunk=True,
+                is_final_chunk=True,
+            )
             self.speech_tokenizer.decoder.reset_streaming_state()
             mx.clear_cache()
             return
