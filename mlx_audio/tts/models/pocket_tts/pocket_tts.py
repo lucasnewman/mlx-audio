@@ -13,7 +13,12 @@ from mlx_audio.codec.models.mimi.modules.conv import ConvTranspose1d
 from mlx_audio.tts.models.base import GenerationResult
 from mlx_audio.utils import load_audio, load_weights
 
-from .conditioners import ContinuousConditioner, SpeakerCountConditioner, TokenizedText
+from .conditioners import (
+    CategoricalConditioner,
+    ContinuousConditioner,
+    TokenizedText,
+    VoiceNameConditioner,
+)
 from .config import ModelConfig
 from .flow_lm import FlowLMModel
 from .mimi import MimiAdapter
@@ -40,15 +45,19 @@ class Model(nn.Module):
         for conditioner in config.conditioners:
             if conditioner["name"] == "num_speakers" and conditioner["type"] == "lut":
                 lut = conditioner["lut"]
-                self.flow_lm.num_speakers = SpeakerCountConditioner(
-                    lut["n_bins"], lut["dim"], config.flow_lm.transformer.d_model
+                self.flow_lm.num_speakers = CategoricalConditioner(
+                    lut["n_bins"], lut["dim"], self.flow_lm.dim
+                )
+            elif conditioner["name"] == "voice_name" and conditioner["type"] == "lut":
+                self.flow_lm.voice_name = VoiceNameConditioner(
+                    conditioner["lut"], self.flow_lm.dim
                 )
             elif (
                 conditioner["name"] == "duration_delta"
                 and conditioner["type"] == "continuous"
             ):
                 self.flow_lm.duration_delta = ContinuousConditioner(
-                    output_dim=config.flow_lm.transformer.d_model,
+                    output_dim=self.flow_lm.dim,
                     **conditioner["continuous"],
                 )
             else:
@@ -67,17 +76,16 @@ class Model(nn.Module):
         if (
             config.fuser.get("cross")
             or config.fuser.get("streaming_sum")
-            or set(config.fuser.get("sum", [])) - {"num_speakers", "duration_delta"}
+            or set(config.fuser.get("sum", []))
+            - {"num_speakers", "duration_delta", "voice_name"}
         ):
             raise ValueError("Unsupported Pocket TTS conditioning fuser.")
 
-        self.speaker_proj_weight = mx.zeros(
-            (
-                config.flow_lm.transformer.d_model,
-                config.mimi.seanet.dimension,
-            ),
-            dtype=mx.float32,
-        )
+        self.speaker_proj_weight = None
+        if self.flow_lm.voice_name is None:
+            self.speaker_proj_weight = mx.zeros(
+                (self.flow_lm.dim, config.mimi.seanet.dimension), dtype=mx.float32
+            )
 
     @property
     def sample_rate(self) -> int | None:
@@ -90,7 +98,8 @@ class Model(nn.Module):
         return self.config.model_type
 
     def sanitize(self, weights):
-        # Conditioner padding is unused during inference.
+        # Training counter and conditioner padding are unused during inference.
+        weights.pop("flow_lm.emb_stats_steps", None)
         for key in list(weights):
             if key.endswith(".learnt_padding"):
                 weights.pop(key)
@@ -150,8 +159,12 @@ class Model(nn.Module):
         apply_quantization(self, asdict(self.config), weights)
         return self.load_weights(list(weights.items()), strict=strict)
 
-    def init_state(self) -> dict[str, Any]:
-        return {"flow_cache": self.flow_lm.make_cache()}
+    def init_state(self, voice: str | None = None) -> dict[str, Any]:
+        state = {"flow_cache": self.flow_lm.make_cache()}
+        if self.flow_lm.voice_name is not None:
+            # Keep the choice local to this utterance, including all its chunks.
+            state["voice_embedding"] = self.flow_lm.voice_name.for_voice(voice)
+        return state
 
     def _run_flow_lm(
         self,
@@ -184,6 +197,7 @@ class Model(nn.Module):
             temp=self.temp,
             noise_clamp=self.noise_clamp,
             eos_threshold=self.eos_threshold,
+            voice_embedding=model_state.get("voice_embedding"),
         )
         return output_embeddings[:, None, :], is_eos
 
@@ -194,6 +208,8 @@ class Model(nn.Module):
         return conditioning
 
     def get_state_for_audio_prompt(self, audio_conditioning: mx.array | Path | str):
+        if self.flow_lm.voice_name is not None:
+            return self.init_state(voice=audio_conditioning)
         if (
             isinstance(audio_conditioning, str)
             and audio_conditioning in PREDEFINED_VOICES
@@ -360,8 +376,6 @@ class Model(nn.Module):
 
         try:
             self._validate_sampling()
-            if ref_audio is not None:
-                ref_audio = load_audio(ref_audio, sample_rate=self.sample_rate)
             prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
             model_state = self.get_state_for_audio_prompt(prompt)
             if not stream:
@@ -499,12 +513,18 @@ class Model(nn.Module):
 
     def _resolve_audio_prompt(
         self,
-        voice: Optional[str],
-        ref_audio: Optional[mx.array],
+        voice: str | None,
+        ref_audio: str | mx.array | None,
         verbose: bool,
     ):
+        if self.flow_lm.voice_name is not None:
+            if ref_audio is not None:
+                raise ValueError(
+                    "This model only supports built-in voices. Omit ref_audio."
+                )
+            return voice or "default"
         if ref_audio is not None:
-            return ref_audio
+            return load_audio(ref_audio, sample_rate=self.sample_rate)
 
         if self.config.model_path:
             root = Path(self.config.model_path)

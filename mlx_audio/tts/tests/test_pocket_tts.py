@@ -16,8 +16,8 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 
 from mlx_audio.tts.models.pocket_tts import Model, ModelConfig, pocket_tts
 from mlx_audio.tts.models.pocket_tts.conditioners import (
+    CategoricalConditioner,
     ContinuousConditioner,
-    SpeakerCountConditioner,
     TokenizedText,
 )
 from mlx_audio.tts.models.pocket_tts.convert import (
@@ -217,6 +217,32 @@ def test_multistep_flow_reuses_backbone_condition_and_eos():
     assert not eos.item()
 
 
+def test_drifting_predicts_latent_without_time_or_residual():
+    model, backbone, _ = make_flow()
+    model.flow_type = "drifting"
+    noise = mx.array([[0.5, -0.5]])
+
+    def predict(c, s, t, x):
+        assert s is None and t is None
+        assert mx.array_equal(x, noise).item()
+        return c + x
+
+    model.flow_net = predict
+    with patch.object(mx.random, "normal", return_value=noise):
+        out, eos = model(
+            mx.array([[[2.0, 3.0]]]), mx.zeros((1, 0, 2)), 1, 4, 1.0, None, 0.0
+        )
+    assert backbone.calls == [1]
+    assert out.tolist() == [[3.5, 3.5]]
+    assert eos.item()
+
+
+def test_unknown_flow_type_is_rejected(config):
+    config["flow_lm"]["flow_type"] = "unknown"
+    with pytest.raises(ValueError, match="Unsupported flow type"):
+        Model(config)
+
+
 def test_speaker_condition_only_applies_to_audio_tokens():
     model, backbone, _ = make_flow()
     model.num_speakers = lambda tokens: mx.array([[10.0, 20.0]])
@@ -235,9 +261,9 @@ def test_speaker_condition_is_cached_after_load_and_refreshed_on_reload(config):
     weights = dict(tree_flatten(model.parameters()))
     weights["flow_lm.num_speakers.embed.weight"] = mx.full((32, 4), 2.0)
     weights["flow_lm.num_speakers.output_proj.weight"] = mx.ones((8, 4))
-    project = SpeakerCountConditioner.__call__
+    project = CategoricalConditioner.__call__
     with patch.object(
-        SpeakerCountConditioner, "__call__", autospec=True, side_effect=project
+        CategoricalConditioner, "__call__", autospec=True, side_effect=project
     ) as calls:
         model.load_weights(list(weights.items()), strict=True)
         assert calls.call_count == 1
@@ -339,7 +365,7 @@ def upstream_weights(model, weights):
             "flow_lm.conditioner.",
             "flow_lm.condition_provider.conditioners.transcript_in_segment.",
         )
-        for name in ("num_speakers", "duration_delta"):
+        for name in ("num_speakers", "duration_delta", "voice_name"):
             target = target.replace(
                 f"flow_lm.{name}.",
                 f"flow_lm.condition_provider.conditioners.{name}.",
@@ -439,6 +465,91 @@ def test_official_checkpoint_loads_and_converts(
     mx.random.seed(0)
     converted_audio = next(converted.generate("Hello world.")).audio
     assert mx.array_equal(audio, converted_audio).item()
+
+
+@pytest.mark.parametrize("built_in", [True, False], ids=["4.5m", "6.8m-and-13m"])
+def test_small_phonon_checkpoint(config, tmp_path, built_in):
+    from mlx_audio.tts.utils import load
+
+    config["mimi"].update(
+        encoder_enabled=False, decoder_dimension=4, transformer_d_model=4
+    )
+    if built_in:
+        harper = "4SZHfMpw-p46Ywgs.ba7a5a45@300"
+        tilly = "4rdlkbxRv4m3UQTW.ba7a5a45@300"
+        config["flow_lm"]["lut_dim"] = 4
+        config["conditioners"] = [
+            {
+                "name": "voice_name",
+                "type": "lut",
+                "lut": {
+                    "n_bins": 2,
+                    "dim": 4,
+                    "possible_values": [harper, tilly],
+                    "default_value": tilly,
+                },
+            }
+        ]
+        config["fuser"] = {"sum": ["voice_name"], "prepend": ["transcript_in_segment"]}
+    else:
+        config["model_type"] = "gradium_phonon_tts"
+        config["flow_lm"]["flow_type"] = "drifting"
+        mx.save_safetensors(
+            str(tmp_path / "default-voice.safetensors"),
+            {"speaker_wavs": mx.ones((1, 8, 2))},
+        )
+
+    model = Model(config)
+    raw = upstream_weights(model, dict(tree_flatten(model.parameters())))
+    assert raw["mimi.upsample.convtr.convtr.weight"].shape == (8, 1, 8)
+    assert raw["mimi.decoder_transformer.input_proj.weight"].shape == (4, 8)
+    assert raw["mimi.decoder.model.0.conv.weight"].shape == (4, 4, 3)
+    assert not any("decoder_transformer.output_projs" in k for k in raw)
+    if built_in:
+        assert "speaker_proj_weight" not in raw
+        assert raw[
+            "flow_lm.condition_provider.conditioners.voice_name.embed.weight"
+        ].shape == (3, 4)
+        raw["flow_lm.emb_stats_steps"] = mx.array(42)
+    else:
+        assert raw["speaker_proj_weight"].shape == (8, 8)
+        assert not any("time_embed" in k for k in raw)
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), raw)
+    config.pop("model_path")
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    loaded = load(tmp_path, strict=True)
+    assert ModelConfig.from_dict(asdict(loaded.config)) == loaded.config
+
+    def generate(voice=None, stream=False):
+        mx.random.seed(0)
+        chunks = list(
+            loaded.generate(
+                "Hello world.", voice=voice, stream=stream, streaming_interval=0.1
+            )
+        )
+        if stream:
+            assert len(chunks) > 1 and chunks[-1].is_final_chunk
+        return mx.concatenate([c.audio for c in chunks])
+
+    audio = generate()
+    assert audio.size > 0 and mx.all(mx.isfinite(audio)).item()
+    assert mx.array_equal(audio, generate("default", stream=True)).item()
+    if built_in:
+        state = loaded.get_state_for_audio_prompt("Tilly")
+        assert loaded._get_flow_cache_num_frames(state) == 0
+        expected = loaded.flow_lm.voice_name(mx.array([1]))
+        assert mx.array_equal(state["voice_embedding"], expected).item()
+        assert mx.array_equal(audio, generate("Tilly")).item()
+        other = generate("harper")
+        assert not mx.array_equal(audio, other).item()
+        assert mx.array_equal(other, generate(harper)).item()
+        assert mx.array_equal(audio, generate()).item()
+        with pytest.raises(ValueError, match="Harper, Tilly"):
+            generate("unknown")
+        with pytest.raises(ValueError, match="built-in voices"):
+            generate("hf://example/voice/prompt.safetensors")
+        with pytest.raises(ValueError, match="ref_audio"):
+            next(loaded.generate("Hello", ref_audio="missing.wav"))
 
 
 @pytest.mark.parametrize("mode", ["rms", "rms_var"])

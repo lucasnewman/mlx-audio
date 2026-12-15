@@ -4,7 +4,7 @@ from typing import Callable
 import mlx.core as mx
 import mlx.nn as nn
 
-from .conditioners import LUTConditioner, TokenizedText
+from .conditioners import LUTConditioner
 from .config import FlowLMConfig
 from .mlp import SimpleMLPAdaLN
 from .transformer import StreamingTransformer
@@ -34,6 +34,7 @@ class FlowLMModel(nn.Module):
         dim: int = 128,
         ldim: int = 64,
         dtype=None,
+        flow_type: str = "lsd",
     ):
         super().__init__()
         self.conditioner = conditioner
@@ -41,6 +42,7 @@ class FlowLMModel(nn.Module):
         self.dim = dim
 
         self.flow_net = flow_net
+        self.flow_type = flow_type
         self.emb_std = mx.ones((ldim,), dtype=dtype or mx.float32)
         self.emb_mean = mx.zeros((ldim,), dtype=dtype or mx.float32)
         self.bos_emb = mx.random.normal((ldim,), dtype=dtype or mx.float32)
@@ -51,6 +53,7 @@ class FlowLMModel(nn.Module):
         self.out_eos = nn.Linear(dim, 1)
         self.num_speakers = None
         self.duration_delta = None
+        self.voice_name = None
         self._conditioning_embedding = None
 
     def cache_conditioning(self):
@@ -94,10 +97,13 @@ class FlowLMModel(nn.Module):
         temp: float,
         noise_clamp: float | None,
         eos_threshold: float,
+        voice_embedding: mx.array | None = None,
     ) -> tuple[mx.array, mx.array]:
         bos = self.bos_emb[None, None, :]
         sequence = mx.where(mx.isnan(sequence), bos, sequence)
         input_ = self.input_linear(sequence)
+        if voice_embedding is not None:
+            input_ = input_ + voice_embedding
         transformer_out = self.backbone(input_, text_embeddings, sequence, cache)
         transformer_out = transformer_out.astype(mx.float32)
         if lsd_decode_steps <= 0:
@@ -111,6 +117,9 @@ class FlowLMModel(nn.Module):
         noise = mx.random.normal(shape=noise_shape, dtype=transformer_out.dtype) * std
         if noise_clamp is not None:
             noise = mx.clip(noise, -noise_clamp, noise_clamp)
+        if self.flow_type == "drifting":
+            # This head predicts the latent directly from the backbone and noise.
+            return self.flow_net(transformer_out, None, None, noise), out_eos
         conditioned_flow = partial(self.flow_net, transformer_out)
         return lsd_decode(conditioned_flow, noise, lsd_decode_steps), out_eos
 
@@ -141,4 +150,5 @@ class FlowLMModel(nn.Module):
             conditioner=conditioner,
             ldim=latent_dim,
             dtype=dtype,
+            flow_type=config.flow_type,
         )
