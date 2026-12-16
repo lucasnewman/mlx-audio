@@ -3,7 +3,7 @@
 import itertools
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
 from functools import partial
 
 import mlx.core as mx
@@ -18,7 +18,9 @@ from .quantized import Packed
 # A shader cache miss can take seconds, so never wait for the full build.
 _WARMUP_BUDGET = 0.06
 _YIELD_TIMEOUT = 0.15
-_compiler = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phonon")
+# Share a warmed trace across short and medium sentences. A prompt and
+# its generation allowance can exceed 256 positions even for 16 words.
+_MIN_CAPACITY = 512
 
 
 def prepare(model, count):
@@ -77,6 +79,7 @@ class Warmup:
 
     def __init__(self, model, count, *, eager=True):
         self._idle = threading.Event()
+        self._cancelled = threading.Event()
         if eager:
             self._idle.set()
         self.future = None
@@ -84,7 +87,7 @@ class Warmup:
             # Materialize captured weights on their owning stream.
             pipeline = prepare(model, count)
             if pipeline is not None:
-                self.future = _compiler.submit(self._run, pipeline)
+                self.future = pipeline.worker.submit(self._run, pipeline)
                 if eager:
                     wait([self.future], timeout=_WARMUP_BUDGET)
         except Exception:
@@ -104,6 +107,7 @@ class Warmup:
         return self.future is not None and not self.future.done()
 
     def cancel(self):
+        self._cancelled.set()
         if self.future is not None:
             self.future.cancel()
             self.future = None
@@ -115,6 +119,11 @@ class Warmup:
     def resume(self):
         self._idle.set()
 
+    def _yield_to_request(self):
+        self._idle.wait(timeout=_YIELD_TIMEOUT)
+        if self._cancelled.is_set():
+            raise CancelledError
+
     def _run(self, pipeline):
         # MLX serializes Metal compilation with other GPU submissions. Give
         # immediate requests priority and yield between shader variants. Bound
@@ -123,13 +132,13 @@ class Warmup:
 
         def dispatch(signature, outputs):
             if signature not in seen:
-                self._idle.wait(timeout=_YIELD_TIMEOUT)
+                self._yield_to_request()
                 mx.eval(outputs)
                 seen.add(signature)
 
         try:
             for count in (1, pipeline.count):
-                self._idle.wait(timeout=_YIELD_TIMEOUT)
+                self._yield_to_request()
                 if not kernels.compatible_keys(count):
                     return
             token = kernels._warmup.set(dispatch)
@@ -139,9 +148,11 @@ class Warmup:
                 kernels._warmup.reset(token)
             # Trace only after all individual Metal programs are available.
             # The dispatch hook must never evaluate a tracer inside mx.compile.
-            self._idle.wait(timeout=_YIELD_TIMEOUT)
+            self._yield_to_request()
             pipeline.prime()
             return pipeline
+        except CancelledError:
+            return None
         except Exception:
             logging.getLogger(__name__).warning(
                 "Phonon warmup failed, using grouped MLX", exc_info=True
@@ -231,9 +242,10 @@ class Pipeline:
         # Prompt lengths vary, so avoid tracing the transformer for each size.
         self.prefill = partial(_prefill, lm)
         self.first = _compile_block(self.flow, self.codec, 1)
-        self.stream = mx.new_thread_local_stream(mx.gpu)
-        with mx.stream(self.stream):
-            self.block = _compile_block(self.flow, self.codec, count)
+        self.block = _compile_block(self.flow, self.codec, count)
+        # MLX traces are thread-local. Warm the same worker that will run
+        # both packet sizes, even when callers change threads after loading.
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phonon")
 
     def warmup(self):
         # One frame visits every projection. Use only private state and no
@@ -244,7 +256,7 @@ class Pipeline:
             mx.zeros((1, 32)),
             ctl,
             self.bos,
-            [mx.zeros((256, 512)) for _ in range(6)],
+            [mx.zeros((_MIN_CAPACITY, 512)) for _ in range(6)],
         )
         mx.eval(self.codec.decode([self.silence, latent], ctl, self.empty))
 
@@ -257,23 +269,22 @@ class Pipeline:
             mx.array([0, 1, self.count + 1, 0, 4], mx.float32),
             self.bos,
             self.silence,
-            [mx.zeros((256, 512)) for _ in range(6)],
+            [mx.zeros((_MIN_CAPACITY, 512)) for _ in range(6)],
             self.empty,
             mx.random.key(0),
             mx.array(1.0),
         )
         mx.eval(args)
         mx.eval(self.first(*args))
-        with mx.stream(self.stream):
-            mx.eval(self.block(*args))
+        mx.eval(self.block(*args))
 
-    def _submit(self, *args):
-        with mx.stream(self.stream):
-            pending = self.block(*args)
-            mx.async_eval(pending)
-        return pending
+    def _decode(self, *args):
+        batch = self.block(*args)
+        # Only materialized arrays may leave the decoder thread.
+        mx.eval(batch)
+        return batch
 
-    def generate(self, model, voice, prepared, limit, tail):
+    def _start(self, model, voice, prepared, limit, tail, key):
         lm = model.flow_lm
         prompt = lm.conditioner(prepared).astype(mx.float32)
         n = prompt.shape[1]
@@ -281,11 +292,9 @@ class Pipeline:
         # KV writes stop at limit, while the last noise tile can extend
         # past it by count-1. Both arrays use the same capacity bucket.
         required = limit + max(n, self.count - 1)
-        capacity = max(256, 1 << (required - 1).bit_length())
+        capacity = max(_MIN_CAPACITY, 1 << (required - 1).bit_length())
         ctl = mx.array([0, n, limit, tail, model.eos_threshold], mx.float32)
         cache = self.prefill(prompt, capacity)
-        # The normal text-only prefill consumes one draw before the BOS.
-        mx.random.normal((1, 32))
         std = mx.array(model.temp**0.5, mx.float32)
         batch = self.first(
             cond,
@@ -294,11 +303,21 @@ class Pipeline:
             self.silence,
             cache,
             self.empty,
-            mx.random.state[0],
+            key,
             std,
         )
-        mx.eval(batch)
+        mx.eval(batch, cond, std)
+        return batch, cond, std
+
+    def generate(self, model, voice, prepared, limit, tail):
+        # Keep public RNG draws on the caller, including the text prefill draw.
+        mx.random.normal((1, 32))
         rng = mx.random.state
+        # Resolve all caller-owned lazy values before handing them off.
+        mx.eval(voice, prepared.tokens, rng[0])
+        batch, cond, std = self.worker.submit(
+            self._start, model, voice, prepared, limit, tail, rng[0]
+        ).result()
         start = 0
         pending = None
         try:
@@ -308,8 +327,9 @@ class Pipeline:
                 end = start + len(frames)
                 # Deliver the first packet without waiting for another batch.
                 # Subsequently overlap at most one group with packet delivery.
+                args = (cond, ctl, raw, prev, cache, state)
                 if start and end < stop:
-                    pending = self._submit(cond, ctl, raw, prev, cache, state, key, std)
+                    pending = self.worker.submit(self._decode, *args, key, std)
                 changed = False
                 for i, frame in enumerate(frames):
                     if start + i >= stop:
@@ -328,13 +348,16 @@ class Pipeline:
                 if changed:
                     key = rng[0]
                     mx.eval(key)
-                    pending = None
-                if pending is None:
-                    pending = self._submit(cond, ctl, raw, prev, cache, state, key, std)
-                with mx.stream(self.stream):
-                    mx.eval(pending)
-                batch, pending = pending, None
+                job, pending = pending, None
+                if changed and job is not None:
+                    # Discard stale lookahead, surfacing any decoder error.
+                    job.result()
+                    job = None
+                if job is None:
+                    job = self.worker.submit(self._decode, *args, key, std)
+                batch = job.result()
                 start = end
         finally:
             # Iterator.close() must also drain any in-flight work.
-            mx.synchronize(self.stream)
+            if pending is not None:
+                pending.result()

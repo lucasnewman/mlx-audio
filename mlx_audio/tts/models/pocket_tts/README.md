@@ -66,13 +66,20 @@ flow steps and pass their latents to Mimi in one call. The streaming interval
 controls the packet size. Packets can arrive in bursts, so buffer them for
 playback. The first call can take longer while MLX traces the graph.
 
-On Apple silicon the 4.5M nine-voice checkpoint prepares its Metal kernels
-and both decoder packet sizes on a worker. Eager loading gives the worker
-up to 60 ms to reuse cached programs. A lazy load defers preparation until
-the first eligible request and skips this wait. If compilation is still
-running, grouped MLX serves the request without tracing a second 28-step
-graph. The next eligible request after warmup switches automatically.
-A shader cache miss can still increase first-request latency.
+On Apple silicon the 4.5M nine-voice checkpoint automatically warms up
+a dedicated worker for each loaded model. The same worker prepares the
+Metal kernels and runs both decoder packet sizes, even if loading and
+generation happen on different threads. Prewarming uses scratch buffers
+and a private random key. Short and medium sentences share a 512-position
+cache shape so they can reuse the prepared traces.
+
+For interactive use, load the model before speech is needed and reuse
+that instance across requests. Eager loading gives the worker up to 60 ms
+to reuse cached programs. A lazy load defers preparation until the first
+eligible request and skips this wait. If compilation is still running,
+grouped MLX serves the request without tracing a second 28-step graph.
+The next eligible request after warmup switches automatically. A shader
+cache miss can still increase first-request latency.
 
 The accelerated decoder traces four flow steps at a time and reuses that
 trace seven times before decoding a group. All predictions stay on the
@@ -83,8 +90,8 @@ caller without replaying audio.
 The standard MLX transformer handles the prompt. Flow and
 Mimi use `mx.fast.metal_kernel` for their projections. Mimi unpacks pairs
 of codes, reuses scales across each quantization group and applies activation
-or residual operations in the same kernel. A second MLX stream overlaps
-packet delivery with the next group. Other architectures, custom cache states,
+or residual operations in the same kernel. The worker can decode one group
+ahead while the caller delivers packets. Other architectures, custom cache states,
 multiple flow steps and clamped noise retain the general grouped implementation.
 
 The optimized projections accept dense FP32, FP16 and BF16 weights and the

@@ -1,5 +1,7 @@
 """Small deterministic tests for the dense and quantized Phonon pipeline. No model download."""
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -60,11 +62,11 @@ def test_step_matches_rotary_attention(pos):
     np.testing.assert_allclose(y.reshape(4, 64), expected, atol=5e-5)
 
 
-def synthetic_stream(stop, limit):
+def synthetic_pipeline(stop, limit):
     """Use split keys as packets so an incorrect lookahead is observable."""
     pipeline = object.__new__(Pipeline)
     pipeline.count = 28
-    pipeline.stream = mx.new_thread_local_stream(mx.gpu)
+    pipeline.worker = ThreadPoolExecutor(max_workers=1)
     pipeline.prefill = lambda x, capacity: x
     pipeline.silence = pipeline.bos = pipeline.empty = mx.zeros(32)
 
@@ -77,9 +79,20 @@ def synthetic_stream(stop, limit):
         return run
 
     pipeline.first, pipeline.block = block(1), block(pipeline.count)
-    lm = SimpleNamespace(conditioner=lambda x: x, _conditioning_embedding=mx.zeros(256))
+    mx.eval(pipeline.silence)
+    return pipeline
+
+
+def synthetic_stream(stop, limit, pipeline=None):
+    if pipeline is None:
+        pipeline = synthetic_pipeline(stop, limit)
+    lm = SimpleNamespace(
+        conditioner=lambda x: x.tokens, _conditioning_embedding=mx.zeros(256)
+    )
+    mx.eval(lm._conditioning_embedding)
     model = SimpleNamespace(flow_lm=lm, temp=0.8, eos_threshold=4.0)
-    return pipeline.generate(model, mx.zeros(256), mx.zeros((1, 1, 256)), limit, 0)
+    prepared = SimpleNamespace(tokens=mx.zeros((1, 1, 256)))
+    return pipeline.generate(model, mx.zeros(256), prepared, limit, 0)
 
 
 @pytest.mark.parametrize("stop", [0, 1, 2, 28, 29, 30, 57, 58, 70, 100])
@@ -305,7 +318,9 @@ def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
         if failure == "prime":
             raise RuntimeError("Graph preparation failed")
 
-    pipeline = SimpleNamespace(count=28, warmup=warmup, prime=prime)
+    pipeline = SimpleNamespace(
+        count=28, warmup=warmup, prime=prime, worker=ThreadPoolExecutor(max_workers=1)
+    )
 
     def prepare(model, count):
         if failure == "setup":
@@ -327,6 +342,84 @@ def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
     assert worker.pipeline is (pipeline if failure is None else None)
     assert mx.random.state[0] is key
     assert kernels._warmup.get() is None
+
+
+def test_warmup_and_decode_share_one_worker_across_callers(monkeypatch):
+    from mlx_audio.tts.models.pocket_tts import phonon
+
+    pipeline = synthetic_pipeline(30, 70)
+    pipeline.warmup = lambda: None
+    monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
+    calls = []
+
+    def observe(fn, count):
+        def run(*args):
+            calls.append((count, threading.get_ident()))
+            return fn(*args)
+
+        return run
+
+    pipeline.first = observe(pipeline.first, 1)
+    pipeline.block = observe(pipeline.block, 28)
+    with pipeline.worker, ThreadPoolExecutor(1) as audio:
+        job = phonon.Warmup(None, 28)
+        assert job.future.result(timeout=10) is pipeline
+        assert [n for n, _ in calls] == [1, 28]
+        assert len(list(synthetic_stream(30, 70, pipeline))) == 30
+        result = audio.submit(lambda: list(synthetic_stream(30, 70, pipeline)))
+        assert len(result.result(timeout=10)) == 30
+        assert [n for n, _ in calls] == [1, 28] + [1, 28, 28] * 2
+        assert len({tid for _, tid in calls}) == 1
+        assert calls[0][1] not in (
+            threading.get_ident(),
+            audio.submit(threading.get_ident).result(),
+        )
+
+
+def test_reload_abandons_warmup_before_priming(monkeypatch):
+    from mlx_audio.tts.models.pocket_tts import phonon
+
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        entered.set()
+        assert release.wait(timeout=10)
+
+    pipeline = synthetic_pipeline(30, 70)
+    pipeline.warmup = hold
+    pipeline.prime = lambda: pytest.fail("A discarded checkpoint should not be primed")
+    monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
+    with pipeline.worker:
+        job = phonon.Warmup(None, 28)
+        future = job.future
+        try:
+            assert entered.wait(timeout=10)
+            job.cancel()
+        finally:
+            release.set()
+        assert future.result(timeout=10) is None
+        assert job.pipeline is None
+
+
+def test_decode_worker_errors_reach_caller():
+    pipeline = synthetic_pipeline(70, 70)
+    block = pipeline.block
+    calls = 0
+
+    def fail_lookahead(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("lookahead failed")
+        return block(*args)
+
+    pipeline.block = fail_lookahead
+    with pipeline.worker:
+        stream = synthetic_stream(70, 70, pipeline)
+        for _ in range(29):
+            next(stream)
+        with pytest.raises(RuntimeError, match="lookahead failed"):
+            next(stream)
 
 
 @pytest.mark.parametrize("count", [1, 28])

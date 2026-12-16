@@ -1107,6 +1107,7 @@ def test_phonon_warmup_switches_only_between_requests(
     config, tmp_path, monkeypatch, lazy
 ):
     from concurrent.futures import Future
+    from types import SimpleNamespace
 
     from mlx_audio.tts.models.pocket_tts import phonon
     from mlx_audio.tts.utils import load
@@ -1117,7 +1118,7 @@ def test_phonon_warmup_switches_only_between_requests(
     mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
     config["model_type"] = "pocket_tts"
     (tmp_path / "config.json").write_text(json.dumps(config))
-    pipeline = object()
+    pipeline = SimpleNamespace(worker=ThreadPoolExecutor(max_workers=1))
     job = Future()
     monkeypatch.setattr(Model, "_can_accelerate", lambda self: self.noise_clamp is None)
     monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
@@ -1131,7 +1132,7 @@ def test_phonon_warmup_switches_only_between_requests(
 
     monkeypatch.setattr(Model, "generate_audio_stream", packets)
     with (
-        patch.object(phonon._compiler, "submit", return_value=job) as submit,
+        patch.object(pipeline.worker, "submit", return_value=job) as submit,
         patch.object(phonon, "wait") as wait,
     ):
         loaded = load(tmp_path, lazy=lazy, strict=True)
