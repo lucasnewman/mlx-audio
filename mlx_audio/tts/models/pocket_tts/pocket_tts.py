@@ -74,7 +74,7 @@ class Model(nn.Module):
         mx.eval(self._empty_conditioning)
         self._validate_sampling()
         self._compiled_block = None
-        self._phonon_pipeline = None
+        self._phonon_warmup = None
 
         if (
             config.fuser.get("cross")
@@ -130,9 +130,27 @@ class Model(nn.Module):
         ):
             raise ValueError("noise_clamp must be finite and >= 0.")
 
+    def _can_accelerate(self):
+        return (
+            self.flow_lm.voice_name is not None
+            and self.lsd_decode_steps == 1
+            and self.noise_clamp is None
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+        )
+
+    def _prepare_for_inference(self):
+        if self._phonon_warmup is None and self._can_accelerate():
+            from .phonon import Warmup
+
+            self._phonon_warmup = Warmup(self, _BLOCK_FRAMES)
+
     def load_weights(self, weights, strict: bool = True):
         self._compiled_block = None
-        self._phonon_pipeline = None
+        # A running worker owns its old weights. Discard its result on reload.
+        if self._phonon_warmup is not None:
+            self._phonon_warmup.cancel()
+            self._phonon_warmup = None
         m = super().load_weights(weights, strict=strict)
 
         def _filter_fn(module, name, _):
@@ -436,24 +454,24 @@ class Model(nn.Module):
         if eos_threshold is not None:
             self.eos_threshold = eos_threshold
 
+        warmup = None
         try:
             self._validate_sampling()
+            # Lazy loads and direct load_weights() have no eager loader hook.
+            self._prepare_for_inference()
+            # Choose once per request, including all sentences and packets.
+            pipeline = None
+            if self._phonon_warmup is not None:
+                pipeline = self._phonon_warmup.pipeline
+                if pipeline is None:
+                    warmup = self._phonon_warmup
+                    warmup.pause()
             prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
             model_state = self.get_state_for_audio_prompt(prompt)
             # Only accelerate private, fresh states. Externally supplied
             # caches and reference audio keep the regular grouped path.
-            if (
-                self.flow_lm.voice_name is not None
-                and self.lsd_decode_steps == 1
-                and self.noise_clamp is None
-                and mx.metal.is_available()
-                and mx.default_device() == mx.gpu
-            ):
-                if self._phonon_pipeline is None:
-                    from .phonon import prepare
-
-                    self._phonon_pipeline = prepare(self, _BLOCK_FRAMES)
-                model_state["_pipeline"] = self._phonon_pipeline
+            if pipeline is not None and self._can_accelerate():
+                model_state["_pipeline"] = pipeline
             if not stream:
                 start_time = time.perf_counter()
                 audio = self.generate_audio(
@@ -517,6 +535,8 @@ class Model(nn.Module):
                 is_final_chunk=True,
             )
         finally:
+            if warmup is not None:
+                warmup.resume()
             self.temp = prev_temp
             self.lsd_decode_steps = prev_lsd
             self.noise_clamp = prev_noise

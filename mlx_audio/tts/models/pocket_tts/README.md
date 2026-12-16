@@ -64,10 +64,17 @@ The Python and CLI paths share the same grouped MLX implementation. The
 first 80 ms frame runs separately. Later groups advance up to 28 dependent
 flow steps and pass their latents to Mimi in one call. The streaming interval
 controls the packet size. Packets can arrive in bursts, so buffer them for
-playback. The first call can take longer while MLX compiles the graph.
+playback. The first call can take longer while MLX traces the graph.
 
-On Apple silicon the 4.5M nine-voice checkpoint uses an optimized path
-automatically. The standard MLX transformer handles the prompt. Flow and
+On Apple silicon the 4.5M nine-voice checkpoint compiles its Metal kernels
+in the background when the model loads. Lazy loads defer this work until
+the first eligible request. Requests use grouped MLX until compilation
+succeeds. The next eligible request switches automatically, keeping the
+same path for the entire utterance. If setup or compilation fails, grouped
+MLX stays available. Errors during accelerated generation propagate to the
+caller without replaying audio.
+
+The standard MLX transformer handles the prompt. Flow and
 Mimi use `mx.fast.metal_kernel` for their projections. Mimi unpacks pairs
 of codes, reuses scales across each quantization group and applies activation
 or residual operations in the same kernel. A second MLX stream overlaps
@@ -93,7 +100,7 @@ The 4.5M model is particularly sensitive to low-bit flow transformer weights.
 The sampler advances the public random stream for the predictions consumed
 by each sentence, including its stop frame. Floating-point differences in
 attention and batched convolution can still change the waveform for a fixed
-seed compared with earlier versions.
+seed between the grouped and accelerated paths.
 
 ## Voices
 

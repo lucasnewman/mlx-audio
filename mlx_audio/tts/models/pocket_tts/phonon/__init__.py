@@ -1,6 +1,9 @@
 """Dense and quantized grouped inference for the nine-voice Phonon 4.5M model."""
 
 import itertools
+import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 import mlx.core as mx
@@ -10,6 +13,8 @@ from mlx.utils import tree_flatten
 from . import kernels
 from .model import Codec, Flow, check_layout
 from .quantized import Packed
+
+_compiler = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phonon")
 
 
 def prepare(model, count):
@@ -47,9 +52,6 @@ def prepare(model, count):
         check_layout(params)
     except ValueError:
         return None
-    # If a future MLX release changes split(), keep using its own sampler.
-    if not kernels.compatible_keys():
-        return None
     # Preserve packed matrices and discard redundant entries for their
     # metadata. Embedding lookup and text prefill use the original modules.
     weights = {
@@ -64,6 +66,72 @@ def prepare(model, count):
         {name: value for name, value in params.items() if isinstance(value, Packed)}
     )
     return Pipeline(model, weights, count)
+
+
+class Warmup:
+    """Compile on a private stream without publishing a partial pipeline."""
+
+    def __init__(self, model, count):
+        self._idle = threading.Event()
+        self._idle.set()
+        self._requested = threading.Event()
+        self.future = None
+        try:
+            # Materialize captured weights on their owning stream.
+            pipeline = prepare(model, count)
+            if pipeline is not None:
+                self.future = _compiler.submit(self._run, pipeline)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Phonon setup failed, using grouped MLX", exc_info=True
+            )
+
+    @property
+    def pipeline(self):
+        if self.future is not None and self.future.done():
+            return self.future.result()
+        return None
+
+    def cancel(self):
+        if self.future is not None:
+            self.future.cancel()
+            self.future = None
+        self.resume()
+
+    def pause(self):
+        self._idle.clear()
+        self._requested.set()
+
+    def resume(self):
+        self._idle.set()
+
+    def _run(self, pipeline):
+        # MLX serializes Metal compilation with other GPU submissions. Give
+        # immediate requests priority and yield between shader variants. Bound
+        # the wait so a paused generator cannot starve the worker at shutdown.
+        seen = set()
+
+        def dispatch(signature, outputs):
+            if signature not in seen:
+                self._idle.wait(timeout=0.1)
+                mx.eval(outputs)
+                seen.add(signature)
+
+        token = kernels._warmup.set(dispatch)
+        try:
+            self._requested.wait(timeout=0.01)
+            for count in (1, pipeline.count):
+                self._idle.wait(timeout=0.1)
+                if not kernels.compatible_keys(count):
+                    return
+            pipeline.warmup()
+            return pipeline
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Phonon warmup failed, using grouped MLX", exc_info=True
+            )
+        finally:
+            kernels._warmup.reset(token)
 
 
 def _prefill(lm, prompt, capacity):
@@ -118,18 +186,33 @@ def _compile_block(flow, codec, count):
 class Pipeline:
     def __init__(self, model, weights, count):
         lm = model.flow_lm
-        flow = Flow(model, weights)
-        codec = Codec(weights)
+        self.flow = Flow(model, weights)
+        self.codec = Codec(weights)
         self.count = count
-        self.bos, self.silence, self.empty = flow.bos, mx.zeros((32,)), codec.empty
+        self.bos = self.flow.bos
+        self.silence = mx.zeros((32,))
+        self.empty = self.codec.empty
         mx.eval(self.silence)
         self.prefill = _compile_for_weights(
             lambda x, capacity: _prefill(lm, x, capacity)
         )
-        self.first = _compile_block(flow, codec, 1)
+        self.first = _compile_block(self.flow, self.codec, 1)
         self.stream = mx.new_thread_local_stream(mx.gpu)
         with mx.stream(self.stream):
-            self.block = _compile_block(flow, codec, count)
+            self.block = _compile_block(self.flow, self.codec, count)
+
+    def warmup(self):
+        # One frame visits every projection. Use only private state and no
+        # public random draws, prompts or model-owned streaming caches.
+        ctl = mx.array([0, 1, 2, 0, 4], mx.float32)
+        _, _, latent, _ = self.flow.step(
+            mx.zeros((256,)),
+            mx.zeros((1, 32)),
+            ctl,
+            self.bos,
+            [mx.zeros((256, 512)) for _ in range(6)],
+        )
+        mx.eval(self.codec.decode([self.silence, latent], ctl, self.empty))
 
     def _submit(self, *args):
         with mx.stream(self.stream):

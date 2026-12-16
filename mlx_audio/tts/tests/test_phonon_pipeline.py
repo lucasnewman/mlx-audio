@@ -52,7 +52,11 @@ def test_step_matches_rotary_attention(pos):
     keys, values = (a.reshape(-1, 4, 64) for a in mx.split(prefix, 2, axis=-1))
     scores = mx.sum(keys * q, axis=-1) / 8.0
     expected = mx.sum(mx.softmax(scores, axis=0)[..., None] * values, axis=0)
-    np.testing.assert_allclose(updated[: pos + 1], prefix, atol=5e-5)
+    # Copied rows and the new value must be exact. Metal fast trig can
+    # differ from MLX by a few extra ulps in the angle at large positions.
+    np.testing.assert_array_equal(updated[:pos], cache[:pos])
+    np.testing.assert_array_equal(updated[pos, 256:], v.reshape(-1))
+    np.testing.assert_allclose(updated[pos, :256], k.reshape(-1), atol=8e-5)
     np.testing.assert_allclose(y.reshape(4, 64), expected, atol=5e-5)
 
 
@@ -156,12 +160,15 @@ def test_packed_norm_modulation_and_residual(mode, bits, group):
         w.weight, w.scales, w.biases, group, bits, mode, dtype=mx.float32
     )
 
-    def project(weight):
+    def project(weight, modulation, offset):
         a = kernels.Linear(weight, layer.bias, norm=norm, activation=2)
         b = kernels.Linear(weight, layer.bias)
-        return b(a(x, ctl, mod=ada, offset=576), ctl, skip=skip, mod=ada, offset=960)
+        h = a(x, ctl, mod=modulation, offset=offset)
+        return b(h, ctl, skip=skip, mod=modulation, offset=offset + 384)
 
-    np.testing.assert_allclose(project(w), project(dense), atol=6e-6, rtol=2e-5)
+    np.testing.assert_allclose(
+        project(w, ada, 576), project(dense, ada[576:], 0), atol=6e-6, rtol=2e-5
+    )
 
 
 @pytest.mark.parametrize("eos_bits", [None, 4, 8])
@@ -277,3 +284,37 @@ def test_packed_incomplete_tiles_use_mlx(rows, cols):
     w = Packed.from_layer(layer)
     x = mx.random.normal((rows, 128), key=mx.random.key(4))
     np.testing.assert_array_equal(kernels.matrix(x, w, act=1)[0], nn.gelu(layer(x)))
+
+
+@pytest.mark.parametrize("failure", [None, "setup", "compilation", "keys"])
+def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
+    from mlx_audio.tts.models.pocket_tts import phonon
+
+    calls = []
+
+    def warmup():
+        calls.append("compile")
+        if failure == "compilation":
+            raise RuntimeError("Metal compilation failed")
+        # Run a real dispatch on the compiler thread, without public RNG draws.
+        mx.eval(kernels.normalize(mx.ones((1, 128)), mx.ones(256)))
+
+    pipeline = SimpleNamespace(count=28, warmup=warmup)
+
+    def prepare(model, count):
+        if failure == "setup":
+            raise RuntimeError("Unsupported device")
+        return pipeline
+
+    if failure == "keys":
+        monkeypatch.setattr(kernels, "compatible_keys", lambda count: count == 1)
+    monkeypatch.setattr(phonon, "prepare", prepare)
+    mx.random.seed(123)
+    key = mx.random.state[0]
+    worker = phonon.Warmup(None, 28)
+    if worker.future is not None:
+        worker.future.result(timeout=10)
+    assert calls == ([] if failure in ("setup", "keys") else ["compile"])
+    assert worker.pipeline is (pipeline if failure is None else None)
+    assert mx.random.state[0] is key
+    assert kernels._warmup.get() is None

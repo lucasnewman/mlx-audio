@@ -1100,3 +1100,57 @@ def test_grouped_multiple_sentences_match_single_frame_sampling(config, flow_typ
     actual, new_key = render(3)
     np.testing.assert_array_equal(key, new_key)
     np.testing.assert_allclose(actual, ref, atol=5e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_phonon_warmup_switches_only_between_requests(
+    config, tmp_path, monkeypatch, lazy
+):
+    from concurrent.futures import Future
+
+    from mlx_audio.tts.models.pocket_tts import phonon
+    from mlx_audio.tts.utils import load
+
+    # Exercise the real loader with a tiny checkpoint and a controllable job.
+    model = Model(config)
+    weights = upstream_weights(model, dict(tree_flatten(model.parameters())))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    config["model_type"] = "pocket_tts"
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    pipeline = object()
+    job = Future()
+    monkeypatch.setattr(Model, "_can_accelerate", lambda self: self.noise_clamp is None)
+    monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
+    monkeypatch.setattr(Model, "get_state_for_audio_prompt", lambda self, prompt: {})
+    paths = []
+
+    def packets(self, model_state, **kwargs):
+        for _ in range(2):
+            paths.append(model_state.get("_pipeline"))
+            yield mx.ones((8,))
+
+    monkeypatch.setattr(Model, "generate_audio_stream", packets)
+    with patch.object(phonon._compiler, "submit", return_value=job) as submit:
+        loaded = load(tmp_path, lazy=lazy, strict=True)
+        assert submit.call_count == int(not lazy)
+        interrupted = loaded.generate(
+            "Hello world.", stream=True, streaming_interval=0.1
+        )
+        next(interrupted)
+        interrupted.close()
+        assert loaded._phonon_warmup._idle.is_set()
+        paths.clear()
+        stream = loaded.generate("Hello world.", stream=True, streaming_interval=0.1)
+        next(stream)
+        assert not loaded._phonon_warmup._idle.is_set()
+        job.set_result(pipeline)
+        list(stream)
+        assert paths == [None, None]
+        assert loaded._phonon_warmup._idle.is_set()
+        list(loaded.generate("Hello world."))
+        assert paths[-2:] == [pipeline, pipeline]
+        list(loaded.generate("Hello world.", noise_clamp=1.0))
+        assert paths[-2:] == [None, None]
+        submit.assert_called_once()
+        loaded.load_weights([], strict=False)
+        assert loaded._phonon_warmup is None

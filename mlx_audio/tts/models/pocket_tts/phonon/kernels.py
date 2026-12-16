@@ -1,6 +1,7 @@
 """Functional Metal primitives for Phonon. Each write targets a fresh MLX output."""
 
 import functools
+from contextvars import ContextVar
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -46,9 +47,14 @@ def _kernel(name, inputs, outputs, source):
     )
 
 
+# Only the compiler thread evaluates individual dispatches. Normal graph
+# tracing must leave all outputs lazy.
+_warmup = ContextVar("phonon_warmup", default=None)
+
+
 def call(name, source, groups, threads, inputs, outputs, **constants):
     fn = _kernel(name, tuple(inputs), tuple(outputs), source)
-    return fn(
+    result = fn(
         inputs=list(inputs.values()),
         template=list(constants.items()),
         grid=(threads * groups[0], groups[1], 1),
@@ -56,6 +62,10 @@ def call(name, source, groups, threads, inputs, outputs, **constants):
         output_shapes=list(outputs.values()),
         output_dtypes=[mx.float32] * len(outputs),
     )
+    warmup = _warmup.get()
+    if warmup is not None:
+        warmup((fn, tuple(constants.items())), result)
+    return result
 
 
 # One SIMD group per output. Fold layer normalization, modulation and the
@@ -89,7 +99,7 @@ for (int i = 0; i < L; ++i) {
     if (Norm) {
         z = (z - mean) * inv;
         z = z * params[Meta + j] + params[Meta + K + j];
-        if (Ada) z = z * (1 + modulation[Offset + K + j]) + modulation[Offset + j];
+        if (Ada) z = z * (1 + modulation[K + j]) + modulation[j];
     }
     // ACCUMULATE
 }
@@ -98,7 +108,7 @@ if (lane == 0) {
     if (Bias) r += params[Meta + (Norm ? 2 * K : 0) + row];
     if (Act == 1) r = phonon_gelu(r);
     if (Act == 2 && row < 192) r = r / (1 + fast::exp(-r));
-    if (Gate) r *= modulation[Offset + row];
+    if (Gate) r *= modulation[row];
     if (Skip) r += residual[row];
     result[row] = r;
 }
@@ -177,7 +187,8 @@ class Linear:
         else:
             source = source.replace("residual[", "x[")
         if mod is not None:
-            inputs["modulation"] = mod
+            # Bind a view so every residual block shares the same Metal program.
+            inputs["modulation"] = mod[offset:] if offset else mod
         else:
             source = source.replace("modulation[", "x[")
         return call(
@@ -196,7 +207,6 @@ class Linear:
             Skip=skip is not None,
             Ada=mod is not None and self.norm,
             Gate=mod is not None and not self.norm,
-            Offset=offset,
             Meta=self.meta,
             **self.options,
         )[0]
@@ -666,13 +676,16 @@ def frame_keys(key, count):
     )
 
 
-@functools.lru_cache(maxsize=1)
-def compatible_keys():
+@functools.lru_cache(maxsize=2)
+def compatible_keys(count):
+    # Check both actual packet sizes, without specializing a test-only kernel.
     key = mx.random.key(42)
-    subs, last = frame_keys(key, 2)
-    key, first = mx.random.split(key)
-    key, second = mx.random.split(key)
+    subs, last = frame_keys(key, count)
+    expected = []
+    for _ in range(count):
+        key, sub = mx.random.split(key)
+        expected.append(sub)
     return (
         mx.array_equal(last, key).item()
-        and mx.array_equal(subs, mx.stack([first, second])).item()
+        and mx.array_equal(subs, mx.stack(expected)).item()
     )

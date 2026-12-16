@@ -519,6 +519,10 @@ def base_load_model(
     if missing:
         _warn_unloaded_parameters(model, missing, source_model_path)
 
+    # Keep optional kernel preparation out of lazy loads and conversions.
+    if not lazy and hasattr(type(model), "_prepare_for_inference"):
+        model._prepare_for_inference()
+
     return model
 
 
