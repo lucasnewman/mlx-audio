@@ -525,7 +525,7 @@ model = load("mlx-community/parakeet-tdt-0.6b-v3")
 result = model.generate("audio.wav")
 print(f"Text: {result.text}")
 
-# Access word-level timestamps
+# Access sentence-level timestamps
 for sentence in result.sentences:
     print(f"[{sentence.start:.2f}s - {sentence.end:.2f}s] {sentence.text}")
 ```

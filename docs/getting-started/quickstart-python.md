@@ -119,7 +119,7 @@ result = model.generate("audio.wav")
 
 print(f"Text: {result.text}")
 
-# Word-level timestamps
+# Sentence-level timestamps
 for sentence in result.sentences:
     print(f"[{sentence.start:.2f}s - {sentence.end:.2f}s] {sentence.text}")
 ```
