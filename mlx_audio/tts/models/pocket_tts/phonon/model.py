@@ -95,12 +95,12 @@ class Layer:
         self.scales = [
             w[name + f".layer_scale_{i}.scale"] if codec else None for i in (1, 2)
         ]
-        mx.eval(*self.norms)
+        mx.async_eval(*self.norms)
         if codec:
             # Materialize before tracing either of the two streaming graphs.
             for proj in self.weights:
                 if isinstance(proj, Packed):
-                    mx.eval(proj.decoder_buffer)
+                    mx.async_eval(proj.decoder_buffer)
         else:
             q, o, f, g = self.weights
             self.q = k.Linear(q, norm=mx.split(self.norms[0], 2))

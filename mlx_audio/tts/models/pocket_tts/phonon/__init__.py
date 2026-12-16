@@ -10,6 +10,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
+from ..transformer import BlockCache, create_additive_causal_mask
 from . import kernels
 from .model import Codec, Flow, check_layout
 from .quantized import Packed
@@ -90,6 +91,15 @@ class Warmup:
                 self.future = pipeline.worker.submit(self._run, pipeline)
                 if eager:
                     wait([self.future], timeout=_WARMUP_BUDGET)
+                    # Only trace locally once the worker has built all shaders.
+                    # A cache miss or a lazy load stays on the worker.
+                    if self.pipeline is not None:
+                        try:
+                            pipeline.prime(local=True)
+                        except Exception:
+                            logging.getLogger(__name__).warning(
+                                "Phonon will use the prepared worker", exc_info=True
+                            )
         except Exception:
             self.cancel()
             logging.getLogger(__name__).warning(
@@ -133,7 +143,9 @@ class Warmup:
         def dispatch(signature, outputs):
             if signature not in seen:
                 self._yield_to_request()
-                mx.eval(outputs)
+                # Queue each new variant without waiting for the GPU between
+                # dispatches. warmup() evaluates the final dependent outputs.
+                mx.async_eval(outputs)
                 seen.add(signature)
 
         try:
@@ -159,12 +171,25 @@ class Warmup:
             )
 
 
+class _PromptCache(BlockCache):
+    """Capture a single prompt pass without allocating a growing KV cache."""
+
+    def __init__(self, mask):
+        self.offset = 0
+        self.mask = mask
+
+    def update_and_fetch(self, keys, values):
+        self.state = keys, values
+        return self.state
+
+
 def _prefill(lm, prompt, capacity):
     # Keep the regular transformer for the prompt. Pack both halves of
     # each layer's KV state into one contiguous row per position.
-    caches = lm.make_cache()
-    lm.transformer(prompt, caches)
     n = prompt.shape[1]
+    mask = create_additive_causal_mask(n).astype(prompt.dtype) if n > 1 else None
+    caches = [_PromptCache(mask) for _ in lm.transformer.layers]
+    lm.transformer(prompt, caches)
     result = []
     for cache in caches:
         kv = mx.concatenate(
@@ -187,7 +212,7 @@ def _compile_for_weights(fn):
 
 def _compile_block(flow, codec, count):
     # Trace four steps once per stream, then reuse the trace seven times.
-    # All 28 predictions and one codec decode still share a single submission.
+    # Start the first tile while building the rest of the same decoder group.
     tile = 4 if count % 4 == 0 else count
 
     def predict(cond, noise, ctl, raw, cache):
@@ -220,9 +245,11 @@ def _compile_block(flow, codec, count):
         noise, key = sample(key, std, ctl, cache[0].shape[0])
         start = ctl
         latents = [previous]
-        for _ in range(count // tile):
+        for i in range(count // tile):
             frames, ctl, raw, cache = flow_tile(cond, noise, ctl, raw, cache)
             latents.extend(frames)
+            if i == 0 and count > tile:
+                mx.async_eval(latents, ctl, raw, cache)
         pcm, state = packets(latents, start, state)
         return pcm, ctl, raw, latents[-1], cache, state, key
 
@@ -239,12 +266,15 @@ class Pipeline:
         self.silence = mx.zeros((32,))
         self.empty = self.codec.empty
         mx.eval(self.silence)
+        # Finish the queued projection buffers before another thread uses them.
+        mx.synchronize()
         # Prompt lengths vary, so avoid tracing the transformer for each size.
         self.prefill = partial(_prefill, lm)
         self.first = _compile_block(self.flow, self.codec, 1)
         self.block = _compile_block(self.flow, self.codec, count)
-        # MLX traces are thread-local. Warm the same worker that will run
-        # both packet sizes, even when callers change threads after loading.
+        # A local stream is valid only on the thread that primed it. Other
+        # callers share the worker's already prepared MLX traces.
+        self._local = threading.local()
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phonon")
 
     def warmup(self):
@@ -260,13 +290,14 @@ class Pipeline:
         )
         mx.eval(self.codec.decode([self.silence, latent], ctl, self.empty))
 
-    def prime(self):
+    def prime(self, *, local=False):
         """Prepare GPU programs for sampling and both decoder packet sizes."""
-        # Use an explicit key and scratch arrays. Do not touch the prompt
-        # transformer, live caches or public RNG while a request is running.
+        # The worker only needs one active step to trace both packet sizes.
+        # Use private arrays and a private random key on both threads.
+        stop = self.count + 1 if local else 1
         args = (
             mx.zeros((256,)),
-            mx.array([0, 1, self.count + 1, 0, 4], mx.float32),
+            mx.array([0, 1, stop, 0, 4], mx.float32),
             self.bos,
             self.silence,
             [mx.zeros((_MIN_CAPACITY, 512)) for _ in range(6)],
@@ -275,14 +306,42 @@ class Pipeline:
             mx.array(1.0),
         )
         mx.eval(args)
-        mx.eval(self.first(*args))
-        mx.eval(self.block(*args))
+        if not local:
+            mx.async_eval(self.first(*args))
+            mx.eval(self.block(*args))
+            return
+
+        # No request can be running on the eager loader yet. Warm the regular
+        # prompt operations without tracing or padding real text to a fixed size.
+        prompt = mx.zeros((1, 16, 256))
+        mx.async_eval(self.prefill(prompt, _MIN_CAPACITY), self.first(*args))
+        stream = mx.new_stream(mx.gpu)
+        with mx.stream(stream):
+            mx.eval(self.block(*args))
+        mx.synchronize()
+        self._local.stream = stream
 
     def _decode(self, *args):
         batch = self.block(*args)
         # Only materialized arrays may leave the decoder thread.
         mx.eval(batch)
         return batch
+
+    def _submit(self, stream, *args):
+        """Return a callable that waits for this group, including on close."""
+        if stream is None:
+            return self.worker.submit(self._decode, *args).result
+
+        with mx.stream(stream):
+            batch = self.block(*args)
+            mx.async_eval(batch)
+
+        def finish():
+            with mx.stream(stream):
+                mx.eval(batch)
+            return batch
+
+        return finish
 
     def _start(self, model, voice, prepared, limit, tail, key):
         lm = model.flow_lm
@@ -313,11 +372,14 @@ class Pipeline:
         # Keep public RNG draws on the caller, including the text prefill draw.
         mx.random.normal((1, 32))
         rng = mx.random.state
-        # Resolve all caller-owned lazy values before handing them off.
-        mx.eval(voice, prepared.tokens, rng[0])
-        batch, cond, std = self.worker.submit(
-            self._start, model, voice, prepared, limit, tail, rng[0]
-        ).result()
+        stream = getattr(self._local, "stream", None)
+        inputs = (model, voice, prepared, limit, tail, rng[0])
+        if stream is None:
+            # Resolve caller-owned lazy values before handing them off.
+            mx.eval(voice, prepared.tokens, rng[0])
+            batch, cond, std = self.worker.submit(self._start, *inputs).result()
+        else:
+            batch, cond, std = self._start(*inputs)
         start = 0
         pending = None
         try:
@@ -329,7 +391,7 @@ class Pipeline:
                 # Subsequently overlap at most one group with packet delivery.
                 args = (cond, ctl, raw, prev, cache, state)
                 if start and end < stop:
-                    pending = self.worker.submit(self._decode, *args, key, std)
+                    pending = self._submit(stream, *args, key, std)
                 changed = False
                 for i, frame in enumerate(frames):
                     if start + i >= stop:
@@ -351,13 +413,13 @@ class Pipeline:
                 job, pending = pending, None
                 if changed and job is not None:
                     # Discard stale lookahead, surfacing any decoder error.
-                    job.result()
+                    job()
                     job = None
                 if job is None:
-                    job = self.worker.submit(self._decode, *args, key, std)
-                batch = job.result()
+                    job = self._submit(stream, *args, key, std)
+                batch = job()
                 start = end
         finally:
             # Iterator.close() must also drain any in-flight work.
             if pending is not None:
-                pending.result()
+                pending()

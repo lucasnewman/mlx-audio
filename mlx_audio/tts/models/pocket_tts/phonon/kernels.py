@@ -167,7 +167,7 @@ class Linear:
             # any NaN bit patterns, without converting them to floating point.
             pieces.append(mx.view(w.weight, mx.float32).reshape(-1))
         self.params = mx.concatenate(pieces)
-        mx.eval(self.params)
+        mx.async_eval(self.params)
         if isinstance(w, Packed):
             words = self.params[-w.weight.size :]
             self.packed = mx.view(words, mx.uint32).reshape(w.weight.shape)

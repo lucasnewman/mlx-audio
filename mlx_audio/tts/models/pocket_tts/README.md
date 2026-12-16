@@ -67,22 +67,25 @@ controls the packet size. Packets can arrive in bursts, so buffer them for
 playback. The first call can take longer while MLX traces the graph.
 
 On Apple silicon the 4.5M nine-voice checkpoint automatically warms up
-a dedicated worker for each loaded model. The same worker prepares the
-Metal kernels and runs both decoder packet sizes, even if loading and
-generation happen on different threads. Prewarming uses scratch buffers
-and a private random key. Short and medium sentences share a 512-position
-cache shape so they can reuse the prepared traces.
+a dedicated worker for each model. It uses scratch buffers and a private
+random key to prepare both decoder packet sizes. Short and medium sentences
+share a 512-position cache shape so they can reuse the prepared traces.
 
 For interactive use, load the model before speech is needed and reuse
-that instance across requests. Eager loading gives the worker up to 60 ms
-to reuse cached programs. A lazy load defers preparation until the first
-eligible request and skips this wait. If compilation is still running,
-grouped MLX serves the request without tracing a second 28-step graph.
-The next eligible request after warmup switches automatically. A shader
-cache miss can still increase first-request latency.
+that instance across requests. Eager loading waits up to 60 ms for the
+worker. If the worker is ready, the loader also primes a local Metal stream.
+That extra preparation adds some load time and lets requests on the loading
+thread skip worker handoffs. Other threads use the prepared worker.
+
+A lazy load defers preparation until the first eligible request and skips
+the wait. While compilation is running, grouped MLX serves the request
+without tracing a second 28-step graph. The next eligible request after
+warmup switches automatically. A shader cache miss can still increase
+first-request latency.
 
 The accelerated decoder traces four flow steps at a time and reuses that
-trace seven times before decoding a group. All predictions stay on the
+trace seven times per group. It submits the first four predictions while
+MLX builds the rest of the group. All predictions stay on the
 same path for the entire request. If setup or compilation fails, grouped
 MLX stays available. Errors during accelerated generation propagate to the
 caller without replaying audio.
@@ -90,7 +93,7 @@ caller without replaying audio.
 The standard MLX transformer handles the prompt. Flow and
 Mimi use `mx.fast.metal_kernel` for their projections. Mimi unpacks pairs
 of codes, reuses scales across each quantization group and applies activation
-or residual operations in the same kernel. The worker can decode one group
+or residual operations in the same kernel. The decoder can run one group
 ahead while the caller delivers packets. Other architectures, custom cache states,
 multiple flow steps and clamped noise retain the general grouped implementation.
 
