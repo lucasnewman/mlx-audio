@@ -1130,7 +1130,10 @@ def test_phonon_warmup_switches_only_between_requests(
             yield mx.ones((8,))
 
     monkeypatch.setattr(Model, "generate_audio_stream", packets)
-    with patch.object(phonon._compiler, "submit", return_value=job) as submit:
+    with (
+        patch.object(phonon._compiler, "submit", return_value=job) as submit,
+        patch.object(phonon, "wait") as wait,
+    ):
         loaded = load(tmp_path, lazy=lazy, strict=True)
         assert submit.call_count == int(not lazy)
         interrupted = loaded.generate(
@@ -1152,5 +1155,28 @@ def test_phonon_warmup_switches_only_between_requests(
         list(loaded.generate("Hello world.", noise_clamp=1.0))
         assert paths[-2:] == [None, None]
         submit.assert_called_once()
+        if lazy:
+            wait.assert_not_called()
+        else:
+            wait.assert_called_once_with([job], timeout=phonon._WARMUP_BUDGET)
         loaded.load_weights([], strict=False)
         assert loaded._phonon_warmup is None
+
+
+def test_pending_warmup_skips_temporary_graph_and_preserves_rng(config):
+    model = Model(config)
+    model.eos_threshold = -1e9
+
+    def render(defer):
+        mx.random.seed(42)
+        state = model.init_state()
+        state["_defer_compile"] = defer
+        frames = list(model._generate_audio_stream_short_text(state, "Hello world.", 4))
+        return np.asarray(mx.concatenate(frames)), np.asarray(mx.random.state[0])
+
+    audio, key = render(True)
+    assert model._compiled_block is None
+    compiled, compiled_key = render(False)
+    assert model._compiled_block is not None
+    np.testing.assert_array_equal(key, compiled_key)
+    np.testing.assert_allclose(audio, compiled, atol=5e-5, rtol=1e-4)

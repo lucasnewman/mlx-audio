@@ -3,7 +3,7 @@
 import itertools
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from functools import partial
 
 import mlx.core as mx
@@ -14,6 +14,10 @@ from . import kernels
 from .model import Codec, Flow, check_layout
 from .quantized import Packed
 
+# Allow cached Metal programs to become ready during eager model loading.
+# A shader cache miss can take seconds, so never wait for the full build.
+_WARMUP_BUDGET = 0.06
+_YIELD_TIMEOUT = 0.15
 _compiler = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phonon")
 
 
@@ -71,17 +75,20 @@ def prepare(model, count):
 class Warmup:
     """Compile on a private stream without publishing a partial pipeline."""
 
-    def __init__(self, model, count):
+    def __init__(self, model, count, *, eager=True):
         self._idle = threading.Event()
-        self._idle.set()
-        self._requested = threading.Event()
+        if eager:
+            self._idle.set()
         self.future = None
         try:
             # Materialize captured weights on their owning stream.
             pipeline = prepare(model, count)
             if pipeline is not None:
                 self.future = _compiler.submit(self._run, pipeline)
+                if eager:
+                    wait([self.future], timeout=_WARMUP_BUDGET)
         except Exception:
+            self.cancel()
             logging.getLogger(__name__).warning(
                 "Phonon setup failed, using grouped MLX", exc_info=True
             )
@@ -92,6 +99,10 @@ class Warmup:
             return self.future.result()
         return None
 
+    @property
+    def pending(self):
+        return self.future is not None and not self.future.done()
+
     def cancel(self):
         if self.future is not None:
             self.future.cancel()
@@ -100,7 +111,6 @@ class Warmup:
 
     def pause(self):
         self._idle.clear()
-        self._requested.set()
 
     def resume(self):
         self._idle.set()
@@ -113,25 +123,29 @@ class Warmup:
 
         def dispatch(signature, outputs):
             if signature not in seen:
-                self._idle.wait(timeout=0.1)
+                self._idle.wait(timeout=_YIELD_TIMEOUT)
                 mx.eval(outputs)
                 seen.add(signature)
 
-        token = kernels._warmup.set(dispatch)
         try:
-            self._requested.wait(timeout=0.01)
             for count in (1, pipeline.count):
-                self._idle.wait(timeout=0.1)
+                self._idle.wait(timeout=_YIELD_TIMEOUT)
                 if not kernels.compatible_keys(count):
                     return
-            pipeline.warmup()
+            token = kernels._warmup.set(dispatch)
+            try:
+                pipeline.warmup()
+            finally:
+                kernels._warmup.reset(token)
+            # Trace only after all individual Metal programs are available.
+            # The dispatch hook must never evaluate a tracer inside mx.compile.
+            self._idle.wait(timeout=_YIELD_TIMEOUT)
+            pipeline.prime()
             return pipeline
         except Exception:
             logging.getLogger(__name__).warning(
                 "Phonon warmup failed, using grouped MLX", exc_info=True
             )
-        finally:
-            kernels._warmup.reset(token)
 
 
 def _prefill(lm, prompt, capacity):
@@ -161,26 +175,47 @@ def _compile_for_weights(fn):
 
 
 def _compile_block(flow, codec, count):
-    def group(cond, ctl, raw, previous, cache, state, key, std):
+    # Trace four steps once per stream, then reuse the trace seven times.
+    # All 28 predictions and one codec decode still share a single submission.
+    tile = 4 if count % 4 == 0 else count
+
+    def predict(cond, noise, ctl, raw, cache):
+        frames = []
+        for _ in range(tile):
+            ctl, raw, latent, cache = flow.step(cond, noise, ctl, raw, cache)
+            frames.append(latent)
+        return frames, ctl, raw, cache
+
+    def decode(latents, start, state):
+        pcm, state = codec.decode(latents, start, state)
+        return [pcm[i] for i in range(count)], state
+
+    def sample_noise(key, std, ctl, capacity):
         subs, key = kernels.frame_keys(key, count)
         noise = mx.vmap(lambda sub: mx.random.normal((32,), key=sub))(subs) * std
-        # The flow kernels index the noise by absolute frame number.
         noise = mx.slice_update(
-            mx.zeros((cache[0].shape[0], 32)),
+            mx.zeros((capacity, 32)),
             noise,
             ctl[:1].astype(mx.int32),
             axes=(0,),
         )
+        return noise, key
+
+    sample = _compile_for_weights(sample_noise)
+    flow_tile = _compile_for_weights(predict)
+    packets = _compile_for_weights(decode)
+
+    def group(cond, ctl, raw, previous, cache, state, key, std):
+        noise, key = sample(key, std, ctl, cache[0].shape[0])
         start = ctl
         latents = [previous]
-        for _ in range(count):
-            ctl, raw, previous, cache = flow.step(cond, noise, ctl, raw, cache)
-            latents.append(previous)
-        pcm, state = codec.decode(latents, start, state)
-        # Materialize packet views as part of this evaluation as well.
-        return [pcm[i] for i in range(count)], ctl, raw, previous, cache, state, key
+        for _ in range(count // tile):
+            frames, ctl, raw, cache = flow_tile(cond, noise, ctl, raw, cache)
+            latents.extend(frames)
+        pcm, state = packets(latents, start, state)
+        return pcm, ctl, raw, latents[-1], cache, state, key
 
-    return _compile_for_weights(group)
+    return group
 
 
 class Pipeline:
@@ -193,9 +228,8 @@ class Pipeline:
         self.silence = mx.zeros((32,))
         self.empty = self.codec.empty
         mx.eval(self.silence)
-        self.prefill = _compile_for_weights(
-            lambda x, capacity: _prefill(lm, x, capacity)
-        )
+        # Prompt lengths vary, so avoid tracing the transformer for each size.
+        self.prefill = partial(_prefill, lm)
         self.first = _compile_block(self.flow, self.codec, 1)
         self.stream = mx.new_thread_local_stream(mx.gpu)
         with mx.stream(self.stream):
@@ -213,6 +247,25 @@ class Pipeline:
             [mx.zeros((256, 512)) for _ in range(6)],
         )
         mx.eval(self.codec.decode([self.silence, latent], ctl, self.empty))
+
+    def prime(self):
+        """Prepare GPU programs for sampling and both decoder packet sizes."""
+        # Use an explicit key and scratch arrays. Do not touch the prompt
+        # transformer, live caches or public RNG while a request is running.
+        args = (
+            mx.zeros((256,)),
+            mx.array([0, 1, self.count + 1, 0, 4], mx.float32),
+            self.bos,
+            self.silence,
+            [mx.zeros((256, 512)) for _ in range(6)],
+            self.empty,
+            mx.random.key(0),
+            mx.array(1.0),
+        )
+        mx.eval(args)
+        mx.eval(self.first(*args))
+        with mx.stream(self.stream):
+            mx.eval(self.block(*args))
 
     def _submit(self, *args):
         with mx.stream(self.stream):
@@ -233,7 +286,7 @@ class Pipeline:
         cache = self.prefill(prompt, capacity)
         # The normal text-only prefill consumes one draw before the BOS.
         mx.random.normal((1, 32))
-        std = model.temp**0.5
+        std = mx.array(model.temp**0.5, mx.float32)
         batch = self.first(
             cond,
             ctl,

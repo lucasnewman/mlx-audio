@@ -286,7 +286,7 @@ def test_packed_incomplete_tiles_use_mlx(rows, cols):
     np.testing.assert_array_equal(kernels.matrix(x, w, act=1)[0], nn.gelu(layer(x)))
 
 
-@pytest.mark.parametrize("failure", [None, "setup", "compilation", "keys"])
+@pytest.mark.parametrize("failure", [None, "setup", "compilation", "keys", "prime"])
 def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
     from mlx_audio.tts.models.pocket_tts import phonon
 
@@ -299,7 +299,13 @@ def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
         # Run a real dispatch on the compiler thread, without public RNG draws.
         mx.eval(kernels.normalize(mx.ones((1, 128)), mx.ones(256)))
 
-    pipeline = SimpleNamespace(count=28, warmup=warmup)
+    def prime():
+        assert kernels._warmup.get() is None
+        calls.append("prime")
+        if failure == "prime":
+            raise RuntimeError("Graph preparation failed")
+
+    pipeline = SimpleNamespace(count=28, warmup=warmup, prime=prime)
 
     def prepare(model, count):
         if failure == "setup":
@@ -314,7 +320,46 @@ def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
     worker = phonon.Warmup(None, 28)
     if worker.future is not None:
         worker.future.result(timeout=10)
-    assert calls == ([] if failure in ("setup", "keys") else ["compile"])
+    expected = [] if failure in ("setup", "keys") else ["compile"]
+    if failure in (None, "prime"):
+        expected.append("prime")
+    assert calls == expected
     assert worker.pipeline is (pipeline if failure is None else None)
     assert mx.random.state[0] is key
     assert kernels._warmup.get() is None
+
+
+@pytest.mark.parametrize("count", [1, 28])
+def test_decode_group_keeps_frame_order_and_state_across_tiles(count):
+    from mlx_audio.tts.models.pocket_tts.phonon import _compile_block
+
+    # Encode the current frame in the latent. Carry a separate recurrent
+    # cache and stop counter across the boundaries of each compiled trace.
+    def step(cond, noise, ctl, raw, cache):
+        value = raw + cond
+        return ctl + 1, value, value + cache[0][0], [cache[0] + 1]
+
+    def decode(latents, start, state):
+        return mx.stack(latents[1:]), [state[0] + len(latents) - 1]
+
+    block = _compile_block(
+        SimpleNamespace(step=step), SimpleNamespace(decode=decode), count
+    )
+    key = mx.random.key(42)
+    frames, ctl, raw, prev, cache, state, last = block(
+        mx.ones((1,)),
+        mx.zeros((1,)),
+        mx.zeros((1,)),
+        mx.zeros((1,)),
+        [mx.zeros((32, 1))],
+        [mx.zeros((1,))],
+        key,
+        mx.array(0.5),
+    )
+    np.testing.assert_array_equal(mx.concatenate(frames), np.arange(count) * 2 + 1)
+    for x in (ctl, raw, cache[0][0], state[0]):
+        np.testing.assert_array_equal(x, np.array([count]))
+    np.testing.assert_array_equal(prev, frames[-1])
+    for _ in range(count):
+        key, _ = mx.random.split(key)
+    np.testing.assert_array_equal(last, key)

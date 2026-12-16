@@ -139,11 +139,11 @@ class Model(nn.Module):
             and mx.default_device() == mx.gpu
         )
 
-    def _prepare_for_inference(self):
+    def _prepare_for_inference(self, *, eager=True):
         if self._phonon_warmup is None and self._can_accelerate():
             from .phonon import Warmup
 
-            self._phonon_warmup = Warmup(self, _BLOCK_FRAMES)
+            self._phonon_warmup = Warmup(self, _BLOCK_FRAMES, eager=eager)
 
     def load_weights(self, weights, strict: bool = True):
         self._compiled_block = None
@@ -374,10 +374,14 @@ class Model(nn.Module):
         self._expand_flow_cache(model_state, sequence_length=capacity)
         kv = [(c.keys[:, :, :capacity], c.values[:, :, :capacity]) for c in caches]
         prev = mx.full((1, 1, self.flow_lm.ldim), float("nan"))
-        if self._compiled_block is None:
-            self._compiled_block = mx.compile(
-                self.flow_lm.sample_block, inputs=self.flow_lm
-            )
+        block = self._compiled_block
+        if block is None:
+            # When Metal is still building the fast path, avoid compiling
+            # another 28-step graph just to serve the temporary fallback.
+            block = self.flow_lm.sample_block
+            if not model_state.get("_defer_compile"):
+                block = mx.compile(block, inputs=self.flow_lm)
+                self._compiled_block = block
 
         start = 0
         stop = max_gen_len
@@ -385,7 +389,7 @@ class Model(nn.Module):
             # Emit one frame immediately. If the stop falls exactly between
             # groups, only the terminal prediction is still outstanding.
             count = 1 if start == 0 or start == stop else _BLOCK_FRAMES
-            latents, flags, kv = self._compiled_block(
+            latents, flags, kv = block(
                 prev,
                 kv,
                 mx.array([offset + start], mx.int32),
@@ -458,19 +462,22 @@ class Model(nn.Module):
         try:
             self._validate_sampling()
             # Lazy loads and direct load_weights() have no eager loader hook.
-            self._prepare_for_inference()
+            self._prepare_for_inference(eager=False)
             # Choose once per request, including all sentences and packets.
             pipeline = None
             if self._phonon_warmup is not None:
-                pipeline = self._phonon_warmup.pipeline
-                if pipeline is None:
+                if self._phonon_warmup.pending:
                     warmup = self._phonon_warmup
                     warmup.pause()
+                else:
+                    pipeline = self._phonon_warmup.pipeline
             prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
             model_state = self.get_state_for_audio_prompt(prompt)
             # Only accelerate private, fresh states. Externally supplied
             # caches and reference audio keep the regular grouped path.
-            if pipeline is not None and self._can_accelerate():
+            if warmup is not None:
+                model_state["_defer_compile"] = True
+            elif pipeline is not None and self._can_accelerate():
                 model_state["_pipeline"] = pipeline
             if not stream:
                 start_time = time.perf_counter()

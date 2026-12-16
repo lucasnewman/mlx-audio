@@ -66,11 +66,17 @@ flow steps and pass their latents to Mimi in one call. The streaming interval
 controls the packet size. Packets can arrive in bursts, so buffer them for
 playback. The first call can take longer while MLX traces the graph.
 
-On Apple silicon the 4.5M nine-voice checkpoint compiles its Metal kernels
-in the background when the model loads. Lazy loads defer this work until
-the first eligible request. Requests use grouped MLX until compilation
-succeeds. The next eligible request switches automatically, keeping the
-same path for the entire utterance. If setup or compilation fails, grouped
+On Apple silicon the 4.5M nine-voice checkpoint prepares its Metal kernels
+and both decoder packet sizes on a worker. Eager loading gives the worker
+up to 60 ms to reuse cached programs. A lazy load defers preparation until
+the first eligible request and skips this wait. If compilation is still
+running, grouped MLX serves the request without tracing a second 28-step
+graph. The next eligible request after warmup switches automatically.
+A shader cache miss can still increase first-request latency.
+
+The accelerated decoder traces four flow steps at a time and reuses that
+trace seven times before decoding a group. All predictions stay on the
+same path for the entire request. If setup or compilation fails, grouped
 MLX stays available. Errors during accelerated generation propagate to the
 caller without replaying audio.
 
