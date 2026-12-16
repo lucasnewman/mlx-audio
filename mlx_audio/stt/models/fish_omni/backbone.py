@@ -63,6 +63,8 @@ class FishModel(nn.Module):
 
     @staticmethod
     def model_quant_predicate(path, module):
-        return path.startswith("language_model.") and not path.endswith(
-            ("mlp.gate", "shared_expert_gate")
-        )
+        # Include router gates: checkpoints that quantize gates (e.g. 8-bit gates
+        # with 4-bit experts) must load. apply_quantization() below the predicate
+        # already decides per-layer via config overrides and stored scales, so
+        # dense checkpoints (in-memory quantize path) keep gates dense.
+        return path.startswith("language_model.")
