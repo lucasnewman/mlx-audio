@@ -1,7 +1,9 @@
 import argparse
 import inspect
 import os
+import re
 import sys
+from collections.abc import Iterable, Iterator
 from os import PathLike
 from typing import Any, Optional, Tuple, Union
 
@@ -148,8 +150,51 @@ def _model_preserves_ref_audio_paths(model: nn.Module) -> bool:
     return getattr(model, "preserve_ref_audio_path", False) is True
 
 
+# Sentence-ending punctuation (and any closing quotes or brackets) followed by
+# whitespace, or a line break. Requiring the whitespace keeps "3.5" whole even
+# when "3." and "5" arrive in different chunks. CJK full stops need no space.
+_SENTENCE_END = re.compile(
+    r"[.!?]+[\"'\u201d\u2019\u00bb)\]]*(?=\s)"
+    r"|[\u3002\uff01\uff1f]+[\u201d\u2019\u300d\u300f\uff09]*"
+    r"|\n+"
+)
+
+
+def iter_sentences(chunks: Iterable[str]) -> Iterator[str]:
+    """Buffer streamed text chunks and yield each sentence once it is complete."""
+    buffer = ""
+    for chunk in chunks:
+        buffer += chunk
+        start = 0
+        for match in _SENTENCE_END.finditer(buffer):
+            sentence = buffer[start : match.end()].strip()
+            start = match.end()
+            # Skip pieces with nothing to say, such as a lone "...".
+            if re.search(r"\w", sentence):
+                yield sentence
+        buffer = buffer[start:]
+    if re.search(r"\w", buffer):
+        yield buffer.strip()
+
+
+def _generate_from_text_stream(
+    model: nn.Module, chunks: Iterator[str], gen_kwargs: dict
+) -> Iterator[Any]:
+    """Run the model once per sentence, numbering segments across sentences."""
+    offset = 0
+    for sentence in iter_sentences(chunks):
+        if gen_kwargs.get("verbose"):
+            print(f"\033[94mText:\033[0m {sentence}")
+        last_segment = -1
+        for result in model.generate(**{**gen_kwargs, "text": sentence}):
+            last_segment = max(last_segment, result.segment_idx)
+            result.segment_idx += offset
+            yield result
+        offset += last_segment + 1
+
+
 def generate_audio(
-    text: str,
+    text: Union[str, list[str], Iterator[str]],
     model: Optional[Union[str, nn.Module]] = None,
     max_tokens: Optional[int] = None,
     voice: Optional[str] = None,
@@ -187,7 +232,9 @@ def generate_audio(
     Voice and sampling options left as None use the model's defaults.
 
     Parameters:
-    - text (str): The input text to be converted to speech.
+    - text (str | list[str] | Iterator[str]): The input text to be converted to speech.
+      An iterator or generator of text chunks (for example tokens streamed from
+      an LLM) is split into sentences, and each sentence is spoken as it completes.
     - model (str): The TTS model to use.
     - voice (str): The voice style to use (also used as speaker for Qwen3-TTS models).
     - instruct (str): Instruction for emotion/style (CustomVoice) or voice description (VoiceDesign).
@@ -326,8 +373,9 @@ def generate_audio(
         if instruct is not None:
             print(f"\033[94mInstruct:\033[0m {instruct}")
 
+        text_stream = isinstance(text, Iterator)
         print(
-            f"\033[94mText:\033[0m {text}\n"
+            f"\033[94mText:\033[0m {'(stream)' if text_stream else text}\n"
             f"\033[94mVoice:\033[0m {voice}\n"
             f"\033[94mSpeed:\033[0m {speed}x\n"
             f"\033[94mLanguage:\033[0m {lang_code}"
@@ -373,7 +421,10 @@ def generate_audio(
         if sigma is not None:
             gen_kwargs["sigma"] = sigma
 
-        results = model.generate(**gen_kwargs)
+        if text_stream:
+            results = _generate_from_text_stream(model, text, gen_kwargs)
+        else:
+            results = model.generate(**gen_kwargs)
 
         save_streamed_audio = stream and save
         audio_list = []
