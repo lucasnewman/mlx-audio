@@ -26,6 +26,7 @@ from .utils import PREDEFINED_VOICES, download_if_necessary, load_predefined_voi
 from .weights import map_weights
 
 DEFAULT_AUDIO_PROMPT = "alba"
+_BLOCK_FRAMES = 28
 
 
 class Model(nn.Module):
@@ -72,6 +73,7 @@ class Model(nn.Module):
         # Materialize this on its owning stream before an audio worker uses it.
         mx.eval(self._empty_conditioning)
         self._validate_sampling()
+        self._compiled_block = None
 
         if (
             config.fuser.get("cross")
@@ -128,6 +130,7 @@ class Model(nn.Module):
             raise ValueError("noise_clamp must be finite and >= 0.")
 
     def load_weights(self, weights, strict: bool = True):
+        self._compiled_block = None
         m = super().load_weights(weights, strict=strict)
 
         def _filter_fn(module, name, _):
@@ -318,31 +321,71 @@ class Model(nn.Module):
         self, model_state: dict[str, Any], text_to_generate: str, frames_after_eos: int
     ) -> Iterable[mx.array]:
         self.mimi.reset_state()
-        self._expand_flow_cache(model_state, sequence_length=1000)
         gen_len_sec = len(text_to_generate.split()) * 1 + 2.0
         max_gen_len = int(gen_len_sec * self.mimi.frame_rate)
 
         prepared = self.flow_lm.conditioner.prepare(text_to_generate)
         self._run_flow_lm(model_state=model_state, text_tokens=prepared.tokens)
 
-        backbone_input = mx.full(
-            (1, 1, self.flow_lm.ldim), float("NaN"), dtype=mx.float32
-        )
-        eos_step = None
-        for step in range(max_gen_len):
-            next_latent, is_eos = self._run_flow_lm(
-                model_state=model_state, backbone_input_latents=backbone_input
+        # Pad the prompt cache to a reusable shape. Even the final group
+        # needs valid storage for all writes, including unused predictions.
+        caches = model_state["flow_cache"]
+        offset = caches[0].offset
+        groups = math.ceil((max_gen_len - 1) / _BLOCK_FRAMES)
+        required = offset + 1 + groups * _BLOCK_FRAMES
+        capacity = max(256, 1 << (required - 1).bit_length())
+        self._expand_flow_cache(model_state, sequence_length=capacity)
+        kv = [(c.keys[:, :, :capacity], c.values[:, :, :capacity]) for c in caches]
+        prev = mx.full((1, 1, self.flow_lm.ldim), float("nan"))
+        if self._compiled_block is None:
+            self._compiled_block = mx.compile(
+                self.flow_lm.sample_block, inputs=self.flow_lm
             )
-            if eos_step is None and bool(is_eos.item()):
-                eos_step = step
-            if eos_step is not None and step >= eos_step + frames_after_eos:
-                break
 
-            decoding_input = next_latent * self.flow_lm.emb_std + self.flow_lm.emb_mean
-            quantized = self.mimi.quantizer(decoding_input.transpose(0, 2, 1))
-            audio_chunk = self.mimi.decode_step(quantized)
-            yield audio_chunk[0, 0]
-            backbone_input = next_latent
+        start = 0
+        stop = max_gen_len
+        while start < max_gen_len:
+            # Emit one frame immediately. If the stop falls exactly between
+            # groups, only the terminal prediction is still outstanding.
+            count = 1 if start == 0 or start == stop else _BLOCK_FRAMES
+            latents, flags, kv = self._compiled_block(
+                prev,
+                kv,
+                mx.array([offset + start], mx.int32),
+                model_state.get("voice_embedding"),
+                mx.random.state[0],
+                self.lsd_decode_steps,
+                self.temp,
+                self.noise_clamp,
+                self.eos_threshold,
+                count,
+            )
+            prev = latents[:, -1:]
+            decoded = latents * self.flow_lm.emb_std + self.flow_lm.emb_mean
+            quantized = self.mimi.quantizer(decoded.transpose(0, 2, 1))
+            pcm = self.mimi.decode_step(quantized)[0, 0]
+            frames = mx.split(pcm, count)
+            mx.eval(flags, frames, kv, prev)
+            decisions = flags.tolist()
+            if True in decisions:
+                first_eos = start + decisions.index(True)
+                stop = min(stop, first_eos + max(0, frames_after_eos))
+
+            for cache, (keys, values) in zip(caches, kv):
+                cache.keys, cache.values = keys, values
+            # The compiled block reads a private copy of the RNG key. Advance
+            # the public stream once per consumed prediction, including the
+            # unplayed stop frame. Lookahead cannot perturb the next sentence.
+            for i, frame in enumerate(frames):
+                if start + i == max_gen_len:
+                    return
+                for cache in caches:
+                    cache.offset += 1
+                mx.random.normal((1, self.flow_lm.ldim))
+                if start + i == stop:
+                    return
+                yield frame
+            start += count
 
     def generate(
         self,

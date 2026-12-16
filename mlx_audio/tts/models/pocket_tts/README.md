@@ -58,6 +58,19 @@ python -m mlx_audio.tts.generate \
 Add `--stream` to the CLI command for streaming playback, or pass `stream=True`
 to `model.generate()` to receive audio chunks in Python.
 
+### Streaming behavior
+
+The Python and CLI paths share the same grouped MLX implementation. The
+first 80 ms frame runs separately. Later groups advance up to 28 dependent
+flow steps and pass their latents to Mimi in one call. The streaming interval
+controls the packet size. Packets can arrive in bursts, so buffer them for
+playback. The first call can take longer while MLX compiles the graph.
+
+The sampler advances the public random stream for the predictions consumed
+by each sentence, including its stop frame. Floating-point differences in
+attention and batched convolution can still change the waveform for a fixed
+seed compared with earlier versions.
+
 ## Voices
 
 Omit `voice` or pass `"default"` for the checkpoint's default voice.

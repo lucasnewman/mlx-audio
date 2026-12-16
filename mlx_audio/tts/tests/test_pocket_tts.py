@@ -983,3 +983,120 @@ def test_frames_after_eos_is_guessed_per_chunk(config, chunks, expected):
         seen.clear()
         list(model.generate_audio_stream({}, " ".join(chunks), frames_after_eos=7))
         assert seen == [7, 7]
+
+
+def test_decode_rope_matches_reference_at_changing_positions():
+    from mlx_audio.tts.models.pocket_tts.rope import RotaryEmbedding, apply_rope
+
+    q, k = mx.random.normal((2, 1, 1, 4, 64))
+    rotate = RotaryEmbedding()
+    for pos in (0, 1, 31, 255, 512):
+        actual = rotate(q, k, pos)
+        expected = apply_rope(q, k, pos)
+        for out, ref in zip(actual, expected):
+            np.testing.assert_allclose(np.asarray(out), np.asarray(ref), atol=2e-4)
+
+
+def test_streaming_decoder_preserves_window_and_reset(config):
+    # The window ends within a block. Attention must retain all visible
+    # keys for the first query and mask the expired ones for later queries.
+    config["mimi"]["transformer_context"] = 7
+    model = Model(config)
+    mimi = model.mimi
+    samples = [mx.random.normal((1, 8, 1)) for _ in range(10)]
+
+    def decode():
+        mimi.reset_state()
+        y = mx.concatenate([mimi.decode_step(x) for x in samples], axis=-1)
+        return np.asarray(y)
+
+    actual = decode()
+    for c in mimi.decoder_cache:
+        assert c.offset == 40
+        assert c.keys.shape[-2] == 7 - 1 + 4
+    np.testing.assert_array_equal(decode(), actual)
+    mimi.decoder_cache = mimi.decoder_transformer.make_cache()
+    np.testing.assert_allclose(actual, decode(), atol=1e-5)
+
+
+@pytest.mark.parametrize("tail", [0, 1, 3])
+def test_stream_yields_correct_audio_tail(config, tail):
+    model = Model(config)
+
+    model.eos_threshold = -1e9
+    state = model.init_state()
+    chunks = list(
+        model._generate_audio_stream_short_text(
+            state, "Hello world.", frames_after_eos=tail
+        )
+    )
+    assert len(chunks) == tail
+    assert all(c.size == 8 for c in chunks)
+
+
+def test_grouped_stream_keeps_rng_and_cache_at_consumer_position(config):
+    model = Model(config)
+    model.eos_threshold = -1e9
+    text = "Hello world."
+    n = model.flow_lm.conditioner.prepare(text).tokens.shape[-1]
+    # Two frames per second with a four-second budget for this prompt.
+    # A three-frame block puts a boundary immediately after frame four.
+    with patch.object(pocket_tts, "_BLOCK_FRAMES", 3):
+        for tail, cancel_at in [
+            (0, None),
+            (1, None),
+            (3, None),
+            (4, None),
+            (6, None),
+            (8, None),
+            (10, None),
+            (7, 2),
+        ]:
+            mx.random.seed(123)
+            state = model.init_state()
+            stream = model._generate_audio_stream_short_text(state, text, tail)
+            if cancel_at:
+                frames = [next(stream) for _ in range(cancel_at)]
+                stream.close()
+                consumed = cancel_at
+            else:
+                frames = list(stream)
+                consumed = min(tail + 1, 8)
+            assert len(frames) == (cancel_at or min(tail, 8))
+            assert model._get_flow_cache_num_frames(state) == n + consumed
+            observed = mx.random.state[0]
+            mx.random.seed(123)
+            for _ in range(1 + consumed):  # one prefill draw
+                mx.random.normal((1, model.flow_lm.ldim))
+            np.testing.assert_array_equal(
+                np.asarray(observed), np.asarray(mx.random.state[0])
+            )
+
+
+@pytest.mark.parametrize("flow_type", ["lsd", "drifting"])
+def test_grouped_multiple_sentences_match_single_frame_sampling(config, flow_type):
+    config["flow_lm"]["flow_type"] = flow_type
+    model = Model(config)
+    model.eos_threshold = -1e9
+    model.lsd_decode_steps = 2 if flow_type == "lsd" else 1
+    model.noise_clamp = 1.2
+    texts = ["Hello world.", "Another test."]
+
+    def render(size):
+        mx.random.seed(42)
+        with (
+            patch.object(pocket_tts, "_BLOCK_FRAMES", size),
+            patch.object(pocket_tts, "split_into_best_sentences", return_value=texts),
+        ):
+            frames = list(
+                model.generate_audio_stream(
+                    model.init_state(), " ".join(texts), frames_after_eos=5
+                )
+            )
+        assert len(frames) == 10
+        return np.asarray(mx.concatenate(frames)), np.asarray(mx.random.state[0])
+
+    ref, key = render(1)
+    actual, new_key = render(3)
+    np.testing.assert_array_equal(key, new_key)
+    np.testing.assert_allclose(actual, ref, atol=5e-5, rtol=1e-4)
