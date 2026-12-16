@@ -66,6 +66,30 @@ flow steps and pass their latents to Mimi in one call. The streaming interval
 controls the packet size. Packets can arrive in bursts, so buffer them for
 playback. The first call can take longer while MLX compiles the graph.
 
+On Apple silicon the 4.5M nine-voice checkpoint uses an optimized path
+automatically. The standard MLX transformer handles the prompt. Flow and
+Mimi use `mx.fast.metal_kernel` for their projections. Mimi unpacks pairs
+of codes, reuses scales across each quantization group and applies activation
+or residual operations in the same kernel. A second MLX stream overlaps
+packet delivery with the next group. Other architectures, custom cache states,
+multiple flow steps and clamped noise retain the general grouped implementation.
+
+The optimized projections accept dense FP32, FP16 and BF16 weights and the
+following MLX weight formats, including per-layer combinations. The runtime
+keeps a second packed copy of projection weights alongside their metadata
+for the kernels. The dot products accumulate in FP32.
+
+| Format | Bits | Group sizes |
+|---|---|---|
+| Affine | 1, 2, 3, 4, 5, 6, 8 | 32, 64, 128 |
+| MXFP4 | 4 | 32 |
+| MXFP8 | 8 | 32 |
+| NVFP4 | 4 | 16 |
+
+Quantization can change pronunciation and the end-of-speech decision. Check
+the actual speech and duration before using an aggressively quantized model.
+The 4.5M model is particularly sensitive to low-bit flow transformer weights.
+
 The sampler advances the public random stream for the predictions consumed
 by each sentence, including its stop frame. Floating-point differences in
 attention and batched convolution can still change the waveform for a fixed

@@ -1,0 +1,279 @@
+"""Small deterministic tests for the dense and quantized Phonon pipeline. No model download."""
+
+from types import SimpleNamespace
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+import pytest
+
+from mlx_audio.tts.models.pocket_tts.conditioners import ContinuousConditioner
+from mlx_audio.tts.models.pocket_tts.phonon import Pipeline, kernels
+from mlx_audio.tts.models.pocket_tts.phonon.quantized import Packed
+
+pytestmark = pytest.mark.skipif(
+    not mx.metal.is_available(), reason="Phonon accelerators require Metal"
+)
+
+
+@pytest.mark.parametrize("count", [1, 28])
+@pytest.mark.parametrize("seed", [0, 42, 0x1BBAC0123456, 0xFFFFFFFFFFFFFFFF])
+def test_frame_keys_match_sequential_mlx(seed, count):
+    key = mx.random.key(seed)
+    actual, last = kernels.frame_keys(key, count)
+    expected = []
+    for _ in range(count):
+        key, sub = mx.random.split(key)
+        expected.append(sub)
+    np.testing.assert_array_equal(actual, mx.stack(expected))
+    np.testing.assert_array_equal(last, key)
+
+
+@pytest.mark.parametrize("pos", [0, 15, 16, 105, 255])
+def test_step_matches_rotary_attention(pos):
+    qkv = mx.random.normal((3, 4, 32, 2), key=mx.random.key(42))
+    cache = mx.random.normal((256, 512), key=mx.random.key(2))
+    ctl = mx.array([0, pos, 256, 2, 4], mx.float32)
+    y, updated = kernels.step(qkv.reshape(-1), cache, ctl)
+    theta = pos * mx.exp(-mx.arange(32) * (np.log(10000.0) / 32))
+
+    def rotate(x):
+        a, b = x[..., 0], x[..., 1]
+        return mx.stack(
+            [
+                a * mx.cos(theta) - b * mx.sin(theta),
+                a * mx.sin(theta) + b * mx.cos(theta),
+            ],
+            axis=-1,
+        ).reshape(4, 64)
+
+    q, k, v = rotate(qkv[0]), rotate(qkv[1]), qkv[2].reshape(4, 64)
+    prefix = mx.concatenate([cache[:pos], mx.stack([k, v]).reshape(1, -1)])
+    keys, values = (a.reshape(-1, 4, 64) for a in mx.split(prefix, 2, axis=-1))
+    scores = mx.sum(keys * q, axis=-1) / 8.0
+    expected = mx.sum(mx.softmax(scores, axis=0)[..., None] * values, axis=0)
+    np.testing.assert_allclose(updated[: pos + 1], prefix, atol=5e-5)
+    np.testing.assert_allclose(y.reshape(4, 64), expected, atol=5e-5)
+
+
+def synthetic_stream(stop, limit):
+    """Use split keys as packets so an incorrect lookahead is observable."""
+    pipeline = object.__new__(Pipeline)
+    pipeline.count = 28
+    pipeline.stream = mx.new_thread_local_stream(mx.gpu)
+    pipeline.prefill = lambda x, capacity: x
+    pipeline.silence = pipeline.bos = pipeline.empty = mx.zeros(32)
+
+    def block(count):
+        def run(cond, ctl, raw, prev, cache, state, key, std):
+            packet_keys, last = kernels.frame_keys(key, count)
+            ctl = mx.array([0, 1, min(limit, stop), 0, 4], mx.float32)
+            return list(packet_keys), ctl, raw, prev, cache, state, last
+
+        return run
+
+    pipeline.first, pipeline.block = block(1), block(pipeline.count)
+    lm = SimpleNamespace(conditioner=lambda x: x, _conditioning_embedding=mx.zeros(256))
+    model = SimpleNamespace(flow_lm=lm, temp=0.8, eos_threshold=4.0)
+    return pipeline.generate(model, mx.zeros(256), mx.zeros((1, 1, 256)), limit, 0)
+
+
+@pytest.mark.parametrize("stop", [0, 1, 2, 28, 29, 30, 57, 58, 70, 100])
+def test_packet_keys_and_rng_respect_stop_and_limit(stop):
+    mx.random.seed(123)
+    key, _ = mx.random.split(mx.random.key(123))  # prefill
+    packets = list(synthetic_stream(stop, 70))
+    assert len(packets) == min(stop, 70)
+    for packet in packets:
+        key, expected = mx.random.split(key)
+        np.testing.assert_array_equal(packet, expected)
+    if stop < 70:
+        key, _ = mx.random.split(key)
+    np.testing.assert_array_equal(mx.random.state[0], key)
+
+
+def test_close_consumes_only_delivered_packets():
+    mx.random.seed(77)
+    stream = synthetic_stream(83, 100)
+    for _ in range(7):
+        next(stream)
+    stream.close()
+    key = mx.random.key(77)
+    for _ in range(8):
+        key, _ = mx.random.split(key)
+    np.testing.assert_array_equal(mx.random.state[0], key)
+
+
+def test_reseed_invalidates_lookahead_at_group_boundary():
+    mx.random.seed(42)
+    stream = synthetic_stream(60, 70)
+    for _ in range(29):
+        next(stream)
+    mx.random.seed(11)
+    _, expected = mx.random.split(mx.random.key(11))
+    np.testing.assert_array_equal(next(stream), expected)
+    stream.close()
+
+
+PACKINGS = [
+    ("affine", bits, group) for group in (32, 64, 128) for bits in (1, 2, 3, 4, 5, 6, 8)
+] + [("mxfp4", 4, 32), ("mxfp8", 8, 32), ("nvfp4", 4, 16)]
+
+
+@pytest.mark.parametrize("mode,bits,group", PACKINGS)
+def test_packed_projections_match_mlx(mode, bits, group):
+    mx.random.seed(11)
+    layer = nn.QuantizedLinear(256, 128, True, group, bits, mode)
+    w = Packed.from_layer(layer)
+    assert w.shape == (128, 256)
+    x = mx.random.normal((16, 256))
+    ctl = mx.array([0, 5, 26, 4, 4], mx.float32)
+    op = kernels.Linear(w, layer.bias)
+    assert op.packed.dtype == mx.uint32
+    assert op.packed.nbytes == 128 * 256 * bits // 8
+    # Compare the fused vector kernel to an independent MLX matmul.
+    np.testing.assert_allclose(op(x[0], ctl), layer(x[0]), atol=3e-6, rtol=2e-5)
+    scale = mx.random.normal((128,))
+    skip = mx.random.normal((16, 128))
+    expected = (layer(x) - layer.bias) * scale + skip
+    actual = kernels.matrix(x, w, scale=scale, skip=skip)[0]
+    np.testing.assert_allclose(actual, expected, atol=3e-6, rtol=2e-5)
+
+
+@pytest.mark.parametrize(
+    "mode,bits,group",
+    [("affine", 3, 32), ("mxfp4", 4, 32), ("mxfp8", 8, 32), ("nvfp4", 4, 16)],
+)
+def test_packed_norm_modulation_and_residual(mode, bits, group):
+    mx.random.seed(100)
+    layer = nn.QuantizedLinear(192, 192, True, group, bits, mode)
+    w = Packed.from_layer(layer)
+    norm = (mx.random.normal((192,)), mx.random.normal((192,)))
+    ada = mx.random.normal((1152,))
+    x, skip = mx.random.normal((2, 192))
+    ctl = mx.array([3, 5, 26, 4, 4], mx.float32)
+    dense = mx.dequantize(
+        w.weight, w.scales, w.biases, group, bits, mode, dtype=mx.float32
+    )
+
+    def project(weight):
+        a = kernels.Linear(weight, layer.bias, norm=norm, activation=2)
+        b = kernels.Linear(weight, layer.bias)
+        return b(a(x, ctl, mod=ada, offset=576), ctl, skip=skip, mod=ada, offset=960)
+
+    np.testing.assert_allclose(project(w), project(dense), atol=6e-6, rtol=2e-5)
+
+
+@pytest.mark.parametrize("eos_bits", [None, 4, 8])
+def test_mixed_condition_and_eos(eos_bits):
+    mx.random.seed(101)
+    linear = nn.QuantizedLinear(256, 192, True, 32, 4)
+    eos = (
+        nn.Linear(256, 1)
+        if eos_bits is None
+        else nn.QuantizedLinear(256, 1, True, 32, eos_bits)
+    )
+    proj = kernels.join_linear(
+        [Packed.from_layer(linear), Packed.from_layer(eos) if eos_bits else eos.weight],
+        [linear.bias, eos.bias],
+        activation=2,
+    )
+    x = mx.random.normal((256,))
+    y = proj(x, mx.array([0, 5, 26, 4, 4], mx.float32))
+    np.testing.assert_allclose(
+        y, mx.concatenate([nn.silu(linear(x)), eos(x)]), atol=3e-6, rtol=2e-5
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,bits,group",
+    [("affine", 4, 32), ("mxfp4", 4, 32), ("mxfp8", 8, 32), ("nvfp4", 4, 16)],
+)
+def test_quantized_duration_keeps_floating_activations(mode, bits, group):
+    c = ContinuousConditioner(128, 256, 1)
+    c.output_proj = nn.QuantizedLinear.from_linear(c.output_proj, group, bits, mode)
+    values = mx.array([0.0, -1.25])
+    phase = values[:, None] * c._freqs
+    expected = c.output_proj(mx.concatenate([mx.cos(phase), mx.sin(phase)], axis=-1))
+    np.testing.assert_array_equal(c(values), expected)
+
+
+def test_packed_rejects_malformed_metadata():
+    layer = nn.QuantizedLinear(256, 128, False, 32, 4)
+    layer.scales = layer.scales[:, :-1]
+    with pytest.raises(ValueError, match="shape"):
+        Packed.from_layer(layer)
+
+
+def test_packed_graphs_reused_on_workers_keep_their_own_weights():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mlx_audio.tts.models.pocket_tts.phonon import _compile_for_weights
+
+    def build(layer):
+        w = Packed.from_layer(layer)
+        return _compile_for_weights(lambda x: w.matmul(x))
+
+    x = mx.random.normal((16, 128), key=mx.random.key(42))
+    mx.eval(x)
+    for mode, bits, group in [
+        ("affine", 8, 32),
+        ("mxfp8", 8, 32),
+        ("nvfp4", 4, 16),
+    ] * 2:
+        layer = nn.QuantizedLinear(128, 128, False, group, bits, mode)
+        project = build(layer)
+        expected = np.asarray(layer(x))
+        np.testing.assert_array_equal(project(x), expected)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            actual = pool.submit(lambda: np.asarray(project(x))).result()
+            np.testing.assert_array_equal(actual, expected)
+        del project
+
+
+@pytest.mark.parametrize("mode,bits,group", PACKINGS)
+def test_packed_mimi_tiles_match_quantized_gelu(mode, bits, group, monkeypatch):
+    """Cover both tile axes, all group boundaries and a strided input."""
+    mx.random.seed(19)
+    layer = nn.QuantizedLinear(128, 48, False, group, bits, mode)
+    w = Packed.from_layer(layer)
+    x = mx.random.normal((128, 48)).T
+    # MLX can use a lower-precision matmul on some devices and shapes.
+    # Compare against an independent FP32 dot product at the same weights.
+    dense = mx.dequantize(
+        w.weight, w.scales, w.biases, group, bits, mode, dtype=mx.float32
+    )
+    expected = nn.gelu(mx.array(np.asarray(x) @ np.asarray(dense).T))
+
+    def unexpected_fallback(*args, **kwargs):
+        pytest.fail("A full Mimi tile should execute the packed Metal kernel")
+
+    monkeypatch.setattr(Packed, "matmul", unexpected_fallback)
+    actual = kernels.matrix(x, w, act=1)[0]
+    np.testing.assert_allclose(actual, expected, atol=6e-6, rtol=2e-5)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+def test_packed_buffers_preserve_all_bits(dtype):
+    # These words would be NaNs or subnormals if interpreted as float32.
+    words = mx.array([0xFFFFFFFF, 0x7F800001, 0xFFC01234, 1], mx.uint32)
+    weights = mx.tile(words, (16, 2))
+    scales = mx.full((16, 1), 0.125, dtype=dtype)
+    w = Packed(weights, scales, -scales, "affine", 8, 32)
+    op = kernels.Linear(w, mx.ones((16,)))
+    np.testing.assert_array_equal(op.packed, weights)
+    np.testing.assert_array_equal(w.decoder_buffer[: weights.size], weights.flatten())
+    x = mx.random.normal((16, 32), key=mx.random.key(42))
+    codes = np.asarray(weights).view(np.uint8).astype(np.float32)
+    expected = np.asarray(x) @ ((codes - 1) * 0.125).T
+    ctl = mx.array([0, 5, 26, 4, 4], mx.float32)
+    np.testing.assert_allclose(op(x[0], ctl), expected[0] + 1, atol=5e-5, rtol=2e-5)
+    np.testing.assert_allclose(kernels.matrix(x, w)[0], expected, atol=5e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("rows,cols", [(15, 128), (16, 33)])
+def test_packed_incomplete_tiles_use_mlx(rows, cols):
+    layer = nn.QuantizedLinear(128, cols, False, 32, 4)
+    w = Packed.from_layer(layer)
+    x = mx.random.normal((rows, 128), key=mx.random.key(4))
+    np.testing.assert_array_equal(kernels.matrix(x, w, act=1)[0], nn.gelu(layer(x)))

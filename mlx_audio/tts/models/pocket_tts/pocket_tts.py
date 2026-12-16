@@ -74,6 +74,7 @@ class Model(nn.Module):
         mx.eval(self._empty_conditioning)
         self._validate_sampling()
         self._compiled_block = None
+        self._phonon_pipeline = None
 
         if (
             config.fuser.get("cross")
@@ -131,6 +132,7 @@ class Model(nn.Module):
 
     def load_weights(self, weights, strict: bool = True):
         self._compiled_block = None
+        self._phonon_pipeline = None
         m = super().load_weights(weights, strict=strict)
 
         def _filter_fn(module, name, _):
@@ -320,11 +322,28 @@ class Model(nn.Module):
     def _generate_audio_stream_short_text(
         self, model_state: dict[str, Any], text_to_generate: str, frames_after_eos: int
     ) -> Iterable[mx.array]:
-        self.mimi.reset_state()
         gen_len_sec = len(text_to_generate.split()) * 1 + 2.0
         max_gen_len = int(gen_len_sec * self.mimi.frame_rate)
 
         prepared = self.flow_lm.conditioner.prepare(text_to_generate)
+        pipeline = model_state.get("_pipeline")
+        if (
+            pipeline is not None
+            and 0 < prepared.tokens.shape[1] <= 256
+            and max_gen_len <= 1024
+            and isinstance(frames_after_eos, int)
+            and 0 <= frames_after_eos <= 1024
+        ):
+            yield from pipeline.generate(
+                self,
+                model_state["voice_embedding"],
+                prepared,
+                max_gen_len,
+                frames_after_eos,
+            )
+            return
+
+        self.mimi.reset_state()
         self._run_flow_lm(model_state=model_state, text_tokens=prepared.tokens)
 
         # Pad the prompt cache to a reusable shape. Even the final group
@@ -421,6 +440,20 @@ class Model(nn.Module):
             self._validate_sampling()
             prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
             model_state = self.get_state_for_audio_prompt(prompt)
+            # Only accelerate private, fresh states. Externally supplied
+            # caches and reference audio keep the regular grouped path.
+            if (
+                self.flow_lm.voice_name is not None
+                and self.lsd_decode_steps == 1
+                and self.noise_clamp is None
+                and mx.metal.is_available()
+                and mx.default_device() == mx.gpu
+            ):
+                if self._phonon_pipeline is None:
+                    from .phonon import prepare
+
+                    self._phonon_pipeline = prepare(self, _BLOCK_FRAMES)
+                model_state["_pipeline"] = self._phonon_pipeline
             if not stream:
                 start_time = time.perf_counter()
                 audio = self.generate_audio(

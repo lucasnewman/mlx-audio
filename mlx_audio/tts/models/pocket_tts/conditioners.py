@@ -90,7 +90,10 @@ class ContinuousConditioner(nn.Module):
         phase = values[..., None] * self.scale_factor * self._freqs
         embedding = mx.concatenate([mx.cos(phase), mx.sin(phase)], axis=-1)
         if self.output_proj is not None:
-            embedding = embedding.astype(self.output_proj.weight.dtype)
+            # Quantized linears store packed words. Activations stay floating.
+            dtype = self.output_proj.weight.dtype
+            if mx.issubdtype(dtype, mx.floating):
+                embedding = embedding.astype(dtype)
             embedding = self.output_proj(embedding)
         return embedding
 
