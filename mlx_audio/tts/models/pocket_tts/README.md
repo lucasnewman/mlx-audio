@@ -74,8 +74,12 @@ share a 512-position cache shape so they can reuse the prepared traces.
 For interactive use, load the model before speech is needed and reuse
 that instance across requests. Eager loading waits up to 60 ms for the
 worker. If the worker is ready, the loader also primes a local Metal stream.
-That extra preparation adds some load time and lets requests on the loading
-thread skip worker handoffs. Other threads use the prepared worker.
+The loader tokenizes a synthetic prompt, runs the embedding lookup and
+prefill, then runs up to five decoder groups on scratch state. It checks a
+40 ms budget after each group, so a group in progress can finish beyond that
+budget. This work counts toward model loading. It uses no caller text, voice
+or random draws. Requests on the loading thread skip worker handoffs.
+Other threads use the prepared worker.
 
 A lazy load defers preparation until the first eligible request and skips
 the wait. While compilation is running, grouped MLX serves the request
@@ -84,8 +88,8 @@ warmup switches automatically. A shader cache miss can still increase
 first-request latency.
 
 The accelerated decoder traces four flow steps at a time and reuses that
-trace seven times per group. It submits the first four predictions while
-MLX builds the rest of the group. All predictions stay on the
+trace seven times per group. It queues the first four predictions immediately,
+then eight at a time while MLX builds the rest. All predictions stay on the
 same path for the entire request. If setup or compilation fails, grouped
 MLX stays available. Errors during accelerated generation propagate to the
 caller without replaying audio.

@@ -845,10 +845,10 @@ def _skip_closers(list_of_tokens: list[int], segment_start_idx: int, tokenizer) 
 def split_into_best_sentences(tokenizer, text_to_generate: str) -> list[str]:
     text_to_generate, _ = prepare_text_prompt(text_to_generate)
     text_to_generate = text_to_generate.strip()
-    tokens = tokenizer(text_to_generate)
-    list_of_tokens = tokens.tokens[0].tolist()
-
-    _, *end_of_sentence_tokens = tokenizer(".!...?").tokens[0].tolist()
+    # Index the host list instead of scheduling a device slice and waiting
+    # for its result just to read back the tokenizer’s own integer IDs.
+    list_of_tokens = tokenizer(text_to_generate).tokens.tolist()[0]
+    _, *end_of_sentence_tokens = tokenizer(".!...?").tokens.tolist()[0]
 
     end_of_sentences_indices = [0]
     previous_was_end_of_sentence_token = False

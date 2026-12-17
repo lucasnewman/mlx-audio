@@ -1,6 +1,7 @@
 """Small deterministic tests for the dense and quantized Phonon pipeline. No model download."""
 
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -68,6 +69,15 @@ def synthetic_pipeline(stop, limit):
     pipeline._local = threading.local()
     pipeline.count = 28
     pipeline.worker = ThreadPoolExecutor(max_workers=1)
+
+    class Conditioner:
+        def prepare(self, text):
+            return mx.zeros((1, len(text.split())), mx.int32)
+
+        def __call__(self, tokens):
+            return mx.zeros((*tokens.shape, 256))
+
+    pipeline.conditioner = Conditioner()
     pipeline.prefill = lambda x, capacity: x
     pipeline.silence = pipeline.bos = pipeline.empty = mx.zeros(32)
 
@@ -231,6 +241,26 @@ def test_packed_rejects_malformed_metadata():
         Packed.from_layer(layer)
 
 
+def test_compiled_wrappers_are_released_when_the_worker_exits(monkeypatch):
+    from mlx_audio.tts.models.pocket_tts.phonon import _compile_for_weights
+
+    wrappers = []
+
+    def compile_fn(fn):
+        wrappers.append(weakref.ref(fn))
+        return fn
+
+    monkeypatch.setattr(mx, "compile", compile_fn)
+    project = _compile_for_weights(lambda x: x + 1)
+    assert project(1) == 2
+    with ThreadPoolExecutor(1) as worker:
+        assert worker.submit(project, 2).result() == 3
+        assert worker.submit(project, 3).result() == 4
+        assert len(wrappers) == 2
+    assert wrappers[0]() is not None
+    assert wrappers[1]() is None
+
+
 def test_packed_graphs_reused_on_workers_keep_their_own_weights():
     from concurrent.futures import ThreadPoolExecutor
 
@@ -353,10 +383,11 @@ def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
     assert kernels._warmup.get() is None
 
 
-@pytest.mark.parametrize("eager", [False, True])
-def test_decode_reuses_the_primed_thread(monkeypatch, eager):
+@pytest.mark.parametrize("eager,budget", [(False, 10), (True, 0), (True, 10)])
+def test_decode_reuses_the_primed_thread(monkeypatch, eager, budget):
     from mlx_audio.tts.models.pocket_tts import phonon
 
+    monkeypatch.setattr(phonon, "_LOCAL_PRIME_BUDGET", budget)
     pipeline = synthetic_pipeline(30, 70)
     pipeline.warmup = lambda: None
     monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
@@ -381,7 +412,9 @@ def test_decode_reuses_the_primed_thread(monkeypatch, eager):
         loader = threading.get_ident()
         assert worker not in (loader, audio.submit(threading.get_ident).result())
         assert calls[:2] == [(1, worker), (28, worker)]
-        assert calls[2:] == ([(1, loader), (28, loader)] if eager else [])
+        passes = phonon._LOCAL_PASSES if budget else 1
+        expected = [(1, loader)] + [(28, loader)] * passes
+        assert calls[2:] == (expected if eager else [])
         calls.clear()
         assert len(list(synthetic_stream(30, 70, pipeline))) == 30
         result = audio.submit(lambda: list(synthetic_stream(30, 70, pipeline)))

@@ -3,6 +3,7 @@
 import itertools
 import logging
 import threading
+import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
 from functools import partial
 
@@ -18,6 +19,10 @@ from .quantized import Packed
 # Allow cached Metal programs to become ready during eager model loading.
 # A shader cache miss can take seconds, so never wait for the full build.
 _WARMUP_BUDGET = 0.06
+# Bound optional eager work on slower devices. The first pass traces the
+# local decoder. Replays use only already compiled programs and scratch state.
+_LOCAL_PRIME_BUDGET = 0.040
+_LOCAL_PASSES = 5
 _YIELD_TIMEOUT = 0.15
 # Share a warmed trace across short and medium sentences. A prompt and
 # its generation allowance can exceed 256 positions even for 16 words.
@@ -206,13 +211,23 @@ def _compile_for_weights(fn):
     # These closures capture checkpoint-specific packed constants. A distinct
     # static argument prevents a trace from a previous model being reused
     # when compiled callables are destroyed and recreated across threads.
-    compiled = mx.compile(lambda _graph_id, *args: fn(*args))
-    return partial(compiled, next(_graph_ids))
+    graph_id = next(_graph_ids)
+    local = threading.local()
+
+    def run(*args):
+        # MLX owns a compile cache per thread. Keep the matching Python
+        # wrapper there too, so it can release its trace at worker teardown.
+        if not hasattr(local, "compiled"):
+            local.compiled = mx.compile(lambda _graph_id, *xs: fn(*xs))
+        return local.compiled(graph_id, *args)
+
+    return run
 
 
 def _compile_block(flow, codec, count):
     # Trace four steps once per stream, then reuse the trace seven times.
-    # Start the first tile while building the rest of the same decoder group.
+    # Queue the first tile immediately and then two at a time so the GPU
+    # can work while MLX builds the rest of the group.
     tile = 4 if count % 4 == 0 else count
 
     def predict(cond, noise, ctl, raw, cache):
@@ -248,7 +263,7 @@ def _compile_block(flow, codec, count):
         for i in range(count // tile):
             frames, ctl, raw, cache = flow_tile(cond, noise, ctl, raw, cache)
             latents.extend(frames)
-            if i == 0 and count > tile:
+            if count > tile and i % 2 == 0:
                 mx.async_eval(latents, ctl, raw, cache)
         pcm, state = packets(latents, start, state)
         return pcm, ctl, raw, latents[-1], cache, state, key
@@ -269,6 +284,7 @@ class Pipeline:
         # Finish the queued projection buffers before another thread uses them.
         mx.synchronize()
         # Prompt lengths vary, so avoid tracing the transformer for each size.
+        self.conditioner = lm.conditioner
         self.prefill = partial(_prefill, lm)
         self.first = _compile_block(self.flow, self.codec, 1)
         self.block = _compile_block(self.flow, self.codec, count)
@@ -311,13 +327,18 @@ class Pipeline:
             mx.eval(self.block(*args))
             return
 
-        # No request can be running on the eager loader yet. Warm the regular
-        # prompt operations without tracing or padding real text to a fixed size.
-        prompt = mx.zeros((1, 16, 256))
+        # Prime tokenization and embedding lookup as well as the transformer
+        # near the normal 50-token chunk size. No user text or voice is used.
+        deadline = time.monotonic() + _LOCAL_PRIME_BUDGET
+        tokens = self.conditioner.prepare(" test" * 48)
+        prompt = self.conditioner(tokens).astype(mx.float32)
         mx.async_eval(self.prefill(prompt, _MIN_CAPACITY), self.first(*args))
         stream = mx.new_stream(mx.gpu)
         with mx.stream(stream):
-            mx.eval(self.block(*args))
+            for _ in range(_LOCAL_PASSES):
+                mx.eval(self.block(*args))
+                if time.monotonic() >= deadline:
+                    break
         mx.synchronize()
         self._local.stream = stream
 

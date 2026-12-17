@@ -4,7 +4,6 @@ from typing import ClassVar, NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
-import sentencepiece
 
 from .utils import download_if_necessary
 
@@ -100,6 +99,8 @@ class ContinuousConditioner(nn.Module):
 
 class SentencePieceTokenizer:
     def __init__(self, n_bins: int, tokenizer_path: str) -> None:
+        import sentencepiece
+
         logger.info("Loading sentencepiece tokenizer from %s", tokenizer_path)
         tokenizer_path = download_if_necessary(tokenizer_path)
         self.sp = sentencepiece.SentencePieceProcessor(str(tokenizer_path))
@@ -111,7 +112,7 @@ class SentencePieceTokenizer:
 
     def __call__(self, text: str) -> TokenizedText:
         tokens = self.sp.encode(text, out_type=int)
-        return TokenizedText(mx.array(tokens, dtype=mx.int32)[None, :])
+        return TokenizedText(mx.array([tokens], dtype=mx.int32))
 
     def decode(self, tokens: list[int]) -> str:
         return self.sp.decode(tokens)
@@ -127,7 +128,7 @@ class HuggingFaceTokenizer:
 
     def __call__(self, text: str) -> TokenizedText:
         tokens = self.tokenizer.encode(text, add_special_tokens=False).ids
-        return TokenizedText(mx.array(tokens, dtype=mx.int32)[None, :])
+        return TokenizedText(mx.array([tokens], dtype=mx.int32))
 
     def decode(self, tokens: list[int]) -> str:
         return self.tokenizer.decode(tokens, skip_special_tokens=False)
