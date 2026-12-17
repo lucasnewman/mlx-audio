@@ -1213,6 +1213,46 @@ def test_drifting_routes_only_supported_speaker_prefixes(config, tmp_path, lengt
             assert "_speaker_prefix" not in state
 
 
+def test_default_speaker_reuse_is_private_and_tracks_replacement(config, tmp_path):
+    from mlx_audio.tts.models.pocket_tts.phonon import Pipeline
+
+    config["flow_lm"]["flow_type"] = "drifting"
+    model = Model(config)
+    pipeline = object.__new__(Pipeline)
+    pipeline._speaker = None
+    path = tmp_path / "default-voice.safetensors"
+    pipeline._default_voice = path
+    old = mx.random.normal((1, 9, 8), key=mx.random.key(53))
+    mx.save_safetensors(str(path), {"emb": old})
+    mx.random.seed(42)
+    expected = model.get_state_for_audio_prompt(path)
+    expected_rng = mx.random.state[0]
+    mx.random.seed(42)
+    before = mx.random.state[0]
+    pipeline.prime_speaker(model)
+    assert mx.random.state[0] is before
+    with patch.object(model, "_load_audio_prompt", side_effect=AssertionError):
+        first = pipeline.speaker_state(model, path)
+        np.testing.assert_array_equal(mx.random.state[0], expected_rng)
+        # Growing a grouped request must not extend the next request.
+        model.flow_lm.transformer(old, first["flow_cache"])
+        second = pipeline.speaker_state(model, path)
+    assert first["flow_cache"][0].offset == 18
+    assert second["flow_cache"][0].offset == 9
+    for actual, ref in zip(second["flow_cache"], expected["flow_cache"]):
+        for x, y in zip(actual.state, ref.state):
+            np.testing.assert_array_equal(x, y)
+
+    another = tmp_path / "voice.safetensors"
+    mx.save_safetensors(str(another), {"emb": old[:, :4]})
+    speaker = pipeline._speaker
+    assert pipeline.speaker_state(model, another)["flow_cache"][0].offset == 4
+    assert pipeline._speaker is speaker
+    another.replace(path)
+    assert pipeline.speaker_state(model, path)["flow_cache"][0].offset == 4
+    assert pipeline._speaker is not speaker
+
+
 def test_pending_warmup_skips_temporary_graph_and_preserves_rng(config, monkeypatch):
     monkeypatch.setattr(pocket_tts, "_BLOCK_FRAMES", 3)
     model = Model(config)

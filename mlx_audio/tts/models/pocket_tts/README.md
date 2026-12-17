@@ -77,8 +77,8 @@ worker. If the worker is ready, the loader also primes a local Metal stream.
 The loader tokenizes a synthetic prompt, runs the embedding lookup and
 prefill, then runs up to five decoder groups on scratch state. It checks a
 40 ms budget after each group, so a group in progress can finish beyond that
-budget. This work counts toward model loading. It uses no caller text, voice
-or random draws. Requests on the loading thread skip worker handoffs.
+budget. This work counts toward model loading. It uses no caller text,
+reference audio or public random draws. Requests on the loading thread skip worker handoffs.
 Other threads use the prepared worker.
 
 A lazy load defers preparation until the first eligible request and skips
@@ -95,12 +95,17 @@ MLX stays available. Errors during accelerated generation propagate to the
 caller without replaying audio.
 
 The 4.5M model adds a built-in voice embedding to each prediction. The
-6.8M and 13.3M models prefill the speaker prompt once per request. Each
-sentence attends to the same speaker prefix and its own text. These models
+6.8M and 13.3M models can prepare the checkpoint’s `default-voice.safetensors`
+during eager loading. The accelerated path reuses its speaker keys and values
+across requests until the file changes or the model reloads. Other voices
+are prepared per request. Each sentence attends to the speaker prefix and
+its own text. These models
 predict the latent directly, without the 4.5M timestep embeddings or final
 noise addition. Speaker prompts over 1,024 positions use grouped MLX.
 
-The standard MLX transformer handles the prompt. Flow and
+The prompt uses the MLX transformer projections and attention. A Metal
+kernel rotates the queries and keys and writes the decoder cache directly.
+Prompt processing ends at the last key and value projection. Flow and
 Mimi use `mx.fast.metal_kernel` for their projections. Mimi unpacks pairs
 of codes, reuses scales across each quantization group and applies activation
 or residual operations in the same kernel. The decoder can run one group

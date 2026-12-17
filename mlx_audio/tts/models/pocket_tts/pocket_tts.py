@@ -236,6 +236,14 @@ class Model(nn.Module):
     def get_state_for_audio_prompt(self, audio_conditioning: mx.array | Path | str):
         if self.flow_lm.voice_name is not None:
             return self.init_state(voice=audio_conditioning)
+        prompt = self._load_audio_prompt(audio_conditioning)
+        model_state = self.init_state()
+        if prompt.shape[1]:
+            self._run_flow_lm(model_state=model_state, audio_conditioning=prompt)
+        self._slice_flow_cache(model_state, prompt.shape[1])
+        return model_state
+
+    def _load_audio_prompt(self, audio_conditioning):
         if (
             isinstance(audio_conditioning, str)
             and audio_conditioning in PREDEFINED_VOICES
@@ -282,11 +290,7 @@ class Model(nn.Module):
             raise ValueError(
                 f"Voice embedding must have shape [1, T, {self.flow_lm.dim}], got {prompt.shape}."
             )
-        model_state = self.init_state()
-        if prompt.shape[1]:
-            self._run_flow_lm(model_state=model_state, audio_conditioning=prompt)
-        self._slice_flow_cache(model_state, prompt.shape[1])
-        return model_state
+        return prompt
 
     def generate_audio(
         self,
@@ -480,12 +484,17 @@ class Model(nn.Module):
                 else:
                     pipeline = self._phonon_warmup.pipeline
             prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
-            model_state = self.get_state_for_audio_prompt(prompt)
+            if pipeline is not None and not self._can_accelerate():
+                pipeline = None
+            if pipeline is not None and isinstance(prompt, Path):
+                model_state = pipeline.speaker_state(self, prompt)
+            else:
+                model_state = self.get_state_for_audio_prompt(prompt)
             # Only accelerate fresh request states. Speaker keys and values
             # stay in this state and are shared read-only across sentences.
             if warmup is not None:
                 model_state["_defer_compile"] = True
-            elif pipeline is not None and self._can_accelerate():
+            elif pipeline is not None:
                 frames = self._get_flow_cache_num_frames(model_state)
                 if frames <= 1024:
                     model_state["_pipeline"] = pipeline

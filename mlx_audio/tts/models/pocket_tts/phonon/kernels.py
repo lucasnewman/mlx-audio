@@ -1,6 +1,7 @@
 """Functional Metal primitives for Phonon. Each write targets a fresh MLX output."""
 
 import functools
+import math
 from contextvars import ContextVar
 
 import mlx.core as mx
@@ -40,10 +41,11 @@ def _kernel(name, inputs, outputs, source):
         input_names=inputs,
         output_names=outputs,
         header=_HEADER
+        + (_ACCUMULATE if name == "step" else "")
         + (CODE_READER if name in ("packed_matrix", "project_packed") else ""),
         source=_INDEX + source,
         ensure_row_contiguous=name == "packed_matrix",
-        compile_options={"math_mode": "fast"},
+        compile_options={"math_mode": "safe" if name == "prompt" else "fast"},
     )
 
 
@@ -66,6 +68,62 @@ def call(name, source, groups, threads, inputs, outputs, **constants):
     if warmup is not None:
         warmup((fn, tuple(constants.items())), result)
     return result
+
+
+# Rotate pairs and pack K and V directly into the flow decoder layout.
+# Match the separate FP32 multiplies and adds in apply_rope. Contracting
+# them here can change the autoregressive trajectory even at a fixed seed.
+_PROMPT = """
+{
+    #pragma clang fp contract(off)
+    uint row = group.y, j = 2 * t;
+    uint width = qkv_shape[2] / 3;
+    uint offset = keys_shape[2];
+    uint slot = row * 2 * width + j;
+    if (row < offset) {
+        uint head = j / 64;
+        uint a = head * keys_strides[1] + row * keys_strides[2] + j % 64;
+        uint b = head * values_strides[1] + row * values_strides[2] + j % 64;
+        packed[slot] = keys[a];
+        packed[slot + 1] = keys[a + 1];
+        packed[slot + width] = values[b];
+        packed[slot + width + 1] = values[b + 1];
+    } else if (row < offset + qkv_shape[1]) {
+        uint angle = row * 64 + j % 64;
+        float c = angles[angle], s = angles[angle + 1];
+        uint i = (row - offset) * width * 3 + j;
+        uint a = (row - offset) * width + j;
+        query[a] = qkv[i] * c - qkv[i + 1] * s;
+        query[a + 1] = qkv[i] * s + qkv[i + 1] * c;
+        packed[slot] = qkv[i + width] * c - qkv[i + width + 1] * s;
+        packed[slot + 1] = qkv[i + width] * s + qkv[i + width + 1] * c;
+        packed[slot + width] = qkv[i + 2 * width];
+        packed[slot + width + 1] = qkv[i + 2 * width + 1];
+    } else {
+        packed[slot] = packed[slot + 1] = 0;
+        packed[slot + width] = packed[slot + width + 1] = 0;
+    }
+}
+"""
+
+
+def prompt_angles(length):
+    freqs = mx.exp(mx.arange(32, dtype=mx.float32) * (-math.log(10000) / 32))
+    angles = mx.arange(length, dtype=mx.float32)[:, None] * freqs[None, :]
+    return mx.stack([mx.cos(angles), mx.sin(angles)], axis=-1)
+
+
+def pack_prompt(qkv, angles, prefix, capacity):
+    n, width = qkv.shape[1], qkv.shape[2] // 3
+    keys, values = prefix
+    return call(
+        "prompt",
+        _PROMPT,
+        (1, capacity),
+        width // 2,
+        dict(qkv=mx.contiguous(qkv), angles=angles, keys=keys, values=values),
+        dict(query=(1, n, width // 64, 64), packed=(capacity, 2 * width)),
+    )
 
 
 # One SIMD group per output. Fold layer normalization, modulation and the
@@ -226,6 +284,17 @@ class Linear:
 # One threadgroup per 64-channel head. The 16 SIMD groups compute partial
 # softmax statistics over disjoint keys, copying only the active KV prefix.
 # The step at pos uses the new projection and never reads an unwritten row.
+_ACCUMULATE = """
+inline void phonon_accumulate(float2 q, float2 k, float2 v, thread float &hi,
+                              thread float &mass, thread float2 &total) {
+    float d = simd_sum(dot(q, k));
+    float next = max(hi, d), f = fast::exp(hi - next), g = fast::exp(d - next);
+    total = total * f + v * g;
+    mass = mass * f + g;
+    hi = next;
+}
+"""
+
 _STEP = """
 if (ctl[0] >= ctl[2]) return;
 uint pos = uint(ctl[0] + ctl[1]);
@@ -237,26 +306,25 @@ float c = fast::cos(angle), sn = fast::sin(angle);
 float2 q = float2(qkv[j] * c - qkv[j + 1] * sn, qkv[j] * sn + qkv[j + 1] * c) * 0.125f;
 float hi = -1.e30f, mass = 0;
 float2 total = 0;
-for (uint i = split; i <= pos; i += 16) {
-    uint at = i * 2 * Width + j;
-    float2 k, v;
-    if (i == pos) {
-        k = float2(qkv[j + Width] * c - qkv[j + Width + 1] * sn,
-                   qkv[j + Width] * sn + qkv[j + Width + 1] * c);
-        v = float2(qkv[j + 2 * Width], qkv[j + 2 * Width + 1]);
-    } else {
-        k = float2(cache[at], cache[at + 1]);
-        v = float2(cache[at + Width], cache[at + Width + 1]);
-    }
-    updated[at] = k.x;
-    updated[at + 1] = k.y;
-    updated[at + Width] = v.x;
-    updated[at + Width + 1] = v.y;
-    float d = simd_sum(dot(q, k));
-    float next = max(hi, d), f = fast::exp(hi - next), g = fast::exp(d - next);
-    total = total * f + v * g;
-    mass = mass * f + g;
-    hi = next;
+// Keep the cached rows branch-free. Only one SIMD group visits the new
+// position, after its last cached row, preserving the softmax order.
+const device float2 *src = reinterpret_cast<const device float2 *>(cache);
+device float2 *dst = reinterpret_cast<device float2 *>(updated);
+for (uint i = split; i < pos; i += 16) {
+    uint at = i * Width + j / 2;
+    float2 k = src[at], v = src[at + Width / 2];
+    dst[at] = k;
+    dst[at + Width / 2] = v;
+    phonon_accumulate(q, k, v, hi, mass, total);
+}
+if (split == pos % 16) {
+    uint at = pos * Width + j / 2;
+    float2 k = float2(qkv[j + Width] * c - qkv[j + Width + 1] * sn,
+                      qkv[j + Width] * sn + qkv[j + Width + 1] * c);
+    float2 v = float2(qkv[j + 2 * Width], qkv[j + 2 * Width + 1]);
+    dst[at] = k;
+    dst[at + Width / 2] = v;
+    phonon_accumulate(q, k, v, hi, mass, total);
 }
 part[66 * split + lane * 2] = total.x;
 part[66 * split + lane * 2 + 1] = total.y;

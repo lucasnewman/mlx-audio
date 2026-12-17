@@ -6,12 +6,13 @@ import threading
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
 from functools import partial
+from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
-from ..transformer import BlockCache, create_additive_causal_mask
+from ..transformer import create_additive_causal_mask
 from . import kernels
 from .model import Codec, Flow, check_layout
 from .quantized import Packed
@@ -118,6 +119,8 @@ class Warmup:
                     # A cache miss or a lazy load stays on the worker.
                     if self.pipeline is not None:
                         try:
+                            if model is not None and model.flow_lm.voice_name is None:
+                                pipeline.prime_speaker(model)
                             pipeline.prime(local=True)
                         except Exception:
                             logging.getLogger(__name__).warning(
@@ -194,45 +197,44 @@ class Warmup:
             )
 
 
-class _PromptCache(BlockCache):
-    """Capture a single prompt pass without allocating a growing KV cache."""
-
-    def __init__(self, mask, prefix=None):
-        self.offset = 0 if prefix is None else prefix[0].shape[2]
-        self.mask = mask
-        self.state = prefix
-
-    def update_and_fetch(self, keys, values):
-        if self.offset:
-            # A speaker prompt is shared by every sentence. Append text in
-            # private arrays without advancing or overwriting its cache.
-            keys = mx.concatenate([self.state[0], keys], axis=2)
-            values = mx.concatenate([self.state[1], values], axis=2)
-        self.state = keys, values
-        return self.state
-
-
-def _prefill(lm, prompt, capacity, prefix=()):
-    # Keep the regular transformer for the prompt. Pack both halves of
-    # each layer's KV state into one contiguous row per position.
-    n = prompt.shape[1]
+def _prefill(lm, prompt, capacity, prefix=(), *, angles=None):
+    """Run the prompt transformer up to the last KV projection."""
+    _, n, width = prompt.shape
     offset = prefix[0][0].shape[2] if prefix else 0
+    length = offset + n
+    if angles is None:
+        angles = kernels.prompt_angles(length)
+    if length > min(capacity, angles.shape[0]):
+        raise ValueError("Phonon prompt exceeds the prepared capacity")
     mask = (
         create_additive_causal_mask(n, offset).astype(prompt.dtype) if n > 1 else None
     )
-    caches = [
-        _PromptCache(mask, prefix[i] if prefix else None)
-        for i in range(len(lm.transformer.layers))
-    ]
-    lm.transformer(prompt, caches)
-    length = offset + n
-    result = []
-    for cache in caches:
-        kv = mx.concatenate(
-            [x[0].transpose(1, 0, 2).reshape(length, -1) for x in cache.state], axis=-1
+    empty = mx.zeros((1, width // 64, 0, 64))
+    layers = lm.transformer.layers
+    x = prompt
+    caches = []
+    for i, layer in enumerate(layers):
+        attn = layer.self_attn
+        qkv = attn.in_proj(layer.norm1(x))
+        query, kv = kernels.pack_prompt(
+            qkv, angles, prefix[i] if prefix else (empty, empty), capacity
         )
-        result.append(mx.pad(kv, [(0, capacity - length), (0, 0)]))
-    return result
+        caches.append(kv)
+        if i == len(layers) - 1:
+            break
+        keys, values = (
+            z.reshape(1, length, width // 64, 64).swapaxes(1, 2)
+            for z in mx.split(kv[:length], 2, axis=-1)
+        )
+        out = mx.fast.scaled_dot_product_attention(
+            query.swapaxes(1, 2), keys, values, scale=attn.scale, mask=mask
+        )
+        x = x + attn.out_proj(out.swapaxes(1, 2).reshape(prompt.shape))
+        x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
+        if i == 1:
+            # Overlap the first two layers with building the remaining graph.
+            mx.async_eval(x, caches)
+    return caches
 
 
 _graph_ids = itertools.count()
@@ -317,7 +319,15 @@ class Pipeline:
         mx.synchronize()
         # Prompt lengths vary, so avoid tracing the transformer for each size.
         self.conditioner = lm.conditioner
-        self.prefill = partial(_prefill, lm)
+        self.angles = kernels.prompt_angles(1024 + 256)
+        mx.eval(self.angles)
+        self.prefill = partial(_prefill, lm, angles=self.angles)
+        self._speaker = None
+        self._default_voice = (
+            Path(model.config.model_path) / "default-voice.safetensors"
+            if lm.voice_name is None and model.config.model_path
+            else None
+        )
         self.first = _compile_block(self.flow, self.codec, 1)
         self.block = _compile_block(self.flow, self.codec, count)
         # A local stream is valid only on the thread that primed it. Other
@@ -328,6 +338,13 @@ class Pipeline:
     def warmup(self):
         # One frame visits every projection. Use only private state and no
         # public random draws, prompts or model-owned streaming caches.
+        # Metal binds small constant inputs differently from a full speaker
+        # prefix. Trace the binding used by this checkpoint's default voice.
+        offset = 16 if self.flow.direct else 0
+        blank = mx.zeros((1, self.width // 64, offset, 64))
+        kernels.pack_prompt(
+            mx.zeros((1, 8, 3 * self.width)), self.angles, (blank, blank), offset + 8
+        )
         ctl = mx.array([0, 1, 2, 0, 4], mx.float32)
         _, _, latent, _ = self.flow.step(
             mx.zeros((self.width,)),
@@ -364,7 +381,14 @@ class Pipeline:
         deadline = time.monotonic() + _LOCAL_PRIME_BUDGET
         tokens = self.conditioner.prepare(" test" * 48)
         prompt = self.conditioner(tokens).astype(mx.float32)
-        mx.async_eval(self.prefill(prompt, _MIN_CAPACITY), self.first(*args))
+        speaker = self._speaker
+        if speaker is None:
+            cache = self.prefill(prompt, _MIN_CAPACITY)
+        else:
+            prefix = speaker[1]
+            length = prefix[0][0].shape[2] + prompt.shape[1]
+            cache = self.prefill(prompt, max(_MIN_CAPACITY, length), prefix)
+        mx.async_eval(cache, self.first(*args))
         stream = mx.new_stream(mx.gpu)
         with mx.stream(stream):
             for _ in range(_LOCAL_PASSES):
@@ -373,6 +397,54 @@ class Pipeline:
                     break
         mx.synchronize()
         self._local.stream = stream
+
+    def _default_prefix(self, model):
+        path = self._default_voice
+        stat = path.stat()
+        key = (
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+        )
+        cached = self._speaker
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        prompt = model._load_audio_prompt(path)
+        if not 0 < prompt.shape[1] <= 1024:
+            return None
+        caches = model.flow_lm.make_cache()
+        model.flow_lm.transformer(prompt.astype(mx.float32), caches)
+        prefix = tuple(c.state for c in caches)
+        # Materialize before publishing to a caller on another stream.
+        mx.eval(prefix)
+        self._speaker = (key, prefix)
+        return prefix
+
+    def prime_speaker(self, model):
+        # A missing or malformed optional sidecar must not break other voices.
+        if self._default_voice is not None and self._default_voice.is_file():
+            try:
+                self._default_prefix(model)
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "Unable to prepare the default voice", exc_info=True
+                )
+
+    def speaker_state(self, model, path):
+        # Only the checkpoint's own sidecar may be retained by the pipeline.
+        prefix = self._default_prefix(model) if path == self._default_voice else None
+        if prefix is None:
+            return model.get_state_for_audio_prompt(path)
+        state = model.init_state()
+        # A grouped sentence can grow its own cache without changing the
+        # speaker state. Match the regular prefill's public RNG draw.
+        for cache, pair in zip(state["flow_cache"], prefix):
+            cache.state = pair
+        mx.random.normal((1, model.flow_lm.ldim))
+        return state
 
     def _decode(self, *args):
         batch = self.block(*args)
@@ -410,6 +482,8 @@ class Pipeline:
         capacity = max(_MIN_CAPACITY, 1 << (required - 1).bit_length())
         ctl = mx.array([0, n, limit, tail, model.eos_threshold], mx.float32)
         cache = self.prefill(prompt, capacity, prefix)
+        # Start GPU prefill while the caller builds the first decoder graph.
+        mx.async_eval(cache)
         std = mx.array(model.temp**0.5, mx.float32)
         batch = self.first(
             cond,

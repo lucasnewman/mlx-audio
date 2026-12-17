@@ -80,6 +80,7 @@ def synthetic_pipeline(stop, limit):
     """Use split keys as packets so an incorrect lookahead is observable."""
     pipeline = object.__new__(Pipeline)
     pipeline._local = threading.local()
+    pipeline._speaker = None
     pipeline.width = 256
     pipeline.count = 28
     pipeline.worker = ThreadPoolExecutor(max_workers=1)
@@ -478,6 +479,31 @@ def test_prompt_cache_matches_growing_cache(length):
                 actual.reshape(length, 4, 64), expected[0].transpose(1, 0, 2)
             )
         np.testing.assert_array_equal(layer[length:], 0)
+
+
+@pytest.mark.parametrize("width", [256, 384])
+def test_prompt_packs_strided_speaker_and_last_position(width):
+    from mlx_audio.tts.models.pocket_tts.phonon import _prefill
+    from mlx_audio.tts.models.pocket_tts.transformer import StreamingTransformer
+
+    transformer = StreamingTransformer(width, width // 64, 2, 4 * width)
+    lm = SimpleNamespace(transformer=transformer)
+    prompt = mx.random.normal((1, 256, width), key=mx.random.key(42))
+    caches = transformer.make_cache()
+    prefix = []
+    for i, cache in enumerate(caches):
+        kv = mx.random.normal((2, 1, width // 64, 1031, 64), key=mx.random.key(i))
+        cache.state = kv[0, :, :, :1024], kv[1, :, :, :1024]
+        prefix.append(cache.state)
+    packed = _prefill(lm, prompt, 1280, prefix, angles=kernels.prompt_angles(1280))
+    transformer(prompt, caches)
+    for result, cache in zip(packed, caches):
+        for x, y in zip(mx.split(result, 2, axis=-1), cache.state):
+            np.testing.assert_array_equal(
+                x, y[0].transpose(1, 0, 2).reshape(1280, width)
+            )
+    with pytest.raises(ValueError, match="capacity"):
+        _prefill(lm, prompt, 1279, prefix)
 
 
 @pytest.mark.parametrize("width", [256, 384])
