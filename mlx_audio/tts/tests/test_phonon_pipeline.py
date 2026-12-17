@@ -302,6 +302,73 @@ def test_packed_graphs_reused_on_workers_keep_their_own_weights():
         del project
 
 
+def test_initial_attention_matches_empty_window_and_next_packet():
+    x = mx.random.normal((16, 128), key=mx.random.key(42))
+    w = mx.random.normal((384, 128), key=mx.random.key(43)) / 12
+    norm = mx.random.normal((256,), key=mx.random.key(44))
+    first = mx.array([0, 7, 42, 3, 4], mx.float32)
+    qkv = kernels.matrix(kernels.normalize(x, norm), w)[0]
+    expected, history = kernels.window(qkv, mx.zeros((256, 256)), first)
+    actual, kv = kernels.initial_attention(x, w, norm)
+    np.testing.assert_array_equal(kv, history)
+    np.testing.assert_array_equal(actual, expected)
+    # A single packet can also follow nonempty history. Its size alone
+    # must never cause the previous keys and values to be discarded.
+    second = mx.array([1, 7, 42, 3, 4], mx.float32)
+    following, updated = kernels.window(qkv, kv, second)
+    np.testing.assert_array_equal(updated[-32:-16], history[-16:])
+    assert not mx.array_equal(actual, following).item()
+
+
+@pytest.mark.parametrize("packets", [1, 28])
+def test_codec_ffn_matches_separate_projections(packets):
+    def random(seed, *shape):
+        return mx.random.normal(shape, key=mx.random.key(seed)) / 10
+
+    rows = 16 * packets
+    x = random(0, rows, 128)
+    att = random(1, rows, 128)
+    proj = random(2, 128, 128)
+    up = random(3, 384, 128)
+    down = random(4, 128, 384)
+    norm = random(5, 256)
+    scales = [random(6, 128), random(7, 128)]
+    residual = kernels.matrix(att, proj, skip=x, scale=scales[0])[0]
+    h = kernels.matrix(kernels.normalize(residual, norm), up, act=1)[0]
+    expected = kernels.matrix(h, down, skip=residual, scale=scales[1])[0]
+    actual = kernels.codec_ffn(x, att, proj, up, down, norm, scales)
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("packed_idx", [0, 1, 2, 3])
+def test_initial_mixed_codec_preserves_packed_projection(packed_idx):
+    from mlx_audio.tts.models.pocket_tts.phonon.model import Layer
+
+    def weight(i, n, k):
+        if i == packed_idx:
+            return Packed.from_layer(nn.QuantizedLinear(k, n, False, 32, 4))
+        return mx.random.normal((n, k), key=mx.random.key(i)) / 12
+
+    dims = [(384, 128), (128, 128), (384, 128), (128, 384)]
+    q, o, f, g = (weight(i, *shape) for i, shape in enumerate(dims))
+    norm = mx.concatenate([mx.ones(128), mx.zeros(128)])
+    scale = mx.full((128,), 0.1)
+    layer = SimpleNamespace(
+        weights=(q, o, f, g), norms=(norm, norm), scales=(scale, scale)
+    )
+    x = mx.random.normal((16, 128), key=mx.random.key(42))
+    empty = mx.zeros((256, 256))
+    ctl = mx.array([0, 7, 42, 3, 4], mx.float32)
+    actual, kv = Layer.batch(layer, x, ctl, empty, initial=True)
+    qkv = kernels.matrix(kernels.normalize(x, norm), q)[0]
+    att, expected_kv = kernels.window(qkv, empty, ctl)
+    residual = kernels.matrix(att, o, skip=x, scale=scale)[0]
+    h = kernels.matrix(kernels.normalize(residual, norm), f, act=1)[0]
+    expected = kernels.matrix(h, g, skip=residual, scale=scale)[0]
+    np.testing.assert_array_equal(kv, expected_kv)
+    np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.parametrize("mode,bits,group", PACKINGS)
 def test_packed_mimi_tiles_match_quantized_gelu(mode, bits, group, monkeypatch):
     """Cover both tile axes, all group boundaries and a strided input."""
@@ -620,8 +687,8 @@ def test_decode_worker_errors_reach_caller():
             next(stream)
 
 
-@pytest.mark.parametrize("count", [1, 28])
-def test_decode_group_keeps_frame_order_and_state_across_tiles(count):
+@pytest.mark.parametrize("count,initial", [(1, True), (1, False), (28, False)])
+def test_decode_group_keeps_frame_order_and_state_across_tiles(count, initial):
     from mlx_audio.tts.models.pocket_tts.phonon import _compile_block
 
     # Encode the current frame in the latent. Carry a separate recurrent
@@ -630,11 +697,15 @@ def test_decode_group_keeps_frame_order_and_state_across_tiles(count):
         value = raw + cond
         return ctl + 1, value, value + cache[0][0], [cache[0] + 1]
 
-    def decode(latents, start, state):
+    def decode(latents, start, state, **kwargs):
+        assert kwargs.get("initial", False) == initial
         return mx.stack(latents[1:]), [state[0] + len(latents) - 1]
 
     block = _compile_block(
-        SimpleNamespace(step=step), SimpleNamespace(decode=decode), count
+        SimpleNamespace(step=step),
+        SimpleNamespace(decode=decode),
+        count,
+        initial=initial,
     )
     key = mx.random.key(42)
     frames, ctl, raw, prev, cache, state, last = block(

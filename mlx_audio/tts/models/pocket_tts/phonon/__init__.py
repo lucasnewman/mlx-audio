@@ -12,7 +12,6 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
-from ..transformer import create_additive_causal_mask
 from . import kernels
 from .model import Codec, Flow, check_layout
 from .quantized import Packed
@@ -197,6 +196,14 @@ class Warmup:
             )
 
 
+def _residual(x, layer, value):
+    # Fuse the residual with the dense, bias-free prompt projections.
+    # Packed and customized layers keep their own activation and weight rules.
+    if type(layer) is nn.Linear and "bias" not in layer:
+        return mx.addmm(x, value, layer.weight.T)
+    return x + layer(value)
+
+
 def _prefill(lm, prompt, capacity, prefix=(), *, angles=None):
     """Run the prompt transformer up to the last KV projection."""
     _, n, width = prompt.shape
@@ -206,9 +213,7 @@ def _prefill(lm, prompt, capacity, prefix=(), *, angles=None):
         angles = kernels.prompt_angles(length)
     if length > min(capacity, angles.shape[0]):
         raise ValueError("Phonon prompt exceeds the prepared capacity")
-    mask = (
-        create_additive_causal_mask(n, offset).astype(prompt.dtype) if n > 1 else None
-    )
+    mask = "causal" if n > 1 else None
     empty = mx.zeros((1, width // 64, 0, 64))
     layers = lm.transformer.layers
     x = prompt
@@ -229,8 +234,8 @@ def _prefill(lm, prompt, capacity, prefix=(), *, angles=None):
         out = mx.fast.scaled_dot_product_attention(
             query.swapaxes(1, 2), keys, values, scale=attn.scale, mask=mask
         )
-        x = x + attn.out_proj(out.swapaxes(1, 2).reshape(prompt.shape))
-        x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
+        x = _residual(x, attn.out_proj, out.swapaxes(1, 2).reshape(prompt.shape))
+        x = _residual(x, layer.linear2, layer.activation(layer.linear1(layer.norm2(x))))
         if i == 1:
             # Overlap the first two layers with building the remaining graph.
             mx.async_eval(x, caches)
@@ -257,7 +262,22 @@ def _compile_for_weights(fn):
     return run
 
 
-def _compile_block(flow, codec, count):
+def _compile_block(flow, codec, count, *, initial=False):
+    if initial:
+        # The first prediction always starts at frame zero. Draw just its
+        # noise vector and trace sampling, prediction and synthesis together.
+        assert count == 1
+
+        def first(cond, ctl, raw, previous, cache, state, key, std):
+            key, sub = mx.random.split(key)
+            noise = mx.random.normal((1, 32), key=sub) * std
+            start = ctl
+            ctl, raw, latent, cache = flow.step(cond, noise, ctl, raw, cache)
+            pcm, state = codec.decode([previous, latent], start, state, initial=True)
+            return [pcm[0]], ctl, raw, latent, cache, state, key
+
+        return _compile_for_weights(first)
+
     # Trace four steps once per stream, then reuse the trace seven times.
     # Queue the first tile immediately and then two at a time so the GPU
     # can work while MLX builds the rest of the group.
@@ -328,7 +348,7 @@ class Pipeline:
             if lm.voice_name is None and model.config.model_path
             else None
         )
-        self.first = _compile_block(self.flow, self.codec, 1)
+        self.first = _compile_block(self.flow, self.codec, 1, initial=True)
         self.block = _compile_block(self.flow, self.codec, count)
         # A local stream is valid only on the thread that primed it. Other
         # callers share the worker's already prepared MLX traces.
@@ -353,7 +373,10 @@ class Pipeline:
             self.bos,
             [mx.zeros((_MIN_CAPACITY, 2 * self.width)) for _ in range(6)],
         )
-        mx.eval(self.codec.decode([self.silence, latent], ctl, self.empty))
+        # Warm both the rolling window and the empty-history attention tile.
+        pair = [self.silence, latent]
+        mx.eval(self.codec.decode(pair, ctl, self.empty))
+        mx.eval(self.codec.decode(pair, ctl, self.empty, initial=True))
 
     def prime(self, *, local=False):
         """Prepare GPU programs for sampling and both decoder packet sizes."""

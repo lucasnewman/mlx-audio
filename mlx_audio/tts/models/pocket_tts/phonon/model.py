@@ -113,10 +113,15 @@ class Layer:
         x = self.o(att, ctl, skip=x)
         return self.g(self.f(x, ctl), ctl, skip=x), kv
 
-    def batch(self, x, ctl, cache):
+    def batch(self, x, ctl, cache, *, initial=False):
         q, o, f, g = self.weights
-        qkv = k.matrix(k.normalize(x, self.norms[0]), q)[0]
-        att, kv = k.window(qkv, cache, ctl)
+        if initial and not isinstance(q, Packed):
+            att, kv = k.initial_attention(x, q, self.norms[0])
+        else:
+            qkv = k.matrix(k.normalize(x, self.norms[0]), q)[0]
+            att, kv = k.window(qkv, cache, ctl)
+        if not any(isinstance(w, Packed) for w in (o, f, g)):
+            return k.codec_ffn(x, att, o, f, g, self.norms[1], self.scales), kv
         x = k.matrix(att, o, skip=x, scale=self.scales[0])[0]
         h = k.matrix(k.normalize(x, self.norms[1]), f, act=1)[0]
         return k.matrix(h, g, skip=x, scale=self.scales[1])[0], kv
@@ -242,11 +247,11 @@ class Codec:
         ]
         mx.eval(self.taps, self.initial, self.stages, self.final, self.empty)
 
-    def decode(self, latents, ctl, state):
+    def decode(self, latents, ctl, state, *, initial=False):
         x = k.upsample(latents, self.taps)
         update = []
         for i, layer in enumerate(self.layers):
-            x, kv = layer.batch(x, ctl, cache=state[i])
+            x, kv = layer.batch(x, ctl, cache=state[i], initial=initial)
             update.append(kv)
 
         # Each convolution retains just the left context needed at the next call.

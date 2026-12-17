@@ -657,6 +657,7 @@ class Model(nn.Module):
             voices = {
                 p.stem.lower(): p
                 for directory in (root / "voices", root / "embeddings")
+                if directory.is_dir()
                 for p in sorted(directory.glob("*.safetensors"))
             }
             default_voice = root / "default-voice.safetensors"
@@ -868,10 +869,15 @@ def _skip_closers(list_of_tokens: list[int], segment_start_idx: int, tokenizer) 
 def split_into_best_sentences(tokenizer, text_to_generate: str) -> list[str]:
     text_to_generate, _ = prepare_text_prompt(text_to_generate)
     text_to_generate = text_to_generate.strip()
-    # Index the host list instead of scheduling a device slice and waiting
-    # for its result just to read back the tokenizer’s own integer IDs.
-    list_of_tokens = tokenizer(text_to_generate).tokens.tolist()[0]
-    _, *end_of_sentence_tokens = tokenizer(".!...?").tokens.tolist()[0]
+
+    # Split on the host. Custom tokenizers may only expose TokenizedText.
+    def ids(text):
+        if hasattr(tokenizer, "encode_ids"):
+            return tokenizer.encode_ids(text)
+        return tokenizer(text).tokens.tolist()[0]
+
+    list_of_tokens = ids(text_to_generate)
+    _, *end_of_sentence_tokens = ids(".!...?")
 
     end_of_sentences_indices = [0]
     previous_was_end_of_sentence_token = False

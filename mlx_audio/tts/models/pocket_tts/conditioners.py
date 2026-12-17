@@ -110,8 +110,11 @@ class SentencePieceTokenizer:
                 f"but n_bins={n_bins} was specified"
             )
 
+    def encode_ids(self, text: str) -> list[int]:
+        return self.sp.encode(text, out_type=int)
+
     def __call__(self, text: str) -> TokenizedText:
-        tokens = self.sp.encode(text, out_type=int)
+        tokens = self.encode_ids(text)
         return TokenizedText(mx.array([tokens], dtype=mx.int32))
 
     def decode(self, tokens: list[int]) -> str:
@@ -126,8 +129,11 @@ class HuggingFaceTokenizer:
         if self.tokenizer.get_vocab_size() != n_bins:
             raise ValueError("Tokenizer vocabulary does not match n_bins.")
 
+    def encode_ids(self, text: str) -> list[int]:
+        return self.tokenizer.encode(text, add_special_tokens=False).ids
+
     def __call__(self, text: str) -> TokenizedText:
-        tokens = self.tokenizer.encode(text, add_special_tokens=False).ids
+        tokens = self.encode_ids(text)
         return TokenizedText(mx.array([tokens], dtype=mx.int32))
 
     def decode(self, tokens: list[int]) -> str:

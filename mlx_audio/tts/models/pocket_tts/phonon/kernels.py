@@ -541,6 +541,189 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False):
     )
 
 
+# With no history, the whole 16-row causal window fits in threadgroup
+# memory. Each of the two heads owns one group. Write the same right-aligned
+# cache as window() so the next packet can use the regular rolling window.
+_INITIAL_ATTENTION = """
+if (group.x >= 2) {
+    // All 240 unused rows of the 256-row cache.
+    kv[(group.x - 2) * 512 + t] = 0;
+    return;
+}
+uint head = group.x * 64, simd = t / 32;
+threadgroup float input[16 * 128], qkv[16 * 192];
+float sum = 0, sq = 0;
+for (uint j = lane; j < 128; j += 32) {
+    float a = x[simd * 128 + j];
+    sum += a;
+    sq += a * a;
+}
+float mean = simd_sum(sum) / 128;
+float inv = rsqrt(max(0.f, simd_sum(sq) / 128 - mean * mean) + 1e-5f);
+for (uint j = lane; j < 128; j += 32) {
+    uint i = simd * 128 + j;
+    input[i] = (x[i] - mean) * inv * norm[j] + norm[128 + j];
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Project the 64 columns of Q, K and V belonging to this head.
+for (uint tile = simd; tile < 48; tile += 16) {
+    uint row = tile / 24 * 8, col = tile % 24 * 8;
+    uint channel = col / 64 * 128 + head + col % 64;
+    simdgroup_float8x8 z(0.f);
+    for (uint j = 0; j < 128; j += 8) {
+        simdgroup_float8x8 a, b;
+        simdgroup_load(a, input + row * 128 + j, 128);
+        simdgroup_load(b, w + channel * 128 + j, 128, ulong2(0), true);
+        simdgroup_multiply_accumulate(z, a, b, z);
+    }
+    simdgroup_store(z, qkv + row * 192 + col, 192);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint at = simd * 192 + lane * 2;
+float angle = float(simd) * fast::exp(-0.28782313662f * float(lane));
+float c = fast::cos(angle), s = fast::sin(angle);
+float q = qkv[at], r = qkv[at + 1], k = qkv[at + 64], l = qkv[at + 65];
+qkv[at] = q * c - r * s;
+qkv[at + 1] = q * s + r * c;
+qkv[at + 64] = k * c - l * s;
+qkv[at + 65] = k * s + l * c;
+uint slot = (240 + simd) * 256 + head + lane * 2;
+kv[slot] = qkv[at + 64];
+kv[slot + 1] = qkv[at + 65];
+kv[slot + 128] = qkv[at + 128];
+kv[slot + 129] = qkv[at + 129];
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Reuse the normalization buffer for the 16 x 16 attention matrix.
+threadgroup float *scores = input;
+if (simd < 4) {
+    uint row = simd / 2 * 8, col = simd % 2 * 8;
+    simdgroup_float8x8 dot(0.f);
+    for (uint j = 0; j < 64; j += 8) {
+        simdgroup_float8x8 a, b;
+        simdgroup_load(a, qkv + row * 192 + j, 192);
+        simdgroup_load(b, qkv + col * 192 + 64 + j, 192, ulong2(0), true);
+        simdgroup_multiply_accumulate(dot, a, b, dot);
+    }
+    simdgroup_store(dot, scores + row * 16 + col, 16);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float score = lane <= simd ? scores[simd * 16 + lane] * 0.125f : -1.e30f;
+float z = fast::exp(score - simd_max(score));
+float scale = 1 / simd_sum(z);
+if (lane < 16) scores[simd * 16 + lane] = z * scale;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint row = simd / 8 * 8, col = simd % 8 * 8;
+simdgroup_float8x8 val(0.f);
+for (uint j = 0; j < 16; j += 8) {
+    simdgroup_float8x8 a, b;
+    simdgroup_load(a, scores + row * 16 + j, 16);
+    simdgroup_load(b, qkv + 128 + j * 192 + col, 192);
+    simdgroup_multiply_accumulate(val, a, b, val);
+}
+simdgroup_store(val, att + row * 128 + head + col, 128);
+"""
+
+
+def initial_attention(x, weight, norm):
+    assert x.shape == (16, 128)
+    return call(
+        "initial_attention",
+        _INITIAL_ATTENTION,
+        (2 + 240 * 256 // 512, 1),
+        512,
+        dict(x=x, w=weight, norm=norm),
+        dict(att=x.shape, kv=(256, 256)),
+    )
+
+
+# The output projection and feed-forward network operate independently on
+# each row. Keep eight rows in one group, including the 384-wide GELU
+# activations. Only the residual after the second projection leaves the GPU
+# threadgroup. This tile works for both single packets and full blocks.
+_CODEC_FFN = """
+uint simd = t / 32, row = group.x * 8, col = simd * 8;
+threadgroup float tile[8 * 128], hidden[8 * 384];
+simdgroup_float8x8 projected(0.f);
+for (uint j = 0; j < 128; j += 8) {
+    simdgroup_float8x8 a, b;
+    simdgroup_load(a, att + row * 128 + j, 128);
+    simdgroup_load(b, proj + col * 128 + j, 128, ulong2(0), true);
+    simdgroup_multiply_accumulate(projected, a, b, projected);
+}
+simdgroup_store(projected, tile + col, 128);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float residual[4];
+if (simd < 8) {
+    float sum = 0, sq = 0;
+    for (uint j = 0; j < 4; ++j) {
+        uint channel = j * 32 + lane, i = simd * 128 + channel;
+        float a = tile[i] * scale1[channel] + x[row * 128 + i];
+        residual[j] = a;
+        sum += a;
+        sq += a * a;
+    }
+    float mean = simd_sum(sum) / 128;
+    float inv = rsqrt(max(0.f, simd_sum(sq) / 128 - mean * mean) + 1e-5f);
+    for (uint j = 0; j < 4; ++j) {
+        uint i = j * 32 + lane;
+        tile[simd * 128 + i] = (residual[j] - mean) * inv * norm[i] + norm[128 + i];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint i = col; i < 384; i += 128) {
+    simdgroup_float8x8 z(0.f);
+    for (uint j = 0; j < 128; j += 8) {
+        simdgroup_float8x8 a, b;
+        simdgroup_load(a, tile + j, 128);
+        simdgroup_load(b, up + i * 128 + j, 128, ulong2(0), true);
+        simdgroup_multiply_accumulate(z, a, b, z);
+    }
+    simdgroup_store(z, hidden + i, 384);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint j = t; j < 8 * 384; j += 512) hidden[j] = phonon_gelu(hidden[j]);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+simdgroup_float8x8 z(0.f);
+for (uint j = 0; j < 384; j += 8) {
+    simdgroup_float8x8 a, b;
+    simdgroup_load(a, hidden + j, 384);
+    simdgroup_load(b, down + col * 384 + j, 384, ulong2(0), true);
+    simdgroup_multiply_accumulate(z, a, b, z);
+}
+simdgroup_store(z, tile + col, 128);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simd < 8) {
+    for (uint j = 0; j < 4; ++j) {
+        uint channel = j * 32 + lane, i = simd * 128 + channel;
+        result[row * 128 + i] = tile[i] * scale2[channel] + residual[j];
+    }
+}
+"""
+
+
+def codec_ffn(x, att, proj, up, down, norm, scales):
+    assert x.shape[0] % 8 == 0 and x.shape[1] == 128
+    return call(
+        "codec_ffn",
+        _CODEC_FFN,
+        (x.shape[0] // 8, 1),
+        512,
+        dict(
+            x=x,
+            att=att,
+            proj=proj,
+            up=up,
+            down=down,
+            norm=norm,
+            scale1=scales[0],
+            scale2=scales[1],
+        ),
+        dict(result=x.shape),
+    )[0]
+
+
 _ROTATE = """
 uint row = group.y, j = group.x * 64 + 2 * lane;
 uint slot = row * 2 * D + j;
