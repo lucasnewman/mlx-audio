@@ -81,6 +81,7 @@ def synthetic_pipeline(stop, limit):
     pipeline = object.__new__(Pipeline)
     pipeline._local = threading.local()
     pipeline._speaker = None
+    pipeline._prompt_layers = None
     pipeline.width = 256
     pipeline.count = 28
     pipeline.worker = ThreadPoolExecutor(max_workers=1)
@@ -300,6 +301,43 @@ def test_packed_graphs_reused_on_workers_keep_their_own_weights():
             actual = pool.submit(lambda: np.asarray(project(x))).result()
             np.testing.assert_array_equal(actual, expected)
         del project
+
+
+@pytest.mark.parametrize("phases,left", [(1, 1), (6, 2)])
+def test_convolution_prepends_history_without_changing_skip(phases, left):
+    x = mx.random.normal((17, 32), key=mx.random.key(42))
+    shape = (32, 64) if phases == 1 else (phases, 32, 64)
+    w = mx.random.normal(shape, key=mx.random.key(43))
+    history = mx.random.normal((left, 32), key=mx.random.key(44))
+    expected, skip = kernels.matrix(x, w, act=2, keep=True)
+    actual, residual = kernels.matrix(x, w, act=2, keep=True, history=history)
+    np.testing.assert_array_equal(actual, mx.concatenate([history, expected]))
+    np.testing.assert_array_equal(residual, skip)
+
+
+@pytest.mark.parametrize("start, rows", [(0, 16), (1, 448), (29, 448)])
+def test_codec_window_matches_causal_reference(start, rows):
+    qkv = mx.random.normal((rows, 384), key=mx.random.key(42))
+    cache = mx.random.normal((256, 256), key=mx.random.key(43))
+    ctl = mx.array([start, 7, 100, 3, 4], mx.float32)
+    actual, retained = kernels.window(qkv, cache, ctl)
+    query, combined = kernels.rotate(qkv, cache, ctl)
+    np.testing.assert_array_equal(retained, combined[-256:])
+
+    # Use an independent FP64 reference. GPU matmul can round the inputs.
+    def heads(x):
+        return np.asarray(x).reshape(-1, 2, 64).swapaxes(0, 1).astype(np.float64)
+
+    keys, values = (heads(x) for x in mx.split(combined, 2, axis=-1))
+    scores = (heads(query) @ keys.swapaxes(1, 2)) / 8
+    q = np.arange(rows)[:, None]
+    k = np.arange(rows + 256) - 256
+    valid = (q >= k) & (q - k < 250) & (k >= -16 * start)
+    p = np.exp(np.where(valid, scores, -np.inf))
+    ref = p / p.sum(axis=-1, keepdims=True) @ values
+    np.testing.assert_allclose(
+        actual, ref.swapaxes(0, 1).reshape(rows, 128), atol=3e-6, rtol=2e-5
+    )
 
 
 def test_initial_attention_matches_empty_window_and_next_packet():
@@ -527,6 +565,44 @@ def test_local_prime_failure_keeps_worker_available(monkeypatch):
         assert job.pipeline is pipeline
         assert not hasattr(pipeline._local, "stream")
         assert len(list(synthetic_stream(30, 70, pipeline))) == 30
+
+
+@pytest.mark.parametrize("offset", [0, 125])
+def test_compiled_prompt_only_reads_live_tokens_and_current_speaker(offset):
+    from mlx_audio.tts.models.pocket_tts.phonon import _compile_prompt, _prefill
+    from mlx_audio.tts.models.pocket_tts.transformer import StreamingTransformer
+
+    transformer = StreamingTransformer(256, 4, 6, 480)
+    layers = transformer.layers
+    flow = [
+        SimpleNamespace(
+            norms=[
+                mx.concatenate([ln.weight, ln.bias])
+                for ln in (layer.norm1, layer.norm2)
+            ]
+        )
+        for layer in layers
+    ]
+    angles = kernels.prompt_angles(512)
+    mx.eval(transformer.parameters(), angles)
+    run = _compile_prompt(layers, angles, flow)
+    for n in (9, 34, 64, 34):
+        x = mx.random.normal((1, n, 256))
+        prefix = (
+            tuple(
+                tuple(mx.random.normal((1, 4, offset, 64)) for _ in range(2))
+                for _ in layers
+            )
+            if offset
+            else ()
+        )
+        expected = _prefill(
+            SimpleNamespace(transformer=transformer), x, 512, prefix, angles=angles
+        )
+        actual = run(x, prefix)
+        assert len(actual) == len(expected)
+        for a, b in zip(actual, expected):
+            np.testing.assert_array_equal(a[: offset + n], b[: offset + n])
 
 
 @pytest.mark.parametrize("length", [1, 7, 34, 65, 256])

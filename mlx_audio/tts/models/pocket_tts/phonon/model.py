@@ -254,19 +254,23 @@ class Codec:
             x, kv = layer.batch(x, ctl, cache=state[i], initial=initial)
             update.append(kv)
 
-        # Each convolution retains just the left context needed at the next call.
-        def context(x):
-            prev = state[len(update)]
-            update.append(x[-prev.shape[0] :])
-            return mx.concatenate([prev, x])
+        # The first convolution consumes the transformer output. Subsequent
+        # convolutions write the next layer's history directly into the
+        # leading rows, avoiding a concatenation of each full activation.
+        prev = state[len(update)]
+        update.append(x[-prev.shape[0] :])
 
-        def conv(x, layer, **kw):
+        def conv(x, layer, *, save_context=True, **kw):
             w, b = layer
-            return k.matrix(x, w, bias=b, act=2, **kw)
+            history = state[len(update)] if save_context else None
+            outputs = k.matrix(x, w, bias=b, act=2, history=history, **kw)
+            if history is not None:
+                update.append(outputs[0][-history.shape[0] :])
+            return outputs
 
-        x = conv(context(x), self.initial)[0]
+        x = conv(mx.concatenate([prev, x]), self.initial)[0]
         for up, first, last in self.stages:
-            x, residual = conv(context(x), up, keep=True)
-            x = conv(context(x), first)[0]
+            x, residual = conv(x, up, keep=True)
+            x = conv(x, first, save_context=False)[0]
             x = conv(x, last, skip=residual)[0]
-        return k.waveform(context(x), self.final), update
+        return k.waveform(x, self.final), update

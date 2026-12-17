@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Optional, Union
 
@@ -27,6 +28,13 @@ from .weights import map_weights
 
 DEFAULT_AUDIO_PROMPT = "alba"
 _BLOCK_FRAMES = 28
+
+
+@lru_cache(maxsize=32)
+def _voice_paths(model_path):
+    # Reuse only the paths. Files can be added or replaced between requests.
+    root = Path(model_path)
+    return (root / "voices", root / "embeddings"), root / "default-voice.safetensors"
 
 
 class Model(nn.Module):
@@ -486,7 +494,17 @@ class Model(nn.Module):
             prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
             if pipeline is not None and not self._can_accelerate():
                 pipeline = None
-            if pipeline is not None and isinstance(prompt, Path):
+            if (
+                pipeline is not None
+                and self.flow_lm.voice_name is not None
+                and getattr(pipeline, "voices", None) is not None
+            ):
+                index = self.flow_lm.voice_name.index_for_voice(prompt)
+                model_state = {
+                    "flow_cache": self.flow_lm.make_cache(),
+                    "voice_embedding": pipeline.voices[index],
+                }
+            elif pipeline is not None and isinstance(prompt, Path):
                 model_state = pipeline.speaker_state(self, prompt)
             else:
                 model_state = self.get_state_for_audio_prompt(prompt)
@@ -593,6 +611,13 @@ class Model(nn.Module):
         for cache in caches:
             if cache.keys is None:
                 continue
+            if (
+                cache.keys.shape[2]
+                == cache.values.shape[2]
+                == cache.offset
+                == num_frames
+            ):
+                continue
             cache.keys = cache.keys[..., :num_frames, :]
             cache.values = cache.values[..., :num_frames, :]
             cache.offset = min(cache.offset, num_frames)
@@ -653,14 +678,13 @@ class Model(nn.Module):
             return load_audio(ref_audio, sample_rate=self.sample_rate)
 
         if self.config.model_path:
-            root = Path(self.config.model_path)
+            directories, default_voice = _voice_paths(self.config.model_path)
             voices = {
                 p.stem.lower(): p
-                for directory in (root / "voices", root / "embeddings")
+                for directory in directories
                 if directory.is_dir()
                 for p in sorted(directory.glob("*.safetensors"))
             }
-            default_voice = root / "default-voice.safetensors"
             if default_voice.is_file():
                 voices.setdefault("default", default_voice)
             if voice is None and voices:

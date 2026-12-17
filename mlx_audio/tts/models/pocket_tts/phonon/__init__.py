@@ -27,6 +27,7 @@ _YIELD_TIMEOUT = 0.15
 # Share a warmed trace across short and medium sentences. A prompt and
 # its generation allowance can exceed 256 positions even for 16 words.
 _MIN_CAPACITY = 512
+_PROMPT_SIZE = 64
 
 
 def prepare(model, count):
@@ -206,21 +207,34 @@ def _residual(x, layer, value):
 
 def _prefill(lm, prompt, capacity, prefix=(), *, angles=None):
     """Run the prompt transformer up to the last KV projection."""
-    _, n, width = prompt.shape
+    n = prompt.shape[1]
     offset = prefix[0][0].shape[2] if prefix else 0
     length = offset + n
     if angles is None:
         angles = kernels.prompt_angles(length)
     if length > min(capacity, angles.shape[0]):
         raise ValueError("Phonon prompt exceeds the prepared capacity")
+    layers = lm.transformer.layers
+    mid = min(2, len(layers))
+    x, caches = _prompt_stage(layers, 0, mid, angles, capacity, prompt, prefix)
+    if mid < len(layers):
+        mx.async_eval(x, caches)
+        _, tail = _prompt_stage(layers, mid, len(layers), angles, capacity, x, prefix)
+        caches.extend(tail)
+    return caches
+
+
+def _prompt_stage(layers, start, end, angles, capacity, x, prefix, *, norms=None):
+    _, n, width = x.shape
+    length = n + (prefix[0][0].shape[2] if prefix else 0)
     mask = "causal" if n > 1 else None
     empty = mx.zeros((1, width // 64, 0, 64))
-    layers = lm.transformer.layers
-    x = prompt
     caches = []
-    for i, layer in enumerate(layers):
+    for i in range(start, end):
+        layer = layers[i]
         attn = layer.self_attn
-        qkv = attn.in_proj(layer.norm1(x))
+        norm1, norm2 = norms[i] if norms is not None else (layer.norm1, layer.norm2)
+        qkv = attn.in_proj(norm1(x))
         query, kv = kernels.pack_prompt(
             qkv, angles, prefix[i] if prefix else (empty, empty), capacity
         )
@@ -234,12 +248,46 @@ def _prefill(lm, prompt, capacity, prefix=(), *, angles=None):
         out = mx.fast.scaled_dot_product_attention(
             query.swapaxes(1, 2), keys, values, scale=attn.scale, mask=mask
         )
-        x = _residual(x, attn.out_proj, out.swapaxes(1, 2).reshape(prompt.shape))
-        x = _residual(x, layer.linear2, layer.activation(layer.linear1(layer.norm2(x))))
-        if i == 1:
-            # Overlap the first two layers with building the remaining graph.
-            mx.async_eval(x, caches)
-    return caches
+        x = _residual(x, attn.out_proj, out.swapaxes(1, 2).reshape(x.shape))
+        x = _residual(x, layer.linear2, layer.activation(layer.linear1(norm2(x))))
+    return x, caches
+
+
+def _compile_prompt(layers, angles, flow_layers):
+    """Reuse the same three two-layer traces for common sentence lengths."""
+    # All activations here are FP32. Reuse the flow decoder's FP32 norm
+    # parameters and keep the original model and its projections untouched.
+    params = [[mx.split(pair, 2) for pair in layer.norms] for layer in flow_layers]
+    mx.eval(params)
+
+    def norm(pair, eps):
+        return lambda x: mx.fast.layer_norm(x, *pair, eps)
+
+    norms = [
+        (norm(first, layer.norm1.eps), norm(second, layer.norm2.eps))
+        for layer, (first, second) in zip(layers, params)
+    ]
+    stages = [
+        _compile_for_weights(
+            partial(_prompt_stage, layers, i, i + 2, angles, _MIN_CAPACITY, norms=norms)
+        )
+        for i in range(0, len(layers), 2)
+    ]
+
+    def run(x, prefix):
+        # Causal attention cannot see right padding. The flow decoder gets
+        # the true length and overwrites the first padded slot on step zero.
+        if x.shape[1] < _PROMPT_SIZE:
+            x = mx.pad(x, [(0, 0), (0, _PROMPT_SIZE - x.shape[1]), (0, 0)])
+        caches = []
+        for stage in stages:
+            x, kv = stage(x, prefix)
+            caches.extend(kv)
+            if stage is not stages[-1]:
+                mx.async_eval(x, kv)
+        return caches
+
+    return run
 
 
 _graph_ids = itertools.count()
@@ -337,11 +385,22 @@ class Pipeline:
         mx.eval(self.silence)
         # Finish the queued projection buffers before another thread uses them.
         mx.synchronize()
-        # Prompt lengths vary, so avoid tracing the transformer for each size.
         self.conditioner = lm.conditioner
         self.angles = kernels.prompt_angles(1024 + 256)
         mx.eval(self.angles)
         self.prefill = partial(_prefill, lm, angles=self.angles)
+        self._prompt_layers = None
+        if not any(
+            isinstance(w, Packed) for layer in self.flow.layers for w in layer.weights
+        ):
+            self._prompt_layers = lm.transformer.layers
+        self.voices = None
+        if lm.voice_name is not None:
+            self.voices = tuple(
+                lm.voice_name(mx.array([i], mx.int32))
+                for i in range(len(lm.voice_name.names))
+            )
+            mx.eval(self.voices)
         self._speaker = None
         self._default_voice = (
             Path(model.config.model_path) / "default-voice.safetensors"
@@ -404,12 +463,20 @@ class Pipeline:
         deadline = time.monotonic() + _LOCAL_PRIME_BUDGET
         tokens = self.conditioner.prepare(" test" * 48)
         prompt = self.conditioner(tokens).astype(mx.float32)
-        speaker = self._speaker
-        if speaker is None:
-            cache = self.prefill(prompt, _MIN_CAPACITY)
+        prefix = self._speaker[1] if self._speaker is not None else ()
+        offset = prefix[0][0].shape[2] if prefix else 0
+        length = offset + prompt.shape[1]
+        fast_prompt = None
+        if (
+            self._prompt_layers is not None
+            and 8 < prompt.shape[1] <= _PROMPT_SIZE
+            and offset + _PROMPT_SIZE <= _MIN_CAPACITY
+        ):
+            fast_prompt = _compile_prompt(
+                self._prompt_layers, self.angles, self.flow.layers
+            )
+            cache = fast_prompt(prompt, prefix)
         else:
-            prefix = speaker[1]
-            length = prefix[0][0].shape[2] + prompt.shape[1]
             cache = self.prefill(prompt, max(_MIN_CAPACITY, length), prefix)
         mx.async_eval(cache, self.first(*args))
         stream = mx.new_stream(mx.gpu)
@@ -419,6 +486,8 @@ class Pipeline:
                 if time.monotonic() >= deadline:
                     break
         mx.synchronize()
+        self._local.prompt = fast_prompt
+        self._local.offset = offset
         self._local.stream = stream
 
     def _default_prefix(self, model):
@@ -504,7 +573,18 @@ class Pipeline:
         required = limit + max(n, self.count - 1)
         capacity = max(_MIN_CAPACITY, 1 << (required - 1).bit_length())
         ctl = mx.array([0, n, limit, tail, model.eos_threshold], mx.float32)
-        cache = self.prefill(prompt, capacity, prefix)
+        fast_prompt = getattr(self._local, "prompt", None)
+        # Short prompts use a different attention implementation. Keep them,
+        # larger caches and other speaker lengths on the exact-shape path.
+        if (
+            fast_prompt is not None
+            and 8 < prompt.shape[1] <= _PROMPT_SIZE
+            and capacity == _MIN_CAPACITY
+            and n - prompt.shape[1] == self._local.offset
+        ):
+            cache = fast_prompt(prompt, prefix)
+        else:
+            cache = self.prefill(prompt, capacity, prefix)
         # Start GPU prefill while the caller builds the first decoder graph.
         mx.async_eval(cache)
         std = mx.array(model.temp**0.5, mx.float32)

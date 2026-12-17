@@ -427,6 +427,14 @@ def normalize(x, params):
 # Each SIMD group computes a 16x16 tile. A row stride smaller than K
 # turns the same projection into a causal convolution over adjacent rows.
 _MATRIX = """
+// Prefix the activation with the next convolution's left context. Only
+// the first phase of the first row tile copies these one or two rows.
+if (History && !group.y && group.x < N / 16) {
+    for (uint j = lane; j < History * 16; j += 32) {
+        uint at = (j / 16) * N + group.x * 16 + j % 16;
+        result[at] = history[at];
+    }
+}
 uint phase = group.x / (N / 16), col = (group.x * 16) % N, row = group.y * 16;
 const device float *inputTile = x + row * Stride;
 const device float *weight = w + (phase * N + col) * K;
@@ -455,17 +463,17 @@ for (uint i = lane / 16; i < 16; i += 2) {
     float v = tile[16 * i + lane % 16] * scale + bias;
     if (Act == 1) v = phonon_gelu(v);
     if (Skip) v += residual[o];
-    result[o] = (Act == 2 && v < 0) ? fast::exp(v) - 1 : v;
+    result[History * N + o] = (Act == 2 && v < 0) ? fast::exp(v) - 1 : v;
     // RESIDUAL
 }
 """
 
 
-def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False):
+def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False, history=None):
     if isinstance(w, Packed):
         # Only transformer projections in Mimi are packed. The causal
         # convolutions continue to use their dense, overlapping tiles.
-        assert not keep and bias is None and act in (0, 1)
+        assert not keep and history is None and bias is None and act in (0, 1)
         n, k = w.shape
         if (
             x.ndim == 2
@@ -512,7 +520,9 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False):
     rows = x.shape[0] + 1 - k // stride
     assert rows % 16 == 0 and rows > 0 and n % 16 == 0 and k % stride == 0
     shape = (rows * phases, n)
-    outputs = dict(result=shape)
+    left = 0 if history is None else history.shape[0]
+    assert history is None or history.shape == (left, n)
+    outputs = dict(result=(left + shape[0], n))
     code = _MATRIX
     if keep:
         outputs["original"] = shape
@@ -528,8 +538,10 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False):
             b=x if bias is None else bias,
             mult=x if scale is None else scale,
             residual=x if skip is None else skip,
+            history=x if history is None else history,
         ),
         outputs,
+        History=left,
         K=k,
         N=n,
         Stride=stride,
@@ -766,25 +778,26 @@ def rotate(qkv, prev, ctl):
 
 # Codec attention uses 8-row query tiles over aligned 264-row key windows.
 # The oldest 256 rows precede the current block, avoiding a mutable ring.
-_SCORES = """
-uint h = group.x / 33, tile = group.x % 33;
-uint base = group.y * 8 + tile * 8;
-simdgroup_float8x8 c(0.f);
-const device float *q = query + group.y * 8 * 128 + h * 64;
-const device float *kv = cache + base * 256 + h * 64;
-#pragma unroll
-for (uint k = 0; k < 64; k += 8) {
-    simdgroup_float8x8 l, r;
-    simdgroup_load(l, q + k, 128);
-    simdgroup_load(r, kv + k, 256, ulong2(0), true);
-    simdgroup_multiply_accumulate(c, l, r, c);
+# Keep the 8 x 264 score tile in one threadgroup through softmax and
+# value projection. No score or probability matrix crosses a kernel boundary.
+_WINDOW = """
+uint head = group.x * 64, row = t / 32;
+threadgroup float scores[8 * 264];
+const device float *q = query + group.y * 8 * 128 + head;
+const device float *kv = cache + group.y * 8 * 256 + head;
+for (uint tile = row; tile < 33; tile += 8) {
+    simdgroup_float8x8 c(0.f);
+    for (uint j = 0; j < 64; j += 8) {
+        simdgroup_float8x8 l, r;
+        simdgroup_load(l, q + j, 128);
+        simdgroup_load(r, kv + tile * 8 * 256 + j, 256, ulong2(0), true);
+        simdgroup_multiply_accumulate(c, l, r, c);
+    }
+    simdgroup_store(c, scores + tile * 8, 264);
 }
-simdgroup_store(c, result + (group.y * 16 + h * 8) * 264 + tile * 8, 264);
-"""
-_SOFTMAX = """
-uint row = group.y % 8;
-uint pos = uint(ctl[0]) * 16 + group.y;
-uint start = (group.y / 8 * 16 + group.x * 8 + row) * 264;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint pos = uint(ctl[0]) * 16 + group.y * 8 + row;
+uint start = row * 264;
 float z[9], largest = -1.e30f;
 #pragma unroll
 for (int i = 0; i < 9; ++i) {
@@ -803,48 +816,29 @@ for (int i = 0; i < 9; ++i) {
 float inv = 1 / simd_sum(sum);
 #pragma unroll
 for (int i = 0; i < 9; ++i)
-    if (i < 8 || lane < 8) prob[start + i * 32 + lane] = z[i] * inv;
-"""
-_VALUES = """
-uint h = group.x / 8, col = (group.x % 8) * 8;
-const device float *prob = probs + (group.y * 16 + h * 8) * 264;
-const device float *v = cache + group.y * 8 * 256 + 128 + h * 64 + col;
+    if (i < 8 || lane < 8) scores[start + i * 32 + lane] = z[i] * inv;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint col = row * 8;
 simdgroup_float8x8 c(0.f);
 for (int j = 0; j < 264; j += 8) {
     simdgroup_float8x8 l, r;
-    simdgroup_load(l, prob + j, 264);
-    simdgroup_load(r, v + j * 256, 256);
+    simdgroup_load(l, scores + j, 264);
+    simdgroup_load(r, kv + j * 256 + 128 + col, 256);
     simdgroup_multiply_accumulate(c, l, r, c);
 }
-simdgroup_store(c, att + group.y * 8 * 128 + h * 64 + col, 128);
+simdgroup_store(c, att + group.y * 8 * 128 + head + col, 128);
 """
 
 
 def window(qkv, cache, ctl):
     rows = qkv.shape[0]
     q, kv = rotate(qkv, cache, ctl)
-    scores = call(
-        "scores",
-        _SCORES,
-        (66, rows // 8),
-        32,
-        dict(query=q, cache=kv),
-        dict(result=(rows * 2, 264)),
-    )[0]
-    probs = call(
-        "probabilities",
-        _SOFTMAX,
-        (2, rows),
-        32,
-        dict(scores=scores, ctl=ctl),
-        dict(prob=scores.shape),
-    )[0]
     att = call(
-        "values",
-        _VALUES,
-        (16, rows // 8),
-        32,
-        dict(probs=probs, cache=kv),
+        "window",
+        _WINDOW,
+        (2, rows // 8),
+        256,
+        dict(query=q, cache=kv, ctl=ctl),
         dict(att=(rows, 128)),
     )[0]
     return att, kv[-256:]

@@ -54,14 +54,17 @@ class VoiceNameConditioner(CategoricalConditioner):
             for key in (value, voice_id, name):
                 self._indices[key.lower()] = index
 
-    def for_voice(self, voice: str | None) -> mx.array:
+    def index_for_voice(self, voice: str | None) -> int:
         if voice is None:
             voice = "default"
         if not isinstance(voice, str) or voice.lower() not in self._indices:
             raise ValueError(
                 f"Choose one of the built-in voices: {', '.join(self.names)}"
             )
-        return self(mx.array([self._indices[voice.lower()]], dtype=mx.int32))
+        return self._indices[voice.lower()]
+
+    def for_voice(self, voice: str | None) -> mx.array:
+        return self(mx.array([self.index_for_voice(voice)], dtype=mx.int32))
 
 
 class ContinuousConditioner(nn.Module):

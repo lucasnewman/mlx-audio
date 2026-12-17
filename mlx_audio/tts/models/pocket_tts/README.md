@@ -94,7 +94,8 @@ same path for the entire request. If setup or compilation fails, grouped
 MLX stays available. Errors during accelerated generation propagate to the
 caller without replaying audio.
 
-The 4.5M model adds a built-in voice embedding to each prediction. The
+The 4.5M model prepares the nine built-in voice embeddings once and adds
+the selected embedding to each prediction. The
 6.8M and 13.3M models can prepare the checkpoint’s `default-voice.safetensors`
 during eager loading. The accelerated path reuses its speaker keys and values
 across requests until the file changes or the model reloads. Other voices
@@ -105,10 +106,18 @@ noise addition. Speaker prompts over 1,024 positions use grouped MLX.
 
 The prompt uses the MLX transformer projections and attention. A Metal
 kernel rotates the queries and keys and writes the decoder cache directly.
-Prompt processing ends at the last key and value projection. Flow and
-Mimi use `mx.fast.metal_kernel` for their projections. Mimi unpacks pairs
+Prompt processing ends at the last key and value projection. On the loading
+thread, dense prompts of 9–64 tokens can share compiled MLX operations
+when the speaker prefix length and cache capacity match the prepared
+shapes. Causal attention hides right padding. The first prediction writes
+at the actual prompt length. Other shapes and packed transformer weights
+use the exact prompt length. No user text or generated audio is cached.
+
+Flow and Mimi use `mx.fast.metal_kernel` for their projections. Mimi unpacks pairs
 of codes, reuses scales across each quantization group and applies activation
-or residual operations in the same kernel. The decoder can run one group
+or residual operations in the same kernel. Mimi computes windowed attention
+in threadgroup memory. Each convolution writes the next layer’s left context
+directly into its output buffer. The decoder can run one group
 ahead while the caller delivers packets. Other architectures, custom cache states,
 multiple flow steps and clamped noise retain the general grouped implementation.
 
