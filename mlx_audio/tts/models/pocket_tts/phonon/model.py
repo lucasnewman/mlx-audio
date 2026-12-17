@@ -1,4 +1,4 @@
-"""MLX graph for the English nine-voice Phonon checkpoint."""
+"""MLX graph for the small English Phonon checkpoints."""
 
 import mlx.core as mx
 
@@ -6,7 +6,7 @@ from . import kernels as k
 from .quantized import Packed
 
 
-def check_layout(weights):
+def check_layout(weights, width, ff_dim):
     """Check all weights before preparing the specialized MLX kernels."""
 
     def check(key, *shape):
@@ -19,7 +19,7 @@ def check_layout(weights):
                 and value.dtype not in (mx.bfloat16, mx.float16, mx.float32)
             )
         ):
-            raise ValueError(f"Invalid Phonon 4.5M shape or dtype for {key}.")
+            raise ValueError(f"Invalid Phonon shape or dtype for {key}.")
 
     def linear(key, out, *dims, bias=False):
         check(key + ".weight", out, *dims)
@@ -33,7 +33,7 @@ def check_layout(weights):
         prefix, d, f, layers = (
             ("mimi.decoder_transformer.transformer", 128, 384, 12)
             if codec
-            else ("flow_lm.transformer", 256, 480, 6)
+            else ("flow_lm.transformer", width, ff_dim, 6)
         )
         for i in range(layers):
             name = f"{prefix}.layers.{i}."
@@ -49,12 +49,12 @@ def check_layout(weights):
             linear(name + "linear2", d, f)
     for field in ("bos_emb", "emb_std", "emb_mean"):
         check("flow_lm." + field, 32)
-    linear("flow_lm.input_linear", 256, 32)
-    linear("flow_lm.out_eos", 1, 256, bias=True)
-    norm("flow_lm.out_norm", 256)
+    linear("flow_lm.input_linear", width, 32)
+    linear("flow_lm.out_eos", 1, width, bias=True)
+    norm("flow_lm.out_norm", width)
     f = "flow_lm.flow_net."
     linear(f + "input_proj", 192, 32, bias=True)
-    linear(f + "cond_embed", 192, 256, bias=True)
+    linear(f + "cond_embed", 192, width, bias=True)
     for i in range(4):
         b = f + f"res_blocks.{i}."
         norm(b + "in_ln", 192)
@@ -135,11 +135,17 @@ class Flow:
         self.input = linear("flow_lm.input_linear")
         self.layers = [Layer(w, f"flow_lm.transformer.layers.{i}") for i in range(6)]
         f = "flow_lm.flow_net."
-        emb = model.flow_lm.flow_net.time_embed
-        time = (emb[0](mx.zeros((1, 1))) + emb[1](mx.ones((1, 1)))) / 2
+        # Only the one-step LSD head conditions on the endpoints and adds
+        # its prediction to the input noise. Drifting predicts the latent.
+        self.direct = model.flow_lm.flow_type == "drifting"
+        bias = w[f + "cond_embed.bias"]
+        if not self.direct:
+            emb = model.flow_lm.flow_net.time_embed
+            time = (emb[0](mx.zeros((1, 1))) + emb[1](mx.ones((1, 1)))) / 2
+            bias = bias + time[0]
         self.condition = k.join_linear(
             [w[f + "cond_embed.weight"], w["flow_lm.out_eos.weight"]],
-            [w[f + "cond_embed.bias"] + time[0], w["flow_lm.out_eos.bias"]],
+            [bias, w["flow_lm.out_eos.bias"]],
             norm=norm("flow_lm.out_norm"),
             activation=2,
         )
@@ -174,7 +180,7 @@ class Flow:
             mid = first(h, ctl, mod=ada, offset=i * 576)
             h = last(mid, ctl, skip=h, mod=ada, offset=i * 576 + 384)
         delta = self.final(h, ctl, mod=ada, offset=4 * 576)
-        raw, latent, ctl = k.emit(delta, noise, y, self.stats, ctl)
+        raw, latent, ctl = k.emit(delta, noise, y, self.stats, ctl, direct=self.direct)
         return ctl, raw, latent, updated
 
 

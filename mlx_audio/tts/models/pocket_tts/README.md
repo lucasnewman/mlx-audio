@@ -66,8 +66,8 @@ flow steps and pass their latents to Mimi in one call. The streaming interval
 controls the packet size. Packets can arrive in bursts, so buffer them for
 playback. The first call can take longer while MLX traces the graph.
 
-On Apple silicon the 4.5M nine-voice checkpoint automatically warms up
-a dedicated worker for each model. It uses scratch buffers and a private
+On Apple silicon the 4.5M, 6.8M and 13.3M English checkpoints automatically
+warm up a dedicated worker per model. It uses scratch buffers and a private
 random key to prepare both decoder packet sizes. Short and medium sentences
 share a 512-position cache shape so they can reuse the prepared traces.
 
@@ -94,6 +94,12 @@ same path for the entire request. If setup or compilation fails, grouped
 MLX stays available. Errors during accelerated generation propagate to the
 caller without replaying audio.
 
+The 4.5M model adds a built-in voice embedding to each prediction. The
+6.8M and 13.3M models prefill the speaker prompt once per request. Each
+sentence attends to the same speaker prefix and its own text. These models
+predict the latent directly, without the 4.5M timestep embeddings or final
+noise addition. Speaker prompts over 1,024 positions use grouped MLX.
+
 The standard MLX transformer handles the prompt. Flow and
 Mimi use `mx.fast.metal_kernel` for their projections. Mimi unpacks pairs
 of codes, reuses scales across each quantization group and applies activation
@@ -104,7 +110,8 @@ multiple flow steps and clamped noise retain the general grouped implementation.
 The optimized projections accept dense FP32, FP16 and BF16 weights and the
 following MLX weight formats, including per-layer combinations. The runtime
 keeps a second packed copy of projection weights alongside their metadata
-for the kernels. The dot products accumulate in FP32.
+for the kernels. The 6.8M and 13.3M transformer projections read BF16
+weights directly when available. The dot products accumulate in FP32.
 
 | Format | Bits | Group sizes |
 |---|---|---|

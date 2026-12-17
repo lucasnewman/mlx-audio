@@ -10,7 +10,10 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
-from mlx_audio.tts.models.pocket_tts.conditioners import ContinuousConditioner
+from mlx_audio.tts.models.pocket_tts.conditioners import (
+    CategoricalConditioner,
+    ContinuousConditioner,
+)
 from mlx_audio.tts.models.pocket_tts.phonon import Pipeline, kernels
 from mlx_audio.tts.models.pocket_tts.phonon.quantized import Packed
 
@@ -33,9 +36,11 @@ def test_frame_keys_match_sequential_mlx(seed, count):
 
 
 @pytest.mark.parametrize("pos", [0, 15, 16, 105, 255])
-def test_step_matches_rotary_attention(pos):
-    qkv = mx.random.normal((3, 4, 32, 2), key=mx.random.key(42))
-    cache = mx.random.normal((256, 512), key=mx.random.key(2))
+@pytest.mark.parametrize("heads", [4, 6])
+def test_step_matches_rotary_attention(pos, heads):
+    width = heads * 64
+    qkv = mx.random.normal((3, heads, 32, 2), key=mx.random.key(42))
+    cache = mx.random.normal((256, 2 * width), key=mx.random.key(2))
     ctl = mx.array([0, pos, 256, 2, 4], mx.float32)
     y, updated = kernels.step(qkv.reshape(-1), cache, ctl)
     theta = pos * mx.exp(-mx.arange(32) * (np.log(10000.0) / 32))
@@ -48,25 +53,26 @@ def test_step_matches_rotary_attention(pos):
                 a * mx.sin(theta) + b * mx.cos(theta),
             ],
             axis=-1,
-        ).reshape(4, 64)
+        ).reshape(heads, 64)
 
-    q, k, v = rotate(qkv[0]), rotate(qkv[1]), qkv[2].reshape(4, 64)
+    q, k, v = rotate(qkv[0]), rotate(qkv[1]), qkv[2].reshape(heads, 64)
     prefix = mx.concatenate([cache[:pos], mx.stack([k, v]).reshape(1, -1)])
-    keys, values = (a.reshape(-1, 4, 64) for a in mx.split(prefix, 2, axis=-1))
+    keys, values = (a.reshape(-1, heads, 64) for a in mx.split(prefix, 2, axis=-1))
     scores = mx.sum(keys * q, axis=-1) / 8.0
     expected = mx.sum(mx.softmax(scores, axis=0)[..., None] * values, axis=0)
     # Copied rows and the new value must be exact. Metal fast trig can
     # differ from MLX by a few extra ulps in the angle at large positions.
     np.testing.assert_array_equal(updated[:pos], cache[:pos])
-    np.testing.assert_array_equal(updated[pos, 256:], v.reshape(-1))
-    np.testing.assert_allclose(updated[pos, :256], k.reshape(-1), atol=8e-5)
-    np.testing.assert_allclose(y.reshape(4, 64), expected, atol=5e-5)
+    np.testing.assert_array_equal(updated[pos, width:], v.reshape(-1))
+    np.testing.assert_allclose(updated[pos, :width], k.reshape(-1), atol=8e-5)
+    np.testing.assert_allclose(y.reshape(heads, 64), expected, atol=5e-5)
 
 
 def synthetic_pipeline(stop, limit):
     """Use split keys as packets so an incorrect lookahead is observable."""
     pipeline = object.__new__(Pipeline)
     pipeline._local = threading.local()
+    pipeline.width = 256
     pipeline.count = 28
     pipeline.worker = ThreadPoolExecutor(max_workers=1)
 
@@ -78,7 +84,7 @@ def synthetic_pipeline(stop, limit):
             return mx.zeros((*tokens.shape, 256))
 
     pipeline.conditioner = Conditioner()
-    pipeline.prefill = lambda x, capacity: x
+    pipeline.prefill = lambda x, capacity, prefix=(): x
     pipeline.silence = pipeline.bos = pipeline.empty = mx.zeros(32)
 
     def block(count):
@@ -464,6 +470,74 @@ def test_prompt_cache_matches_growing_cache(length):
                 actual.reshape(length, 4, 64), expected[0].transpose(1, 0, 2)
             )
         np.testing.assert_array_equal(layer[length:], 0)
+
+
+@pytest.mark.parametrize("width", [256, 384])
+def test_drifting_step_matches_speaker_conditioned_flow(width):
+    from mlx.utils import tree_flatten
+
+    from mlx_audio.tts.models.pocket_tts.flow_lm import FlowLMModel
+    from mlx_audio.tts.models.pocket_tts.mlp import SimpleMLPAdaLN
+    from mlx_audio.tts.models.pocket_tts.phonon import _prefill
+    from mlx_audio.tts.models.pocket_tts.phonon.model import Flow
+    from mlx_audio.tts.models.pocket_tts.transformer import StreamingTransformer
+
+    mx.random.seed(42)
+    lm = FlowLMModel(
+        None,
+        SimpleMLPAdaLN(32, 192, 32, width, 4, num_time_conds=0),
+        StreamingTransformer(width, width // 64, 6, 4 * width),
+        dim=width,
+        ldim=32,
+        flow_type="drifting",
+    )
+    lm.num_speakers = CategoricalConditioner(31, 4, width)
+    lm.cache_conditioning()
+    weights = {"flow_lm." + k: v for k, v in tree_flatten(lm.parameters())}
+    flow = Flow(SimpleNamespace(flow_lm=lm), weights)
+    reference = lm.make_cache()
+    speaker = mx.random.normal((1, 9, width), key=mx.random.key(43))
+    lm.transformer(speaker, reference)
+    prefix = tuple(c.state for c in reference)
+    prompt = mx.random.normal((1, 5, width), key=mx.random.key(44))
+    packed = _prefill(lm, prompt, 64, prefix)
+    lm.transformer(prompt, reference)
+    for cache, kv in zip(reference, packed):
+        for x, y in zip(cache.state, mx.split(kv[:14], 2, axis=-1)):
+            np.testing.assert_array_equal(x[0].transpose(1, 0, 2).reshape(14, width), y)
+    assert all(k.shape[2] == v.shape[2] == 9 for k, v in prefix)
+    key = mx.random.key(45)
+    expected, _ = lm(
+        lm.bos_emb.reshape(1, 1, 32),
+        mx.zeros((1, 0, width)),
+        reference,
+        1,
+        1.0,
+        None,
+        4.0,
+        noise_key=key,
+    )
+    _, raw, latent, _ = flow.step(
+        lm._conditioning_embedding.reshape(-1),
+        mx.random.normal((1, 32), key=key),
+        mx.array([0, 14, 8, 2, 4], mx.float32),
+        flow.bos,
+        packed,
+    )
+    np.testing.assert_allclose(raw, expected[0], atol=1e-4, rtol=1e-4)
+    np.testing.assert_array_equal(raw, latent)
+
+
+@pytest.mark.parametrize("width", [256, 384, 1024, 1536])
+def test_bf16_projection_preserves_weights_and_fp32_norm(width):
+    weight = mx.random.normal((64, width), key=mx.random.key(42)).astype(mx.bfloat16)
+    norm = (mx.ones(width), mx.full((width,), 0.125))
+    x = mx.random.normal((width,), key=mx.random.key(1))
+    ctl = mx.array([0, 10, 20, 2, 4], mx.float32)
+    compact = kernels.Linear(weight, norm=norm)
+    dense = kernels.Linear(weight.astype(mx.float32), norm=norm)
+    assert compact.params.nbytes == weight.nbytes + 2 * width * 4
+    np.testing.assert_array_equal(compact(x, ctl), dense(x, ctl))
 
 
 def test_reload_abandons_warmup_before_priming(monkeypatch):

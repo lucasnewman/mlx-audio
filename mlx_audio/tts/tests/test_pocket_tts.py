@@ -1182,6 +1182,37 @@ def test_phonon_warmup_switches_only_between_requests(
         assert loaded._phonon_warmup is None
 
 
+@pytest.mark.parametrize("length", [0, 9, 1024, 1025])
+def test_drifting_routes_only_supported_speaker_prefixes(config, tmp_path, length):
+    from types import SimpleNamespace
+
+    config["flow_lm"]["flow_type"] = "drifting"
+    model = Model(config)
+    prompt = tmp_path / "voice.safetensors"
+    mx.save_safetensors(str(prompt), {"emb": mx.ones((1, length, 8))})
+    pipeline = object()
+    model._phonon_warmup = SimpleNamespace(pending=False, pipeline=pipeline)
+    # Inspect the request state before sampling, without requiring Metal.
+    with (
+        patch.object(mx.metal, "is_available", return_value=True),
+        patch.object(mx, "default_device", return_value=mx.gpu),
+        patch.object(model, "generate_audio", return_value=mx.zeros((8,))) as generate,
+    ):
+        list(model.generate("Hello world.", voice=str(prompt)))
+    state = generate.call_args.kwargs["model_state"]
+    if length > 1024:
+        assert "_pipeline" not in state and "_speaker_prefix" not in state
+    else:
+        assert state["_pipeline"] is pipeline
+        assert "voice_embedding" not in state
+        if length:
+            prefix = state["_speaker_prefix"]
+            assert len(prefix) == 1
+            assert prefix[0][0].shape[2] == prefix[0][1].shape[2] == length
+        else:
+            assert "_speaker_prefix" not in state
+
+
 def test_pending_warmup_skips_temporary_graph_and_preserves_rng(config, monkeypatch):
     monkeypatch.setattr(pocket_tts, "_BLOCK_FRAMES", 3)
     model = Model(config)

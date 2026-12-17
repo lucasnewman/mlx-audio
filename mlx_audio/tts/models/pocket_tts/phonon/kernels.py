@@ -154,8 +154,25 @@ class Linear:
             self.options = dict(
                 Bits=w.bits, GroupSize=w.group_size, Affine=w.mode == "affine"
             )
+            self.kernel = "project_packed"
+            self.source = """
+                const device uint *packed = reinterpret_cast<const device uint*>(
+                    params + Meta + (Norm ? 2 * K : 0) + (Bias ? N : 0));
+            """ + _MV.replace("// ACCUMULATE", UNPACK)
             pieces = w.metadata()
+        elif w.dtype == mx.bfloat16:
+            self.kernel = "project_bf16"
+            self.source = """
+                const device ushort *codes = reinterpret_cast<const device ushort*>(params);
+            """ + _MV.replace(
+                "// ACCUMULATE",
+                "r += z * as_type<float>(uint(codes[row * K + j]) << 16);",
+            )
+            # One FP32 binding for the untouched BF16 bits and FP32 metadata.
+            pieces = [mx.view(mx.contiguous(w), mx.float32).reshape(-1)]
         else:
+            self.kernel = "project32slim"
+            self.source = _MV.replace("// ACCUMULATE", "r += z * params[row * K + j];")
             pieces = [mx.contiguous(w).reshape(-1)]
         self.meta = sum(x.size for x in pieces)
         if norm is not None:
@@ -175,13 +192,7 @@ class Linear:
     def __call__(self, x, ctl, skip=None, mod=None, offset=0, noise=False):
         # Bind only the optional buffers used by this variant.
         inputs = dict(x=x, params=self.params, ctl=ctl)
-        if self.packed is None:
-            source = _MV.replace("// ACCUMULATE", "r += z * params[row * K + j];")
-        else:
-            source = """
-                const device uint *packed = reinterpret_cast<const device uint*>(
-                    params + Meta + (Norm ? 2 * K : 0) + (Bias ? N : 0));
-            """ + _MV.replace("// ACCUMULATE", UNPACK)
+        source = self.source
         if skip is not None:
             inputs["residual"] = skip
         else:
@@ -192,7 +203,7 @@ class Linear:
         else:
             source = source.replace("modulation[", "x[")
         return call(
-            "project_packed" if self.packed is not None else "project32slim",
+            self.kernel,
             source,
             ((self.n + 1) // 2, 1),
             64,
@@ -227,20 +238,20 @@ float2 q = float2(qkv[j] * c - qkv[j + 1] * sn, qkv[j] * sn + qkv[j + 1] * c) * 
 float hi = -1.e30f, mass = 0;
 float2 total = 0;
 for (uint i = split; i <= pos; i += 16) {
-    uint at = i * 512 + j;
+    uint at = i * 2 * Width + j;
     float2 k, v;
     if (i == pos) {
-        k = float2(qkv[j + 256] * c - qkv[j + 257] * sn,
-                   qkv[j + 256] * sn + qkv[j + 257] * c);
-        v = float2(qkv[j + 512], qkv[j + 513]);
+        k = float2(qkv[j + Width] * c - qkv[j + Width + 1] * sn,
+                   qkv[j + Width] * sn + qkv[j + Width + 1] * c);
+        v = float2(qkv[j + 2 * Width], qkv[j + 2 * Width + 1]);
     } else {
         k = float2(cache[at], cache[at + 1]);
-        v = float2(cache[at + 256], cache[at + 257]);
+        v = float2(cache[at + Width], cache[at + Width + 1]);
     }
     updated[at] = k.x;
     updated[at + 1] = k.y;
-    updated[at + 256] = v.x;
-    updated[at + 257] = v.y;
+    updated[at + Width] = v.x;
+    updated[at + Width + 1] = v.y;
     float d = simd_sum(dot(q, k));
     float next = max(hi, d), f = fast::exp(hi - next), g = fast::exp(d - next);
     total = total * f + v * g;
@@ -273,13 +284,15 @@ if (split < 2) {
 
 
 def step(qkv, cache, ctl):
+    width = qkv.size // 3
     return call(
         "step",
         _STEP,
-        (4, 1),
+        (width // 64, 1),
         512,
         dict(qkv=qkv, cache=cache, ctl=ctl),
-        dict(att=(256,), updated=cache.shape),
+        dict(att=(width,), updated=cache.shape),
+        Width=width,
     )
 
 
@@ -287,7 +300,8 @@ def step(qkv, cache, ctl):
 _EMIT = """
 float stop = ctl[2];
 bool active = ctl[0] < stop;
-float z = active ? delta[t] + noise[uint(ctl[0]) * 32 + t] : 0.f;
+float z = active ? delta[t] : 0.f;
+if (active && !Direct) z += noise[uint(ctl[0]) * 32 + t];
 raw[t] = z;
 latent[t] = active ? z * stats[t] + stats[32 + t] : 0.f;
 if (!t) {
@@ -301,7 +315,7 @@ if (!t) {
 """
 
 
-def emit(delta, noise, condition, stats, ctl):
+def emit(delta, noise, condition, stats, ctl, *, direct=False):
     return call(
         "emit",
         _EMIT,
@@ -309,6 +323,7 @@ def emit(delta, noise, condition, stats, ctl):
         32,
         dict(delta=delta, noise=noise, condition=condition, stats=stats, ctl=ctl),
         dict(raw=(32,), latent=(32,), nextctl=(5,)),
+        Direct=direct,
     )
 
 

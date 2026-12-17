@@ -132,7 +132,10 @@ class Model(nn.Module):
 
     def _can_accelerate(self):
         return (
-            self.flow_lm.voice_name is not None
+            (
+                self.flow_lm.voice_name is not None
+                or self.flow_lm.flow_type == "drifting"
+            )
             and self.lsd_decode_steps == 1
             and self.noise_clamp is None
             and mx.metal.is_available()
@@ -354,10 +357,11 @@ class Model(nn.Module):
         ):
             yield from pipeline.generate(
                 self,
-                model_state["voice_embedding"],
+                model_state.get("voice_embedding"),
                 prepared,
                 max_gen_len,
                 frames_after_eos,
+                model_state.get("_speaker_prefix", ()),
             )
             return
 
@@ -477,12 +481,18 @@ class Model(nn.Module):
                     pipeline = self._phonon_warmup.pipeline
             prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
             model_state = self.get_state_for_audio_prompt(prompt)
-            # Only accelerate private, fresh states. Externally supplied
-            # caches and reference audio keep the regular grouped path.
+            # Only accelerate fresh request states. Speaker keys and values
+            # stay in this state and are shared read-only across sentences.
             if warmup is not None:
                 model_state["_defer_compile"] = True
             elif pipeline is not None and self._can_accelerate():
-                model_state["_pipeline"] = pipeline
+                frames = self._get_flow_cache_num_frames(model_state)
+                if frames <= 1024:
+                    model_state["_pipeline"] = pipeline
+                    if frames:
+                        model_state["_speaker_prefix"] = tuple(
+                            cache.state for cache in model_state["flow_cache"]
+                        )
             if not stream:
                 start_time = time.perf_counter()
                 audio = self.generate_audio(

@@ -1,4 +1,4 @@
-"""Dense and quantized grouped inference for the nine-voice Phonon 4.5M model."""
+"""Dense and quantized grouped inference for the small English Phonon models."""
 
 import itertools
 import logging
@@ -32,18 +32,26 @@ _MIN_CAPACITY = 512
 def prepare(model, count):
     """Specialize only projections with a supported shape and packing."""
     lm, mimi = model.config.flow_lm, model.config.mimi
+    voice = model.flow_lm.voice_name
+    width = lm.transformer.d_model
+    if lm.flow_type == "lsd":
+        if voice is None or len(voice.names) != 9 or width != 256:
+            return None
+        ff_dim = 480
+    elif lm.flow_type == "drifting":
+        if voice is not None or width not in (256, 384):
+            return None
+        ff_dim = 4 * width
+    else:
+        return None
     if not (
-        model.flow_lm.voice_name is not None
-        and len(model.flow_lm.voice_name.names) == 9
-        and model.flow_lm._conditioning_embedding is not None
-        and lm.flow_type == "lsd"
+        model.flow_lm._conditioning_embedding is not None
         and lm.ldim == 32
         and lm.flow.dim == 192
         and lm.flow.depth == 4
-        and lm.transformer.d_model == 256
-        and lm.transformer.hidden_scale == 1.875
+        and lm.transformer.hidden_scale * width == ff_dim
         and lm.transformer.gelu == "erf"
-        and lm.transformer.num_heads == 4
+        and lm.transformer.num_heads * 64 == width
         and lm.transformer.num_layers == 6
         and lm.transformer.max_period == 10000
         and mimi.transformer.num_heads == 2
@@ -61,18 +69,28 @@ def prepare(model, count):
         for name, layer in model.named_modules():
             if isinstance(layer, nn.QuantizedLinear):
                 params[name + ".weight"] = Packed.from_layer(layer)
-        check_layout(params)
+        check_layout(params, width, ff_dim)
     except ValueError:
         return None
-    # Preserve packed matrices and discard redundant entries for their
-    # metadata. Embedding lookup and text prefill use the original modules.
-    weights = {
-        name: mx.contiguous(value.astype(mx.float32))
-        for name, value in params.items()
-        if isinstance(value, mx.array)
-        and mx.issubdtype(value.dtype, mx.floating)
-        and not name.endswith((".scales", ".biases"))
-    }
+    # Keep BF16 transformer matrices compact for the wider drifting models.
+    # Their projections widen individual values in registers during the dot
+    # product. Leave packed weights and their group metadata together.
+    weights = {}
+    for name, value in params.items():
+        if (
+            isinstance(value, mx.array)
+            and mx.issubdtype(value.dtype, mx.floating)
+            and not name.endswith((".scales", ".biases"))
+        ):
+            keep_bf16 = (
+                lm.flow_type == "drifting"
+                and name.startswith("flow_lm.transformer.")
+                and value.ndim == 2
+                and value.dtype == mx.bfloat16
+            )
+            weights[name] = mx.contiguous(
+                value if keep_bf16 else value.astype(mx.float32)
+            )
     mx.eval(weights)
     weights.update(
         {name: value for name, value in params.items() if isinstance(value, Packed)}
@@ -179,28 +197,41 @@ class Warmup:
 class _PromptCache(BlockCache):
     """Capture a single prompt pass without allocating a growing KV cache."""
 
-    def __init__(self, mask):
-        self.offset = 0
+    def __init__(self, mask, prefix=None):
+        self.offset = 0 if prefix is None else prefix[0].shape[2]
         self.mask = mask
+        self.state = prefix
 
     def update_and_fetch(self, keys, values):
+        if self.offset:
+            # A speaker prompt is shared by every sentence. Append text in
+            # private arrays without advancing or overwriting its cache.
+            keys = mx.concatenate([self.state[0], keys], axis=2)
+            values = mx.concatenate([self.state[1], values], axis=2)
         self.state = keys, values
         return self.state
 
 
-def _prefill(lm, prompt, capacity):
+def _prefill(lm, prompt, capacity, prefix=()):
     # Keep the regular transformer for the prompt. Pack both halves of
     # each layer's KV state into one contiguous row per position.
     n = prompt.shape[1]
-    mask = create_additive_causal_mask(n).astype(prompt.dtype) if n > 1 else None
-    caches = [_PromptCache(mask) for _ in lm.transformer.layers]
+    offset = prefix[0][0].shape[2] if prefix else 0
+    mask = (
+        create_additive_causal_mask(n, offset).astype(prompt.dtype) if n > 1 else None
+    )
+    caches = [
+        _PromptCache(mask, prefix[i] if prefix else None)
+        for i in range(len(lm.transformer.layers))
+    ]
     lm.transformer(prompt, caches)
+    length = offset + n
     result = []
     for cache in caches:
         kv = mx.concatenate(
-            [x[0].transpose(1, 0, 2).reshape(n, 256) for x in cache.state], axis=-1
+            [x[0].transpose(1, 0, 2).reshape(length, -1) for x in cache.state], axis=-1
         )
-        result.append(mx.pad(kv, [(0, capacity - n), (0, 0)]))
+        result.append(mx.pad(kv, [(0, capacity - length), (0, 0)]))
     return result
 
 
@@ -274,6 +305,7 @@ def _compile_block(flow, codec, count):
 class Pipeline:
     def __init__(self, model, weights, count):
         lm = model.flow_lm
+        self.width = lm.dim
         self.flow = Flow(model, weights)
         self.codec = Codec(weights)
         self.count = count
@@ -298,11 +330,11 @@ class Pipeline:
         # public random draws, prompts or model-owned streaming caches.
         ctl = mx.array([0, 1, 2, 0, 4], mx.float32)
         _, _, latent, _ = self.flow.step(
-            mx.zeros((256,)),
+            mx.zeros((self.width,)),
             mx.zeros((1, 32)),
             ctl,
             self.bos,
-            [mx.zeros((_MIN_CAPACITY, 512)) for _ in range(6)],
+            [mx.zeros((_MIN_CAPACITY, 2 * self.width)) for _ in range(6)],
         )
         mx.eval(self.codec.decode([self.silence, latent], ctl, self.empty))
 
@@ -312,11 +344,11 @@ class Pipeline:
         # Use private arrays and a private random key on both threads.
         stop = self.count + 1 if local else 1
         args = (
-            mx.zeros((256,)),
+            mx.zeros((self.width,)),
             mx.array([0, 1, stop, 0, 4], mx.float32),
             self.bos,
             self.silence,
-            [mx.zeros((_MIN_CAPACITY, 512)) for _ in range(6)],
+            [mx.zeros((_MIN_CAPACITY, 2 * self.width)) for _ in range(6)],
             self.empty,
             mx.random.key(0),
             mx.array(1.0),
@@ -364,17 +396,20 @@ class Pipeline:
 
         return finish
 
-    def _start(self, model, voice, prepared, limit, tail, key):
+    def _start(self, model, voice, prepared, limit, tail, key, prefix):
         lm = model.flow_lm
         prompt = lm.conditioner(prepared).astype(mx.float32)
-        n = prompt.shape[1]
-        cond = (voice.astype(mx.float32) + lm._conditioning_embedding).reshape(256)
+        n = prompt.shape[1] + (prefix[0][0].shape[2] if prefix else 0)
+        cond = lm._conditioning_embedding
+        if voice is not None:
+            cond = voice.astype(mx.float32) + cond
+        cond = cond.astype(mx.float32).reshape(-1)
         # KV writes stop at limit, while the last noise tile can extend
         # past it by count-1. Both arrays use the same capacity bucket.
         required = limit + max(n, self.count - 1)
         capacity = max(_MIN_CAPACITY, 1 << (required - 1).bit_length())
         ctl = mx.array([0, n, limit, tail, model.eos_threshold], mx.float32)
-        cache = self.prefill(prompt, capacity)
+        cache = self.prefill(prompt, capacity, prefix)
         std = mx.array(model.temp**0.5, mx.float32)
         batch = self.first(
             cond,
@@ -389,15 +424,15 @@ class Pipeline:
         mx.eval(batch, cond, std)
         return batch, cond, std
 
-    def generate(self, model, voice, prepared, limit, tail):
+    def generate(self, model, voice, prepared, limit, tail, prefix=()):
         # Keep public RNG draws on the caller, including the text prefill draw.
         mx.random.normal((1, 32))
         rng = mx.random.state
         stream = getattr(self._local, "stream", None)
-        inputs = (model, voice, prepared, limit, tail, rng[0])
+        inputs = (model, voice, prepared, limit, tail, rng[0], prefix)
         if stream is None:
             # Resolve caller-owned lazy values before handing them off.
-            mx.eval(voice, prepared.tokens, rng[0])
+            mx.eval(prefix if voice is None else voice, prepared.tokens, rng[0])
             batch, cond, std = self.worker.submit(self._start, *inputs).result()
         else:
             batch, cond, std = self._start(*inputs)
