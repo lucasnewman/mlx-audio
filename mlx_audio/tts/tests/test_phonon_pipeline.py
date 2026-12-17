@@ -586,7 +586,7 @@ def test_compiled_prompt_only_reads_live_tokens_and_current_speaker(offset):
     angles = kernels.prompt_angles(512)
     mx.eval(transformer.parameters(), angles)
     run = _compile_prompt(layers, angles, flow)
-    for n in (9, 34, 64, 34):
+    for n in (9, 31, 32, 33, 34, 64, 34):
         x = mx.random.normal((1, n, 256))
         prefix = (
             tuple(

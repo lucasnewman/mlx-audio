@@ -107,11 +107,12 @@ noise addition. Speaker prompts over 1,024 positions use grouped MLX.
 The prompt uses the MLX transformer projections and attention. A Metal
 kernel rotates the queries and keys and writes the decoder cache directly.
 Prompt processing ends at the last key and value projection. On the loading
-thread, dense prompts of 9–64 tokens can share compiled MLX operations
-when the speaker prefix length and cache capacity match the prepared
-shapes. Causal attention hides right padding. The first prediction writes
-at the actual prompt length. Other shapes and packed transformer weights
-use the exact prompt length. No user text or generated audio is cached.
+thread, dense prompts share compiled MLX operations in two length ranges,
+9–32 and 33–64 tokens. Keeping these ranges separate preserves FP32 rounding.
+Causal attention hides right padding. The first prediction writes at the
+actual prompt length. Packed projections, other prompt lengths and changes
+in speaker prefix length or cache capacity use the exact prompt shape.
+No user text or generated audio is cached.
 
 Flow and Mimi use `mx.fast.metal_kernel` for their projections. Mimi unpacks pairs
 of codes, reuses scales across each quantization group and applies activation

@@ -27,6 +27,7 @@ _YIELD_TIMEOUT = 0.15
 # Share a warmed trace across short and medium sentences. A prompt and
 # its generation allowance can exceed 256 positions even for 16 words.
 _MIN_CAPACITY = 512
+_SHORT_PROMPT_SIZE = 32
 _PROMPT_SIZE = 64
 
 
@@ -254,7 +255,7 @@ def _prompt_stage(layers, start, end, angles, capacity, x, prefix, *, norms=None
 
 
 def _compile_prompt(layers, angles, flow_layers):
-    """Reuse the same three two-layer traces for common sentence lengths."""
+    """Reuse two-layer traces within each prompt length range."""
     # All activations here are FP32. Reuse the flow decoder's FP32 norm
     # parameters and keep the original model and its projections untouched.
     params = [[mx.split(pair, 2) for pair in layer.norms] for layer in flow_layers]
@@ -277,8 +278,11 @@ def _compile_prompt(layers, angles, flow_layers):
     def run(x, prefix):
         # Causal attention cannot see right padding. The flow decoder gets
         # the true length and overwrites the first padded slot on step zero.
-        if x.shape[1] < _PROMPT_SIZE:
-            x = mx.pad(x, [(0, 0), (0, _PROMPT_SIZE - x.shape[1]), (0, 0)])
+        # Crossing 32 rows can change FP32 rounding for live tokens in MLX.
+        n = x.shape[1]
+        size = _SHORT_PROMPT_SIZE if n <= _SHORT_PROMPT_SIZE else _PROMPT_SIZE
+        if n < size:
+            x = mx.pad(x, [(0, 0), (0, size - n), (0, 0)])
         caches = []
         for stage in stages:
             x, kv = stage(x, prefix)
@@ -475,6 +479,8 @@ class Pipeline:
             fast_prompt = _compile_prompt(
                 self._prompt_layers, self.angles, self.flow.layers
             )
+            if prompt.shape[1] > _SHORT_PROMPT_SIZE:
+                mx.async_eval(fast_prompt(prompt[:, :_SHORT_PROMPT_SIZE], prefix))
             cache = fast_prompt(prompt, prefix)
         else:
             cache = self.prefill(prompt, max(_MIN_CAPACITY, length), prefix)
