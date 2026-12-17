@@ -1034,6 +1034,24 @@ def test_stream_yields_correct_audio_tail(config, tail):
     assert all(c.size == 8 for c in chunks)
 
 
+@pytest.mark.parametrize(("size", "expected"), [(8, [1] * 8), (7, [1, 7])])
+def test_short_stream_groups_only_when_a_full_block_fits(config, size, expected):
+    model = Model(config)
+    model.eos_threshold = 1e9
+    # At two frames per second, this prompt has seven frames left after the first.
+    with (
+        patch.object(pocket_tts, "_BLOCK_FRAMES", size),
+        patch.object(model.mimi, "decode_step", wraps=model.mimi.decode_step) as decode,
+    ):
+        frames = list(
+            model._generate_audio_stream_short_text(
+                model.init_state(), "Hello world.", 0
+            )
+        )
+    assert len(frames) == 8
+    assert [call.args[0].shape[-1] for call in decode.call_args_list] == expected
+
+
 def test_grouped_stream_keeps_rng_and_cache_at_consumer_position(config):
     model = Model(config)
     model.eos_threshold = -1e9
@@ -1164,7 +1182,8 @@ def test_phonon_warmup_switches_only_between_requests(
         assert loaded._phonon_warmup is None
 
 
-def test_pending_warmup_skips_temporary_graph_and_preserves_rng(config):
+def test_pending_warmup_skips_temporary_graph_and_preserves_rng(config, monkeypatch):
+    monkeypatch.setattr(pocket_tts, "_BLOCK_FRAMES", 3)
     model = Model(config)
     model.eos_threshold = -1e9
 

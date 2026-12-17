@@ -364,12 +364,16 @@ class Model(nn.Module):
         self.mimi.reset_state()
         self._run_flow_lm(model_state=model_state, text_tokens=prepared.tokens)
 
+        # The first frame always runs alone. Reuse its compiled graph if
+        # the remaining budget cannot fill even one full block.
+        block_frames = _BLOCK_FRAMES if max_gen_len > _BLOCK_FRAMES else 1
+
         # Pad the prompt cache to a reusable shape. Even the final group
         # needs valid storage for all writes, including unused predictions.
         caches = model_state["flow_cache"]
         offset = caches[0].offset
-        groups = math.ceil((max_gen_len - 1) / _BLOCK_FRAMES)
-        required = offset + 1 + groups * _BLOCK_FRAMES
+        groups = math.ceil((max_gen_len - 1) / block_frames)
+        required = offset + 1 + groups * block_frames
         capacity = max(256, 1 << (required - 1).bit_length())
         self._expand_flow_cache(model_state, sequence_length=capacity)
         kv = [(c.keys[:, :, :capacity], c.values[:, :, :capacity]) for c in caches]
@@ -388,7 +392,7 @@ class Model(nn.Module):
         while start < max_gen_len:
             # Emit one frame immediately. If the stop falls exactly between
             # groups, only the terminal prediction is still outstanding.
-            count = 1 if start == 0 or start == stop else _BLOCK_FRAMES
+            count = 1 if start == 0 or start == stop else block_frames
             latents, flags, kv = block(
                 prev,
                 kv,
