@@ -43,28 +43,36 @@ def test_step_matches_rotary_attention(pos, heads):
     cache = mx.random.normal((256, 2 * width), key=mx.random.key(2))
     ctl = mx.array([0, pos, 256, 2, 4], mx.float32)
     y, updated = kernels.step(qkv.reshape(-1), cache, ctl)
-    theta = pos * mx.exp(-mx.arange(32) * (np.log(10000.0) / 32))
+    # Compute the reference angles in float64, independently of Metal math.
+    theta = pos * np.exp(-np.arange(32) * (np.log(10000.0) / 32))
 
     def rotate(x):
-        a, b = x[..., 0], x[..., 1]
-        return mx.stack(
+        a, b = np.moveaxis(np.asarray(x), -1, 0)
+        rotated = np.stack(
             [
-                a * mx.cos(theta) - b * mx.sin(theta),
-                a * mx.sin(theta) + b * mx.cos(theta),
+                a * np.cos(theta) - b * np.sin(theta),
+                a * np.sin(theta) + b * np.cos(theta),
             ],
             axis=-1,
-        ).reshape(heads, 64)
+        )
+        return mx.array(rotated.reshape(heads, 64), dtype=mx.float32)
 
     q, k, v = rotate(qkv[0]), rotate(qkv[1]), qkv[2].reshape(heads, 64)
     prefix = mx.concatenate([cache[:pos], mx.stack([k, v]).reshape(1, -1)])
     keys, values = (a.reshape(-1, heads, 64) for a in mx.split(prefix, 2, axis=-1))
     scores = mx.sum(keys * q, axis=-1) / 8.0
     expected = mx.sum(mx.softmax(scores, axis=0)[..., None] * values, axis=0)
-    # Copied rows and the new value must be exact. Metal fast trig can
-    # differ from MLX by a few extra ulps in the angle at large positions.
     np.testing.assert_array_equal(updated[:pos], cache[:pos])
     np.testing.assert_array_equal(updated[pos, width:], v.reshape(-1))
-    np.testing.assert_allclose(updated[pos, :width], k.reshape(-1), atol=8e-5)
+    # An FP32 frequency error grows with position. A rotation moves each
+    # pair in proportion to its radius, even if one component is near zero.
+    actual = np.asarray(updated[pos, :width]).reshape(-1, 2)
+    reference = np.asarray(k).reshape(-1, 2)
+    error = np.linalg.norm(actual - reference, axis=-1)
+    radius = np.linalg.norm(reference, axis=-1)
+    np.testing.assert_array_less(
+        error, (2 * pos + 4) * np.finfo(np.float32).eps * radius
+    )
     np.testing.assert_allclose(y.reshape(heads, 64), expected, atol=5e-5)
 
 
