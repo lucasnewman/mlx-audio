@@ -421,6 +421,11 @@ def stft(
         if pad_mode == "constant":
             return mx.pad(x, [(padding, padding)])
         elif pad_mode == "reflect":
+            if x.shape[0] == 0:
+                raise ValueError("Cannot reflect an empty input")
+            if x.shape[0] <= padding:
+                widths = [(padding, padding)] + [(0, 0)] * (x.ndim - 1)
+                return mx.pad(x, widths, mode="reflect")
             prefix = x[1 : padding + 1][::-1]
             suffix = x[-(padding + 1) : -1][::-1]
             return mx.concatenate([prefix, x, suffix])
