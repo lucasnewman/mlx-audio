@@ -144,7 +144,6 @@ class StreamingDecoder:
         self._dropped_tokens = 0
         self._pending_tokens = []
         self._accumulated_mel = None
-        self._frame_offset = 0
 
         # Cache alignment heads as a Python list to avoid per-token tolist() synchronization stalls
         self._alignment_heads_list = None
@@ -177,7 +176,6 @@ class StreamingDecoder:
         self._dropped_tokens = 0
         self._pending_tokens = []
         self._accumulated_mel = None
-        self._frame_offset = 0
 
     def _drop_emitted_before(self, frame: int):
         drop = next(
@@ -231,7 +229,6 @@ class StreamingDecoder:
         if self._accumulated_mel.shape[0] > N_FRAMES:
             trimmed = self._accumulated_mel.shape[0] - N_FRAMES
             self._accumulated_mel = self._accumulated_mel[-N_FRAMES:]
-            self._frame_offset += trimmed // 2
             self._drop_emitted_before(trimmed // 2)
 
         # Reset KV cache for fresh decoding of accumulated audio
@@ -310,18 +307,16 @@ class StreamingDecoder:
 
         # Calculate what's new since last emission
         new_tokens, text = self._take_new_tokens(text_tokens, is_last)
-        new_frames = [f for _, f in generated[: len(new_tokens)]]
-        self._emitted_frames += new_frames
+        self._emitted_frames += [f for _, f in generated[: len(new_tokens)]]
+        emitted_count = self._dropped_tokens + len(self._emitted_tokens)
 
-        if self._alignment_heads_list is None:
-            span = [0, content_frames]
-        else:
-            span = new_frames or [content_frames]
+        emit_start_time = (emitted_count - len(new_tokens)) / TOKENS_PER_SECOND
+        emit_end_time = emitted_count / TOKENS_PER_SECOND
 
         return StreamingResult(
             text=text,
             tokens=new_tokens,
             is_final=is_last,
-            start_time=(self._frame_offset + min(span)) / TOKENS_PER_SECOND,
-            end_time=(self._frame_offset + max(span)) / TOKENS_PER_SECOND,
+            start_time=emit_start_time,
+            end_time=emit_end_time,
         )

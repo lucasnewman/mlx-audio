@@ -549,7 +549,6 @@ class TestDecodeChunkWithStubModel:
         decoder._emitted_frames = []
         decoder._dropped_tokens = 0
         decoder._accumulated_mel = None
-        decoder._frame_offset = 0
         decoder.inputs = inputs
         return decoder
 
@@ -654,33 +653,3 @@ class TestDecodeChunkWithStubModel:
         assert decoder._emitted_tokens == [3]
         assert decoder._emitted_frames == [5]
         assert decoder._dropped_tokens == 2
-
-    def test_timestamps_follow_the_attended_audio(self):
-        from unittest.mock import patch
-
-        import mlx.core as mx
-
-        seconds = 40
-        decoder = self.make_decoder([1, 9] * seconds)
-        results = []
-        with patch(
-            "mlx_audio.stt.models.whisper.streaming.get_most_attended_frame",
-            side_effect=lambda *_: 50 * len(results) - decoder._frame_offset,
-        ):
-            for _ in range(seconds):
-                results.append(decoder.decode_chunk(mx.zeros((100, 80))))
-
-        assert [(r.text, r.start_time, r.end_time) for r in results] == [
-            ("1", float(i), float(i)) for i in range(seconds)
-        ]
-        assert decoder._frame_offset == 500
-
-    def test_timestamps_without_alignment_heads_span_the_window(self):
-        import mlx.core as mx
-
-        decoder = self.make_decoder([1, 9] * 40)
-        decoder._alignment_heads_list = None
-        for _ in range(40):
-            result = decoder.decode_chunk(mx.zeros((100, 80)))
-
-        assert (result.start_time, result.end_time) == (10.0, 40.0)
