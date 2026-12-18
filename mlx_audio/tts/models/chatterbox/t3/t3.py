@@ -6,7 +6,7 @@ import mlx.nn as nn
 from mlx_audio.lm.models.cache import make_prompt_cache
 from mlx_audio.lm.models.llama import Model as LlamaModel
 from mlx_audio.lm.models.llama import ModelArgs as LlamaModelConfig
-from mlx_audio.lm.sample_utils import make_logits_processors, make_sampler
+from mlx_audio.lm.sample_utils import apply_min_p, make_logits_processors, make_sampler
 
 from ..config import LLAMA_CONFIGS, T3Config
 from .cond_enc import T3Cond, T3CondEnc
@@ -361,9 +361,7 @@ class T3(nn.Module):
         cache = make_prompt_cache(self.tfmr)
 
         # Create sampler and logits processors
-        sampler = make_sampler(
-            temp=1.0 if temperature > 0 else 0.0, top_p=top_p, min_p=min_p
-        )
+        sampler = make_sampler(temp=1.0 if temperature > 0 else 0.0, top_p=top_p)
         logits_processors = make_logits_processors(
             logit_bias=None,
             repetition_penalty=repetition_penalty,
@@ -398,10 +396,13 @@ class T3(nn.Module):
                 tokens_for_penalty = mx.array([generated_ids], dtype=mx.int32)
                 logits = processor(tokens_for_penalty, logits)
 
-            # Scale by temperature before min_p / top_p, matching upstream order
             logits = logits.astype(mx.float32)
             if temperature > 0:
                 logits = logits / temperature
+                # Min-p uses logit differences, so we can apply it before
+                # normalizing the remaining probabilities for top-p.
+                if min_p:
+                    logits = apply_min_p(logits, min_p)
             logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
             next_token = sampler(logprobs)
 

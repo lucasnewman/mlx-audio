@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
+import pytest
 
 from mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo import ChatterboxTurboTTS
 from mlx_audio.tts.models.chatterbox_turbo.models.s3gen import S3GEN_SIL
@@ -23,6 +24,7 @@ STREAMING_INTERVAL = CHUNK_SIZE / 25
 
 class ScriptedT3:
     hp = HP
+    _generate_speech_tokens = T3._generate_speech_tokens
 
     def __init__(self, *scripts):
         self.scripts = iter(scripts)
@@ -32,6 +34,10 @@ class ScriptedT3:
         self.calls.append(kwargs)
         self.tokens = iter(next(self.scripts))
         yield from T3.inference_turbo_stream(self, **kwargs)
+
+    def inference_turbo(self, **kwargs):
+        self.tokens = iter(next(self.scripts))
+        return T3.inference_turbo(self, **kwargs)
 
     def prepare_input_embeds(self, **kwargs):
         return mx.zeros((1, 1, 1)), 0
@@ -114,11 +120,47 @@ def test_max_gen_len_right_after_a_flushed_chunk_still_finalizes():
     speech = list(range(1, 2 * CHUNK_SIZE + 1))
     model, t3, s3gen = build(speech)
 
-    results = stream(model, max_tokens=len(speech) - 1)
+    results = stream(model, max_tokens=len(speech))
 
-    assert t3.calls[0]["max_gen_len"] == len(speech) - 1
+    assert t3.calls[0]["max_gen_len"] == len(speech)
     assert s3gen.finalize == [False, False, True]
     np.testing.assert_array_equal(joined_audio(results), expected_audio(speech))
+
+
+@pytest.mark.parametrize(
+    "limit, script, expected",
+    [
+        (0, [], []),
+        (1, [1], [1]),
+        (3, [1, 2, 3], [1, 2, 3]),
+        (3, [EOS], []),
+        (3, [1, EOS], [1]),
+    ],
+)
+@pytest.mark.parametrize("streaming", [True, False])
+def test_first_prediction_counts_toward_limit_and_can_stop_generation(
+    limit, script, expected, streaming
+):
+    # The sentinel must remain unsampled after the limit or EOS.
+    t3 = ScriptedT3([*script, 99])
+    kwargs = dict(t3_cond=None, text_tokens=mx.array([[1, 2]]), max_gen_len=limit)
+    if streaming:
+        chunks = list(t3.inference_turbo_stream(chunk_size=1, **kwargs))
+        assert [final for _, final in chunks] == [False] * len(expected) + [True]
+        tokens = mx.concatenate([chunk for chunk, _ in chunks], axis=1)
+    else:
+        tokens = t3.inference_turbo(**kwargs)
+
+    assert tokens.tolist() == [expected]
+    assert list(t3.tokens) == [99]
+
+
+def test_immediate_eos_finishes_without_synthesizing_silence():
+    model, _, s3gen = build([EOS, 2, EOS], [EOS, 2, EOS])
+    results = stream(model)
+    assert [(r.samples, r.is_final_chunk) for r in results] == [(0, True)]
+    assert list(model.generate("Hello.")) == []
+    assert s3gen.finalize == []
 
 
 def test_caller_max_tokens_is_forwarded_as_max_gen_len():

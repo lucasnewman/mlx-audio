@@ -825,7 +825,7 @@ class ChatterboxTurboTTS(nn.Module):
             stream: Whether to stream audio chunks as they're generated
             streaming_interval: Time interval in seconds for streaming chunks
             split_pattern: Regex pattern to split long text into chunks (default: sentence boundaries)
-            max_tokens: Maximum tokens per chunk to maintain quality (default: 900)
+            max_tokens: Maximum speech tokens per text chunk (default: 800)
 
         Yields:
             GenerationResult with generated waveform and metrics
@@ -952,6 +952,8 @@ class ChatterboxTurboTTS(nn.Module):
 
             # Clear cache after T3 inference
             mx.clear_cache()
+            if speech_tokens.size == 0:
+                continue
 
             # Remove OOV tokens and add silence
             speech_tokens = speech_tokens.reshape(-1)
@@ -1202,7 +1204,7 @@ class ChatterboxTurboTTS(nn.Module):
             total_token_count += chunk_token_count
 
             # Streaming generation - use pre-allocated buffer (in-place approach)
-            accumulated_tokens = mx.zeros((1, max_tokens + 1), dtype=mx.int32)
+            accumulated_tokens = mx.zeros((1, max_tokens), dtype=mx.int32)
             num_tokens = 0
             prev_audio_samples = 0
             total_samples = 0
@@ -1220,6 +1222,9 @@ class ChatterboxTurboTTS(nn.Module):
             ):
                 # In-place update of pre-allocated buffer
                 chunk_len = token_chunk.shape[1]
+                if not num_tokens and not chunk_len:
+                    # Immediate EOS or a zero budget has no audio to finalize.
+                    continue
                 mx.eval(token_chunk)
 
                 accumulated_tokens[:, num_tokens : num_tokens + chunk_len] = token_chunk

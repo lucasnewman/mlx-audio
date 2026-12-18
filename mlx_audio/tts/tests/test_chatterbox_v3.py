@@ -172,6 +172,26 @@ class ChatterboxT3InferenceParityTest(unittest.TestCase):
         )
         self.assertEqual(tokens, [1] * 5)
 
+    def test_top_p_uses_probabilities_renormalized_after_min_p(self):
+        # Min-p drops the last token. The renormalized first probability is
+        # just above 0.95 in the first case and just below it in the second.
+        temperature = 1.2
+        for probs, expected in [
+            ([0.94, 0.048, 0.012], [True, False, False]),
+            ([0.92, 0.049, 0.031], [True, True, False]),
+        ]:
+            with (
+                self.subTest(probs=probs),
+                patch(
+                    "mlx_audio.lm.sample_utils.categorical_sampling",
+                    return_value=mx.array([0]),
+                ) as sample,
+            ):
+                logits = (temperature * np.log(probs)).tolist()
+                self._sample(logits, 1, temperature=temperature, top_p=0.95, min_p=0.05)
+                filtered = sample.call_args.args[0]
+                self.assertEqual(mx.isfinite(filtered).tolist(), [expected])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -380,8 +380,12 @@ def test_attention_pooling_handles_fully_masked_rows():
 
     out = pool(x, mask)
 
+    # Keep the batch shape fixed so TF32 kernel selection is unchanged.
+    # Alter only masked values in row zero and unmask the other row.
+    changed = mx.where(mask[..., None], x, x + 50)
+    other_mask = mx.array([[True, True, False], [True, True, True]])
     assert mx.all(mx.isfinite(out))
-    assert mx.allclose(out[:1], pool(x[:1], mask[:1]))
+    assert mx.allclose(out[0], pool(changed, other_mask)[0])
     assert mx.all(out[1] == 0)
     assert x.tolist() == original_x
     assert mask.tolist() == original_mask
@@ -397,9 +401,11 @@ def test_cross_attention_pooling_handles_mixed_and_masked_rows():
 
     out = pool(query, context, mask)
 
+    changed = mx.where(mask[..., None], context, context + 50)
+    other_mask = mx.array([[True, True, False], [True, True, True]])
     assert out.shape == (2, 8)
     assert mx.all(mx.isfinite(out))
-    assert mx.allclose(out[:1], pool(query[:1], context[:1], mask[:1]))
+    assert mx.allclose(out[0], pool(query, changed, other_mask)[0])
     assert mx.all(out[1] == 0)
 
 
