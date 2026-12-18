@@ -17,6 +17,7 @@ synthetic probabilities; :class:`StreamingVad` adds the model and the framing.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import List, Optional
@@ -28,6 +29,9 @@ import numpy as np
 VAD_SAMPLE_RATE: int = 16000
 VAD_FRAME_SIZE: int = 512
 VAD_FRAME_MS: float = 1000.0 * VAD_FRAME_SIZE / VAD_SAMPLE_RATE
+
+# Bound both the buffered lead-in and the wait for a turn to end.
+_MAX_DURATION_MS = 60_000
 
 
 class TurnDetectionError(ValueError):
@@ -51,25 +55,60 @@ class ServerVadConfig:
         }
 
 
+def _finite_number(turn_detection: dict, key: str, default: float) -> float:
+    value = turn_detection.get(key, default)
+    if not isinstance(value, bool) and isinstance(value, (int, float)):
+        try:
+            number: float = float(value)
+        except OverflowError:
+            number = math.inf
+        if math.isfinite(number):
+            return number
+    raise TurnDetectionError(
+        f"turn_detection.{key} must be a finite number, got {value!r}"
+    )
+
+
+def _duration_ms(turn_detection: dict, key: str, default: int) -> int:
+    number: float = _finite_number(turn_detection, key, default)
+    if not number.is_integer() or not 0 <= number <= _MAX_DURATION_MS:
+        raise TurnDetectionError(
+            f"turn_detection.{key} must be an integer between 0 and "
+            f"{_MAX_DURATION_MS}, got {number!r}"
+        )
+    return int(number)
+
+
 def parse_turn_detection(turn_detection: Optional[dict]) -> Optional[ServerVadConfig]:
     """Map an OpenAI ``turn_detection`` object onto a :class:`ServerVadConfig`.
 
     Returns ``None`` for ``null`` (manual-commit mode). Raises
-    :class:`TurnDetectionError` for ``semantic_vad`` (not implemented yet) or an
-    unknown ``type``.
+    :class:`TurnDetectionError` for ``semantic_vad`` (not implemented yet), an
+    unknown ``type``, or an invalid parameter value.
     """
+    if turn_detection is None:
+        return None
+    if not isinstance(turn_detection, dict):
+        raise TurnDetectionError(
+            f"turn_detection must be an object, got {turn_detection!r}"
+        )
     if not turn_detection:
         return None
     td_type: Optional[str] = turn_detection.get("type")
     if td_type == "server_vad":
         defaults: ServerVadConfig = ServerVadConfig()
+        threshold = _finite_number(turn_detection, "threshold", defaults.threshold)
+        if not 0 <= threshold <= 1:
+            raise TurnDetectionError(
+                f"turn_detection.threshold must be between 0 and 1, got {threshold!r}"
+            )
         return ServerVadConfig(
-            threshold=float(turn_detection.get("threshold", defaults.threshold)),
-            prefix_padding_ms=int(
-                turn_detection.get("prefix_padding_ms", defaults.prefix_padding_ms)
+            threshold=threshold,
+            prefix_padding_ms=_duration_ms(
+                turn_detection, "prefix_padding_ms", defaults.prefix_padding_ms
             ),
-            silence_duration_ms=int(
-                turn_detection.get("silence_duration_ms", defaults.silence_duration_ms)
+            silence_duration_ms=_duration_ms(
+                turn_detection, "silence_duration_ms", defaults.silence_duration_ms
             ),
         )
     if td_type == "semantic_vad":

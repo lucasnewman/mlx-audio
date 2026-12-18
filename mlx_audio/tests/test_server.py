@@ -1121,6 +1121,53 @@ def test_realtime_ws_server_vad_idle_during_silence(
     assert session.feed_calls == 0, "the transcription model was fed silence"
 
 
+@pytest.mark.parametrize(
+    "invalid", [{"threshold": "0.7"}, {"prefix_padding_ms": 1e308}]
+)
+def test_realtime_ws_rejected_update_preserves_turn(
+    client, mock_model_provider, monkeypatch, invalid
+):
+    import base64
+
+    monkeypatch.delenv("MLX_AUDIO_REALTIME_MODEL", raising=False)
+    mock_model_provider.load_model.return_value = _FakeStreamingModel()
+    monkeypatch.setattr(
+        "mlx_audio.server._load_realtime_vad_model", lambda _: _FakeVadModel([])
+    )
+    with client.websocket_connect("/v1/realtime?model=original") as ws:
+        original = ws.receive_json()["session"]
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": base64.b64encode(bytes(1024)).decode(),
+            }
+        )
+        item_id = ws.receive_json()["item"]["id"]
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "model": "replacement",
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcm", "rate": 16000},
+                            "turn_detection": {"type": "server_vad", **invalid},
+                        }
+                    },
+                },
+            }
+        )
+        assert ws.receive_json()["type"] == "error"
+        ws.send_json({"type": "session.update", "session": {}})
+        assert ws.receive_json()["session"] == original
+        mock_model_provider.load_model.assert_called_once_with("original")
+
+        ws.send_json({"type": "input_audio_buffer.commit"})
+        committed = ws.receive_json()
+        assert committed["type"] == "input_audio_buffer.committed"
+        assert committed["item_id"] == item_id
+
+
 def test_realtime_ws_rejects_semantic_vad(client, mock_model_provider):
     """semantic_vad is not implemented yet → the server replies with an error
     rather than silently ignoring the request."""

@@ -41,6 +41,7 @@ class InferenceRequest:
         default_factory=queue.Queue
     )
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    _done: bool = field(default=False, init=False, repr=False, compare=False)
 
     def emit_data(self, payload: Any) -> None:
         self.result_queue.put(InferenceResultChunk(kind="data", payload=payload))
@@ -49,7 +50,15 @@ class InferenceRequest:
         self.result_queue.put(InferenceResultChunk(kind="error", error=error))
 
     def emit_done(self) -> None:
-        self.result_queue.put(InferenceResultChunk(kind="done"))
+        if not self._done:
+            self._done = True
+            self.result_queue.put(InferenceResultChunk(kind="done"))
+
+    def finish_if_cancelled(self) -> bool:
+        if not self.cancel_event.is_set():
+            return False
+        self.emit_done()
+        return True
 
 
 @dataclass
@@ -136,6 +145,7 @@ class InferenceBroker:
         self._requests: "queue.Queue[Optional[InferenceRequest]]" = queue.Queue()
         self._adapters: dict[str, ModelExecutionAdapter] = {}
         self._continuous_sessions: dict[Any, ContinuousBatchSession] = {}
+        self._submission_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -146,8 +156,10 @@ class InferenceBroker:
         self._adapters[endpoint_kind] = adapter
 
     def stop_and_join(self, timeout: float = 5.0) -> None:
-        self._stop.set()
-        self._requests.put(None)
+        with self._submission_lock:
+            if not self._stop.is_set():
+                self._stop.set()
+                self._requests.put(None)
         self._thread.join(timeout=timeout)
         for adapter in self._adapters.values():
             shutdown = getattr(adapter, "shutdown", None)
@@ -179,7 +191,11 @@ class InferenceBroker:
         if request.batch_key is None:
             request.batch_key = adapter.batch_key(request)
 
-        self._requests.put(request)
+        # No request may land behind the shutdown sentinel.
+        with self._submission_lock:
+            if self._stop.is_set():
+                raise RuntimeError("Inference broker stopped.")
+            self._requests.put(request)
         return InferenceHandle(
             context=InferenceContext(
                 request_id=request.request_id,
@@ -207,55 +223,56 @@ class InferenceBroker:
                 self._fill_pending(
                     pending, block=not pending and not has_continuous_work
                 )
-                pending = [
-                    request for request in pending if not request.cancel_event.is_set()
-                ]
-
+                if self._stop.is_set():
+                    break
                 self._route_continuous_requests(pending)
                 self._step_continuous_sessions()
 
                 # Keep all GPU work serialized. Whole-request serial or fixed-window
                 # batch calls run only after active continuous sessions drain.
-                if self._continuous_sessions:
-                    continue
-
-                if not pending:
-                    continue
-
-                request = pending.pop(0)
-                adapter = self._adapters.get(request.endpoint_kind)
-                if adapter is None:
-                    request.emit_error(
-                        ValueError(
-                            f"No inference adapter registered for "
-                            f"{request.endpoint_kind!r}"
-                        )
-                    )
-                    request.emit_done()
-                    continue
-
-                requests = [request]
-                if adapter.supports_batch(request) and adapter.max_batch_size > 1:
-                    requests.extend(
-                        self._select_batch_candidates(request, adapter, pending)
-                    )
-
-                try:
-                    if len(requests) > 1:
-                        adapter.run_batch(requests)
-                    else:
-                        adapter.run_serial(request)
-                except Exception as exc:  # pragma: no cover - defensive broker guard
-                    traceback.print_exc()
-                    for failed_request in requests:
-                        failed_request.emit_error(exc)
-                        failed_request.emit_done()
-                finally:
-                    mx.clear_cache()
+                if (
+                    pending
+                    and not self._continuous_sessions
+                    and not self._stop.is_set()
+                ):
+                    self._run_next(pending)
         finally:
+            with self._submission_lock:
+                self._stop.set()
+            # Include requests submitted while the last dispatch was running.
+            self._fill_pending(pending, block=False)
+            for request in pending:
+                if not request.finish_if_cancelled():
+                    request.emit_error(RuntimeError("Inference broker stopped."))
+                    request.emit_done()
             for session in list(self._continuous_sessions.values()):
                 session.fail(RuntimeError("Inference broker stopped."))
             self._continuous_sessions.clear()
+
+    def _run_next(self, pending: list[InferenceRequest]) -> None:
+        request = pending.pop(0)
+        if request.finish_if_cancelled():
+            return
+
+        requests = [request]
+        try:
+            adapter = self._adapters[request.endpoint_kind]
+            if adapter.supports_batch(request) and adapter.max_batch_size > 1:
+                requests.extend(
+                    self._select_batch_candidates(request, adapter, pending)
+                )
+
+            if len(requests) > 1:
+                adapter.run_batch(requests)
+            else:
+                adapter.run_serial(request)
+        except Exception as exc:
+            traceback.print_exc()
+            for failed_request in requests:
+                failed_request.emit_error(exc)
+                failed_request.emit_done()
+        finally:
+            mx.clear_cache()
 
     def _fill_pending(self, pending: list[InferenceRequest], *, block: bool) -> None:
         try:
@@ -290,13 +307,20 @@ class InferenceBroker:
         compatible: list[InferenceRequest] = []
         remaining: list[InferenceRequest] = []
         for candidate in pending:
+            if candidate.finish_if_cancelled():
+                continue
             if len(compatible) >= adapter.max_batch_size - 1:
                 remaining.append(candidate)
                 continue
-            if self._is_batch_compatible(request, candidate, adapter):
-                compatible.append(candidate)
-            else:
-                remaining.append(candidate)
+            try:
+                if self._is_batch_compatible(request, candidate, adapter):
+                    compatible.append(candidate)
+                else:
+                    remaining.append(candidate)
+            except Exception as exc:
+                traceback.print_exc()
+                candidate.emit_error(exc)
+                candidate.emit_done()
         pending[:] = remaining
         return compatible
 
@@ -307,8 +331,7 @@ class InferenceBroker:
         adapter: ModelExecutionAdapter,
     ) -> bool:
         return (
-            not candidate.cancel_event.is_set()
-            and candidate.endpoint_kind == request.endpoint_kind
+            candidate.endpoint_kind == request.endpoint_kind
             and candidate.model_name == request.model_name
             and candidate.batch_key == request.batch_key
             and adapter.supports_batch(candidate)
@@ -320,21 +343,20 @@ class InferenceBroker:
 
         remaining: list[InferenceRequest] = []
         for request in pending:
-            adapter = self._adapters.get(request.endpoint_kind)
-            if adapter is None:
-                remaining.append(request)
+            if request.finish_if_cancelled():
                 continue
-            if not adapter.supports_continuous_batch(request):
-                remaining.append(request)
-                continue
-
-            session_key = (
-                request.endpoint_kind,
-                request.model_name,
-                adapter.continuous_batch_key(request),
-            )
-            session = self._continuous_sessions.get(session_key)
             try:
+                adapter = self._adapters[request.endpoint_kind]
+                if not adapter.supports_continuous_batch(request):
+                    remaining.append(request)
+                    continue
+
+                session_key = (
+                    request.endpoint_kind,
+                    request.model_name,
+                    adapter.continuous_batch_key(request),
+                )
+                session = self._continuous_sessions.get(session_key)
                 if session is None or session.idle:
                     session = adapter.create_continuous_batch_session(request)
                     self._continuous_sessions[session_key] = session

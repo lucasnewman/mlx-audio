@@ -1,7 +1,11 @@
+import gc
 import threading
 import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
+import pytest
 
 from mlx_audio.server_inference import (
     BaseModelExecutionAdapter,
@@ -202,5 +206,162 @@ def test_inference_broker_clears_cache_when_continuous_session_drains(monkeypatc
 
         assert _collect(handle)[0].payload == ("continuous", "first")
         assert cleared.wait(timeout=2)
+    finally:
+        broker.stop_and_join()
+
+
+@pytest.fixture
+def blocked_broker():
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingAdapter(BaseModelExecutionAdapter):
+        def run_serial(self, request):
+            started.set()
+            release.wait(timeout=5)
+            request.emit_done()
+
+    broker = InferenceBroker()
+    broker.register_adapter("block", BlockingAdapter())
+    try:
+        broker.submit(endpoint_kind="block", model_name="model", payload=None)
+        assert started.wait(timeout=2)
+        yield broker, release
+    finally:
+        release.set()
+        broker.stop_and_join()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "supports_continuous_batch",
+        "continuous_batch_key",
+        "supports_batch",
+        "candidate",
+    ],
+)
+def test_broker_survives_batch_capability_error(blocked_broker, failure, capsys):
+    class Adapter(SerializedAdapter):
+        max_batch_size = 2
+
+        def supports_continuous_batch(self, request):
+            if request.payload == "supports_continuous_batch":
+                raise RuntimeError(failure)
+            return request.payload == "continuous_batch_key"
+
+        def continuous_batch_key(self, request):
+            raise RuntimeError(failure)
+
+        def supports_batch(self, request):
+            if request.payload in ("supports_batch", "candidate"):
+                raise RuntimeError(failure)
+            return True
+
+    broker, release = blocked_broker
+    broker.register_adapter("test", Adapter())
+
+    def submit(payload):
+        return broker.submit(endpoint_kind="test", model_name="model", payload=payload)
+
+    if failure == "candidate":
+        first = submit("first")
+    failed = submit(failure)
+    release.set()
+
+    chunks = _collect(failed)
+    assert [chunk.kind for chunk in chunks] == ["error", "done"]
+    assert isinstance(chunks[0].error, RuntimeError)
+    assert str(chunks[0].error) == failure
+    assert f"RuntimeError: {failure}" in capsys.readouterr().err
+    if failure == "candidate":
+        assert _collect(first)[0].payload == "first"
+    assert _collect(submit("next"))[0].payload == "next"
+
+
+def test_cancelled_pending_request_wakes_consumer(blocked_broker):
+    broker, release = blocked_broker
+    broker.register_adapter("serial", SerializedAdapter())
+    handle = broker.submit(
+        endpoint_kind="serial", model_name="model", payload="pending"
+    )
+    waiting = threading.Event()
+
+    def consume():
+        waiting.set()
+        return handle.result_queue.get(timeout=2)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(consume)
+        assert waiting.wait(timeout=2)
+        handle.cancel()
+        release.set()
+        assert result.result(timeout=2).kind == "done"
+    assert handle.result_queue.empty()
+
+
+def test_shutdown_finishes_pending_and_queued_requests(blocked_broker):
+    broker, release = blocked_broker
+    running = threading.Event()
+
+    class WaitForShutdown(BaseModelExecutionAdapter):
+        def run_serial(self, request):
+            running.set()
+            assert broker._stop.wait(timeout=5)
+            request.emit_done()
+
+    broker.register_adapter("wait", WaitForShutdown())
+
+    def submit():
+        return broker.submit(endpoint_kind="wait", model_name="model", payload=None)
+
+    # The first dispatch leaves its siblings in the worker's local pending list.
+    active = submit()
+    pending, cancelled_pending = submit(), submit()
+    release.set()
+    assert running.wait(timeout=2)
+    queued, cancelled_queued = submit(), submit()
+    cancelled_pending.cancel()
+    cancelled_queued.cancel()
+    broker.stop_and_join()
+
+    assert [chunk.kind for chunk in _collect(active)] == ["done"]
+    for handle in (cancelled_pending, cancelled_queued):
+        assert handle.result_queue.get_nowait().kind == "done"
+        assert handle.result_queue.empty()
+    for handle in (pending, queued):
+        error = handle.result_queue.get_nowait()
+        assert error.kind == "error"
+        assert isinstance(error.error, RuntimeError)
+        assert handle.result_queue.get_nowait().kind == "done"
+        assert handle.result_queue.empty()
+
+
+def test_broker_rejects_submissions_after_shutdown():
+    broker = InferenceBroker()
+    broker.register_adapter("serial", SerializedAdapter())
+    broker.stop_and_join()
+    with pytest.raises(RuntimeError, match="stopped"):
+        broker.submit(endpoint_kind="serial", model_name="model", payload=None)
+
+
+def test_idle_broker_releases_completed_request():
+    class Model:
+        pass
+
+    broker = InferenceBroker()
+    broker.register_adapter("serial", SerializedAdapter())
+    released = threading.Event()
+    model = Model()
+    model_ref = weakref.ref(model, lambda _: released.set())
+    try:
+        handle = broker.submit(
+            endpoint_kind="serial", model_name="model", payload=model
+        )
+        del model
+        _collect(handle)
+        gc.collect()
+        assert released.wait(timeout=2)
+        assert model_ref() is None
     finally:
         broker.stop_and_join()
