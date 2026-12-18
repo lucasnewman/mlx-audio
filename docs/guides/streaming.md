@@ -87,6 +87,26 @@ for result in model.generate(
 !!! info "Streaming interval for Qwen3-TTS"
     At 12.5 Hz token rate, a `streaming_interval` of **0.32** seconds corresponds to roughly 4 tokens per chunk. Lower values reduce latency but increase overhead.
 
+### Streaming Text Input
+
+`generate_audio` also accepts an iterator of text chunks, such as tokens streamed from an LLM. It speaks each sentence as soon as the sentence ends, so speech starts before the full text is ready:
+
+```python
+from mlx_audio.tts.generate import generate_audio
+
+def llm_tokens():
+    yield from ["Hello! Streamed text ", "is spoken one sen", "tence at a time."]
+
+generate_audio(
+    text=llm_tokens(),
+    model="mlx-community/Kokoro-82M-bf16",
+    lang_code="a",
+    play=True,
+)
+```
+
+A plain `str` or `list[str]` is passed to the model unchanged.
+
 ### STT Streaming
 
 Several speech-to-text models support streaming transcription. Pass `stream=True` to `generate()`:
