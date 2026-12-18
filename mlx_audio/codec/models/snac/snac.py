@@ -89,8 +89,8 @@ class SNAC(nn.Module):
         audio_data = self.preprocess(audio_data)
         z = self.encoder(audio_data.moveaxis(1, 2))
         z_q, codes = self.quantizer(z)
-        audio_hat = self.decoder(z_q)
-        return audio_hat[..., :length], codes
+        audio_hat = self.decoder(z_q.moveaxis(1, 2))
+        return audio_hat[:, :length, :], codes
 
     def encode(self, audio_data: mx.array) -> List[mx.array]:
         audio_data = self.preprocess(audio_data)

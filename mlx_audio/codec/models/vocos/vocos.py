@@ -119,6 +119,9 @@ class EncodecFeatures(FeatureExtractor):
 class ISTFTHead(nn.Module):
     def __init__(self, dim: int, n_fft: int, hop_length: int, padding: str = "center"):
         super().__init__()
+        if padding not in ("center", "same"):
+            raise ValueError("Padding must be 'center' or 'same'.")
+        self.padding = padding
         self.n_fft = n_fft
         self.hop_length = hop_length
         self.out = nn.Linear(dim, n_fft + 2)
@@ -133,10 +136,16 @@ class ISTFTHead(nn.Module):
         S = mag * (x + 1j * y)
         audio = istft(
             S.squeeze(0),
-            window=hanning(self.n_fft),
+            window=hanning(self.n_fft, periodic=True),
             hop_length=self.hop_length,
             win_length=self.n_fft,
+            center=self.padding == "center",
+            normalized=True,
         )
+        if self.padding == "same":
+            pad = (self.n_fft - self.hop_length) // 2
+            if pad > 0:
+                return audio[pad:-pad]
         return audio
 
 

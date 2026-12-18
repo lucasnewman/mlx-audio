@@ -559,3 +559,110 @@ def test_normalize_loudness_empty_input():
     empty = np.zeros(0, dtype=np.float64)
     normalized = normalize_loudness(empty, -30.0, -18.0)
     assert normalized.size == 0
+
+
+@pytest.mark.parametrize(
+    "num_samples, window_size, window_shift, expected",
+    [
+        (
+            10,
+            6,
+            2,
+            [
+                [1, 0, 0, 1, 2, 3],
+                [0, 1, 2, 3, 4, 5],
+                [2, 3, 4, 5, 6, 7],
+                [4, 5, 6, 7, 8, 9],
+                [6, 7, 8, 9, 9, 8],
+            ],
+        ),
+        (3, 8, 2, [[2, 1, 0, 0, 1, 2, 2, 1], [0, 0, 1, 2, 2, 1, 0, 0]]),
+        (10, 2, 4, [[1, 2], [5, 6], [9, 9]]),
+    ],
+)
+def test_strided_kaldi_reflects_edges_like_kaldi(
+    num_samples, window_size, window_shift, expected
+):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import _get_strided_kaldi
+
+    frames = _get_strided_kaldi(
+        mx.arange(num_samples), window_size, window_shift, snip_edges=False
+    )
+    np.testing.assert_array_equal(np.array(frames), expected)
+
+
+def _kaldi_fbank_reference(x, sample_rate, win, hop, num_mels, snip_edges):
+    n = len(x)
+    if snip_edges:
+        starts = np.arange(1 + (n - win) // hop) * hop
+    else:
+        starts = np.arange((n + hop // 2) // hop) * hop + hop // 2 - win // 2
+    idx = (starts[:, None] + np.arange(win)) % (2 * n)
+    frames = x[np.where(idx < n, idx, 2 * n - 1 - idx)].astype(np.float64)
+    frames -= frames.mean(axis=1, keepdims=True)
+    frames[:, 1:] -= 0.97 * frames[:, :-1].copy()
+    frames[:, 0] *= 1 - 0.97
+    frames *= np.hamming(win)
+
+    n_fft = 1 << (win - 1).bit_length()
+    power = np.abs(np.fft.rfft(frames, n=n_fft)) ** 2
+
+    def mel(f):
+        return 1127.0 * np.log1p(f / 700.0)
+
+    low, high = mel(20.0), mel(sample_rate / 2)
+    delta = (high - low) / (num_mels + 1)
+    left = low + np.arange(num_mels)[:, None] * delta
+    center, right = left + delta, left + 2 * delta
+    bins = mel(sample_rate / n_fft * np.arange(n_fft // 2))
+    banks = np.maximum(
+        0.0,
+        np.minimum((bins - left) / (center - left), (right - bins) / (right - center)),
+    )
+    energies = power[:, : n_fft // 2] @ banks.T
+    return np.log(np.maximum(energies, np.finfo(np.float32).eps))
+
+
+@pytest.mark.parametrize("snip_edges", [True, False])
+@pytest.mark.parametrize(
+    "sample_rate, win, hop, num_mels", [(16000, 400, 160, 80), (48000, 1920, 384, 60)]
+)
+def test_compute_fbank_kaldi_matches_kaldi_hamming(
+    sample_rate, win, hop, num_mels, snip_edges
+):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import compute_fbank_kaldi
+
+    x = np.random.default_rng(0).standard_normal(sample_rate // 2).astype(np.float32)
+    expected = _kaldi_fbank_reference(x, sample_rate, win, hop, num_mels, snip_edges)
+    # The GPU mel projection can use TF32 products. Keep the strict CPU check.
+    devices = [mx.cpu, mx.gpu] if mx.metal.is_available() else [mx.cpu]
+    for device in devices:
+        with mx.stream(device):
+            fbank = compute_fbank_kaldi(
+                mx.array(x),
+                sample_rate=sample_rate,
+                win_len=win,
+                win_inc=hop,
+                num_mels=num_mels,
+                dither=0.0,
+                snip_edges=snip_edges,
+            )
+            atol = 2e-3 if device == mx.gpu else 1e-3
+            np.testing.assert_allclose(np.array(fbank), expected, atol=atol, rtol=0)
+
+
+def test_compute_fbank_kaldi_uses_exact_sample_counts():
+    import mlx.core as mx
+
+    from mlx_audio.dsp import compute_fbank_kaldi
+
+    num_samples = 441000
+    x = np.random.default_rng(0).standard_normal(num_samples).astype(np.float32)
+    fbank = compute_fbank_kaldi(
+        mx.array(x), sample_rate=44100, win_len=1536, win_inc=384, dither=0.0
+    )
+    assert fbank.shape == (1 + (num_samples - 1536) // 384, 60)

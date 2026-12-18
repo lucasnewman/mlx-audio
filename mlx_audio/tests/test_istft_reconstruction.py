@@ -167,3 +167,27 @@ def test_istft_gradients_are_finite_and_match_finite_differences(center, window_
             np.testing.assert_allclose(
                 float(grad[index]), (upper - lower) / (2 * step), atol=0.03, rtol=0.01
             )
+
+
+def test_istft_cache_stays_bounded_and_keeps_recent_entries():
+    window = hanning(16, periodic=True)
+    cache = ISTFTCache(max_size=4)
+
+    for num_frames in range(2, 42):
+        spectrum = mx.zeros((1, 9, num_frames))
+        cache.istft(spectrum, spectrum, 16, 4, 16, window)
+        info = cache.cache_info()
+        assert info["norm_buffers"] <= 4
+        assert info["position_indices"] <= 4
+
+    hit = cache.get_positions(40, 16, 4)
+    cache.get_positions(100, 16, 4)
+    cache.get_positions(101, 16, 4)
+    cache.get_positions(102, 16, 4)
+    assert cache.get_positions(40, 16, 4) is hit
+    assert (41, 16, 4) not in cache.position_cache
+
+    default = ISTFTCache()
+    for num_frames in range(2, 100):
+        default.get_norm_buffer(16, 4, 16, window, num_frames)
+    assert default.cache_info()["total_cached_items"] <= 2 * default.max_size
