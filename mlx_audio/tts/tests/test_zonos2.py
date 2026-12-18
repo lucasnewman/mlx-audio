@@ -1,6 +1,7 @@
 import unittest
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 from mlx_audio.tts.models.zonos2.config import Zonos2Config
@@ -375,6 +376,30 @@ class TestZonos2Model(unittest.TestCase):
 
     def test_preserves_ref_audio_paths_for_speaker_encoder(self):
         self.assertTrue(Model.preserve_ref_audio_path)
+
+    def test_quantized_speaker_projections_preserve_fractional_embeddings(self):
+        for mode, lda_dim in (("affine", None), ("mxfp4", 64)):
+            with self.subTest(mode=mode, lda_dim=lda_dim):
+                cfg = _tiny_config()
+                cfg.speaker_enabled = True
+                cfg.speaker_embedding_dim = 64
+                cfg.speaker_lda_dim = lda_dim
+                model = Model(cfg)
+                nn.quantize(
+                    model,
+                    bits=4,
+                    mode=mode,
+                    class_predicate=lambda path, _: path.startswith("speaker_"),
+                )
+                embedding = mx.linspace(-0.5, 0.5, 64)[None, :]
+                expected = embedding
+                if lda_dim is not None:
+                    expected = model.speaker_lda_projection(expected)
+                x = mx.zeros((1, 3, cfg.dim), dtype=mx.bfloat16)
+                expected = model.speaker_projection(expected).astype(x.dtype)
+                result = model._inject_speaker(x, embedding, 1)
+                self.assertEqual(result.dtype, x.dtype)
+                self.assertTrue(mx.array_equal(result[:, 1], expected).item())
 
     def test_rejects_ref_audio_and_precomputed_speaker_embedding_together(self):
         model = Model(_tiny_config())
