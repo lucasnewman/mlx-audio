@@ -300,6 +300,51 @@ def test_cancelled_pending_request_wakes_consumer(blocked_broker):
     assert handle.result_queue.empty()
 
 
+def test_shutdown_finishes_pending_and_queued_requests(blocked_broker):
+    broker, release = blocked_broker
+    running = threading.Event()
+
+    class WaitForShutdown(BaseModelExecutionAdapter):
+        def run_serial(self, request):
+            running.set()
+            assert broker._stop.wait(timeout=5)
+            request.emit_done()
+
+    broker.register_adapter("wait", WaitForShutdown())
+
+    def submit():
+        return broker.submit(endpoint_kind="wait", model_name="model", payload=None)
+
+    # The first dispatch leaves its siblings in the worker's local pending list.
+    active = submit()
+    pending, cancelled_pending = submit(), submit()
+    release.set()
+    assert running.wait(timeout=2)
+    queued, cancelled_queued = submit(), submit()
+    cancelled_pending.cancel()
+    cancelled_queued.cancel()
+    broker.stop_and_join()
+
+    assert [chunk.kind for chunk in _collect(active)] == ["done"]
+    for handle in (cancelled_pending, cancelled_queued):
+        assert handle.result_queue.get_nowait().kind == "done"
+        assert handle.result_queue.empty()
+    for handle in (pending, queued):
+        error = handle.result_queue.get_nowait()
+        assert error.kind == "error"
+        assert isinstance(error.error, RuntimeError)
+        assert handle.result_queue.get_nowait().kind == "done"
+        assert handle.result_queue.empty()
+
+
+def test_broker_rejects_submissions_after_shutdown():
+    broker = InferenceBroker()
+    broker.register_adapter("serial", SerializedAdapter())
+    broker.stop_and_join()
+    with pytest.raises(RuntimeError, match="stopped"):
+        broker.submit(endpoint_kind="serial", model_name="model", payload=None)
+
+
 def test_idle_broker_releases_completed_request():
     class Model:
         pass

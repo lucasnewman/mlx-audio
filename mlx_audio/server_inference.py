@@ -145,6 +145,7 @@ class InferenceBroker:
         self._requests: "queue.Queue[Optional[InferenceRequest]]" = queue.Queue()
         self._adapters: dict[str, ModelExecutionAdapter] = {}
         self._continuous_sessions: dict[Any, ContinuousBatchSession] = {}
+        self._submission_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -155,8 +156,10 @@ class InferenceBroker:
         self._adapters[endpoint_kind] = adapter
 
     def stop_and_join(self, timeout: float = 5.0) -> None:
-        self._stop.set()
-        self._requests.put(None)
+        with self._submission_lock:
+            if not self._stop.is_set():
+                self._stop.set()
+                self._requests.put(None)
         self._thread.join(timeout=timeout)
         for adapter in self._adapters.values():
             shutdown = getattr(adapter, "shutdown", None)
@@ -188,7 +191,11 @@ class InferenceBroker:
         if request.batch_key is None:
             request.batch_key = adapter.batch_key(request)
 
-        self._requests.put(request)
+        # No request may land behind the shutdown sentinel.
+        with self._submission_lock:
+            if self._stop.is_set():
+                raise RuntimeError("Inference broker stopped.")
+            self._requests.put(request)
         return InferenceHandle(
             context=InferenceContext(
                 request_id=request.request_id,
@@ -216,14 +223,28 @@ class InferenceBroker:
                 self._fill_pending(
                     pending, block=not pending and not has_continuous_work
                 )
+                if self._stop.is_set():
+                    break
                 self._route_continuous_requests(pending)
                 self._step_continuous_sessions()
 
                 # Keep all GPU work serialized. Whole-request serial or fixed-window
                 # batch calls run only after active continuous sessions drain.
-                if pending and not self._continuous_sessions:
+                if (
+                    pending
+                    and not self._continuous_sessions
+                    and not self._stop.is_set()
+                ):
                     self._run_next(pending)
         finally:
+            with self._submission_lock:
+                self._stop.set()
+            # Include requests submitted while the last dispatch was running.
+            self._fill_pending(pending, block=False)
+            for request in pending:
+                if not request.finish_if_cancelled():
+                    request.emit_error(RuntimeError("Inference broker stopped."))
+                    request.emit_done()
             for session in list(self._continuous_sessions.values()):
                 session.fail(RuntimeError("Inference broker stopped."))
             self._continuous_sessions.clear()
