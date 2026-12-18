@@ -45,6 +45,35 @@ result = next(model.generate(
 write("phonon.wav", np.array(result.audio), result.sample_rate)
 ```
 
+### Multiple prompts
+
+Pass a list of independent prompts to `batch_generate`. Each result carries
+the input index in `sequence_idx`. For the 4.5M model you can also pass a
+matching list of built-in voice names in `voices`. Use a single `temperature`
+for all inputs or pass one finite, nonnegative value per prompt. For example,
+`temperature=[0.0, 0.8]` uses deterministic sampling for the first prompt and
+the default Phonon temperature for the second.
+
+```python
+texts = ["The train leaves at noon.", "Please remember to bring your umbrella."]
+for item in model.batch_generate(texts):
+    write(f"speech-{item.sequence_idx}.wav", np.asarray(item.audio), item.sample_rate)
+```
+
+With `stream=True, streaming_interval=0.08`, route each 80 ms packet by
+`sequence_idx`. Each input gets its own `is_final_chunk` marker, which can
+have an empty audio buffer. With streaming disabled, the call yields one
+complete waveform per input in input order.
+
+The 4.5M, 6.8M and 13.3M pipelines share weights across a static batch on
+Metal. Each row has its own prompt position, random samples, stopping point
+and decoder history. Similar-length prompts use the GPU more efficiently.
+The first batch waits for pending weight preparation and compiles its own
+programs on demand. A list of one uses `generate`. Unsupported devices,
+checkpoints, prompt sizes or sampling options use sequential generation.
+A fixed seed reproduces a fixed batch. The noise draws differ from separate
+calls to `generate`.
+
 ### Command line
 
 ```bash

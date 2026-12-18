@@ -11,7 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_audio.codec.models.mimi.modules.conv import ConvTranspose1d
-from mlx_audio.tts.models.base import GenerationResult
+from mlx_audio.tts.models.base import BatchGenerationResult, GenerationResult
 from mlx_audio.utils import load_audio, load_weights
 
 from .conditioners import (
@@ -589,6 +589,34 @@ class Model(nn.Module):
             self.lsd_decode_steps = prev_lsd
             self.noise_clamp = prev_noise
             self.eos_threshold = prev_eos
+
+    def batch_generate(
+        self,
+        texts: list[str],
+        voices: Optional[list[Optional[str]]] = None,
+        ref_audios: Optional[list[Optional[Union[str, mx.array]]]] = None,
+        temperature: Optional[Union[float, list[float]]] = None,
+        stream: bool = False,
+        streaming_interval: float = 2.0,
+        frames_after_eos: Optional[int] = None,
+        verbose: bool = False,
+        **kwargs,
+    ) -> Iterable[BatchGenerationResult]:
+        """Synthesize independent prompts and identify each result by sequence_idx."""
+        from .batch import generate
+
+        yield from generate(
+            self,
+            texts,
+            voices,
+            ref_audios,
+            temperature,
+            stream,
+            streaming_interval,
+            frames_after_eos,
+            verbose,
+            kwargs,
+        )
 
     def _load_audio(self, audio_conditioning: mx.array | Path | str) -> mx.array:
         if isinstance(audio_conditioning, (str, Path)):

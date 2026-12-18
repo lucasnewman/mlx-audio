@@ -813,3 +813,79 @@ def test_decode_group_keeps_frame_order_and_state_across_tiles(count, initial):
     for _ in range(count):
         key, _ = mx.random.split(key)
     np.testing.assert_array_equal(last, key)
+
+
+def test_batched_flow_uses_per_request_positions_noise_and_stops():
+    key = mx.random.key(42)
+    ctl = mx.array([[0, 7, 9, 1, 0], [1, 21, 5, 0, 1], [2, 14, 7, 2, 0]], mx.float32)
+    qkv = mx.random.normal((3, 768), key=key)
+    # The kernel accepts a strided batch but each row must be contiguous.
+    cache = mx.random.normal((3, 48, 512), key=key)[:, :24]
+    att, updated = kernels.step(qkv, cache, ctl)
+    noise = mx.random.normal((3, 10, 32), key=key)
+    delta = mx.random.normal((3, 32), key=key)
+    y = mx.ones((3, 193))
+    stats = mx.arange(64, dtype=mx.float32)
+    raw, latents, next_ctl = kernels.emit(delta, noise, y, stats, ctl)
+    np.testing.assert_array_equal(next_ctl[:, 2], [1, 5, 4])
+    for i, pos in enumerate((7, 22, 16)):
+        a, kv = kernels.step(qkv[i], cache[i], ctl[i])
+        np.testing.assert_allclose(att[i], a, atol=3e-6, rtol=2e-5)
+        np.testing.assert_array_equal(updated[i, :pos], kv[:pos])
+        expected = kernels.emit(delta[i], noise[i], y[i], stats, ctl[i])
+        for batch, one in zip((raw, latents, next_ctl), expected):
+            np.testing.assert_array_equal(batch[i], one)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_batched_codec_keeps_attention_and_convolution_history_separate(packed):
+    def rand(*shape):
+        return mx.random.normal(shape, key=mx.random.key(24)) / 10
+
+    x = rand(3, 16, 128)
+    norm = rand(256)
+    q = rand(384, 128)
+    ctl = mx.array([[0, 7, 42, 3, 4]] * 3, mx.float32)
+    up = rand(6, 64, 256)
+    history = rand(3, 18, 64)[:, -2:]
+    if packed:
+        q = Packed.from_layer(nn.QuantizedLinear(128, 384, False, 32, 4))
+
+    def run(x, ctl, history):
+        if packed:
+            qkv = kernels.matrix(kernels.normalize(x, norm), q)[0]
+            empty = mx.zeros(x.shape[:-2] + (256, 256))
+            att, kv = kernels.window(qkv, empty, ctl)
+        else:
+            att, kv = kernels.initial_attention(x, q, norm)
+        conv, skip = kernels.matrix(
+            mx.concatenate([x[..., -1:, :], att], axis=-2),
+            up,
+            history=history,
+            keep=True,
+        )
+        return kv, conv, skip
+
+    batch = run(x, ctl, history)
+    np.testing.assert_array_equal(batch[1][:, :2], history)
+    for i in range(3):
+        for ys, y in zip(batch, run(x[i], ctl[i], history[i])):
+            np.testing.assert_allclose(ys[i], y, atol=3e-6, rtol=2e-5)
+
+
+def test_batched_prompt_packs_broadcast_speaker_with_distinct_text():
+    qkv = mx.random.normal((3, 12, 768), key=mx.random.key(32))
+    angles = kernels.prompt_angles(64)
+    prefix = tuple(
+        mx.broadcast_to(
+            mx.random.normal((1, 4, 7, 64), key=mx.random.key(i)), (3, 4, 7, 64)
+        )
+        for i in range(2)
+    )
+    q, cache = kernels.pack_prompt(qkv, angles, prefix, 64)
+    for i in range(3):
+        query, kv = kernels.pack_prompt(
+            qkv[i : i + 1], angles, tuple(x[i : i + 1] for x in prefix), 64
+        )
+        np.testing.assert_array_equal(q[i], query[0])
+        np.testing.assert_array_equal(cache[i], kv)

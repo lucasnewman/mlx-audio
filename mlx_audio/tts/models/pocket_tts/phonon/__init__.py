@@ -226,10 +226,10 @@ def _prefill(lm, prompt, capacity, prefix=(), *, angles=None):
 
 
 def _prompt_stage(layers, start, end, angles, capacity, x, prefix, *, norms=None):
-    _, n, width = x.shape
+    size, n, width = x.shape
     length = n + (prefix[0][0].shape[2] if prefix else 0)
     mask = "causal" if n > 1 else None
-    empty = mx.zeros((1, width // 64, 0, 64))
+    empty = mx.zeros((size, width // 64, 0, 64))
     caches = []
     for i in range(start, end):
         layer = layers[i]
@@ -243,8 +243,8 @@ def _prompt_stage(layers, start, end, angles, capacity, x, prefix, *, norms=None
         if i == len(layers) - 1:
             break
         keys, values = (
-            z.reshape(1, length, width // 64, 64).swapaxes(1, 2)
-            for z in mx.split(kv[:length], 2, axis=-1)
+            z.reshape(size, length, width // 64, 64).swapaxes(1, 2)
+            for z in mx.split(kv[..., :length, :], 2, axis=-1)
         )
         out = mx.fast.scaled_dot_product_attention(
             query.swapaxes(1, 2), keys, values, scale=attn.scale, mask=mask

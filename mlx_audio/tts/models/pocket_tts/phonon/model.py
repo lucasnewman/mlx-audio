@@ -258,17 +258,17 @@ class Codec:
         # convolutions write the next layer's history directly into the
         # leading rows, avoiding a concatenation of each full activation.
         prev = state[len(update)]
-        update.append(x[-prev.shape[0] :])
+        update.append(x[..., -prev.shape[-2] :, :])
 
         def conv(x, layer, *, save_context=True, **kw):
             w, b = layer
             history = state[len(update)] if save_context else None
             outputs = k.matrix(x, w, bias=b, act=2, history=history, **kw)
             if history is not None:
-                update.append(outputs[0][-history.shape[0] :])
+                update.append(outputs[0][..., -history.shape[-2] :, :])
             return outputs
 
-        x = conv(mx.concatenate([prev, x]), self.initial)[0]
+        x = conv(mx.concatenate([prev, x], axis=-2), self.initial)[0]
         for up, first, last in self.stages:
             x, residual = conv(x, up, keep=True)
             x = conv(x, first, save_context=False)[0]

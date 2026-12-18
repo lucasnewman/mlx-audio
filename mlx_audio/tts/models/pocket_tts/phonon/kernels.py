@@ -54,12 +54,34 @@ def _kernel(name, inputs, outputs, source):
 _warmup = ContextVar("phonon_warmup", default=None)
 
 
-def call(name, source, groups, threads, inputs, outputs, **constants):
+def call(
+    name, source, groups, threads, inputs, outputs, *, batch=(), per_row=(), **constants
+):
+    # A third grid dimension runs the same program for independent requests.
+    # Activations can be views (e.g. sliced history or a modulation block).
+    # All weights are shared. MLX allocates each output contiguously.
+    if batch:
+        (size,) = batch
+        offsets = ["uint request = threadgroup_position_in_grid.z;"]
+        for key in per_row:
+            if key in inputs:
+                assert inputs[key].shape[0] == size
+                offsets.append(f"{key} += request * {key}_strides[0];")
+        # Pass row sizes as data. Changing the number of frames in a
+        # packet must not specialize another copy of every Metal shader.
+        strides = [math.prod(shape) for shape in outputs.values()]
+        inputs = dict(inputs, row_sizes=mx.array(strides, mx.uint32))
+        for index, key in enumerate(outputs):
+            offsets.append(f"{key} += request * row_sizes[{index}];")
+        source = "\n".join(offsets) + "\n" + source
+        outputs = {key: batch + shape for key, shape in outputs.items()}
+    else:
+        size = 1
     fn = _kernel(name, tuple(inputs), tuple(outputs), source)
     result = fn(
         inputs=list(inputs.values()),
         template=list(constants.items()),
-        grid=(threads * groups[0], groups[1], 1),
+        grid=(threads * groups[0], groups[1], size),
         threadgroup=(threads, 1, 1),
         output_shapes=list(outputs.values()),
         output_dtypes=[mx.float32] * len(outputs),
@@ -114,15 +136,18 @@ def prompt_angles(length):
 
 
 def pack_prompt(qkv, angles, prefix, capacity):
-    n, width = qkv.shape[1], qkv.shape[2] // 3
+    size, n, width = qkv.shape[0], qkv.shape[1], qkv.shape[2] // 3
     keys, values = prefix
+    query = (n, width // 64, 64)
     return call(
         "prompt",
         _PROMPT,
         (1, capacity),
         width // 2,
         dict(qkv=mx.contiguous(qkv), angles=angles, keys=keys, values=values),
-        dict(query=(1, n, width // 64, 64), packed=(capacity, 2 * width)),
+        dict(query=(1, *query) if size == 1 else query, packed=(capacity, 2 * width)),
+        batch=() if size == 1 else (size,),
+        per_row=("qkv", "keys", "values"),
     )
 
 
@@ -191,7 +216,7 @@ def join_linear(weights, biases, norm=None, activation=0):
     ]
 
     def project(x, ctl):
-        return mx.concatenate([part(x, ctl) for part in parts])
+        return mx.concatenate([part(x, ctl) for part in parts], axis=-1)
 
     return project
 
@@ -257,7 +282,7 @@ class Linear:
             source = source.replace("residual[", "x[")
         if mod is not None:
             # Bind a view so every residual block shares the same Metal program.
-            inputs["modulation"] = mod[offset:] if offset else mod
+            inputs["modulation"] = mod[..., offset:] if offset else mod
         else:
             source = source.replace("modulation[", "x[")
         return call(
@@ -267,6 +292,8 @@ class Linear:
             64,
             inputs,
             dict(result=(self.n,)),
+            batch=ctl.shape[:-1],
+            per_row=("x", "ctl", "residual", "modulation"),
             K=self.k,
             N=self.n,
             Norm=self.norm,
@@ -352,14 +379,16 @@ if (split < 2) {
 
 
 def step(qkv, cache, ctl):
-    width = qkv.size // 3
+    width = qkv.shape[-1] // 3
     return call(
         "step",
         _STEP,
         (width // 64, 1),
         512,
         dict(qkv=qkv, cache=cache, ctl=ctl),
-        dict(att=(width,), updated=cache.shape),
+        dict(att=(width,), updated=cache.shape[-2:]),
+        batch=ctl.shape[:-1],
+        per_row=("qkv", "cache", "ctl"),
         Width=width,
     )
 
@@ -391,6 +420,8 @@ def emit(delta, noise, condition, stats, ctl, *, direct=False):
         32,
         dict(delta=delta, noise=noise, condition=condition, stats=stats, ctl=ctl),
         dict(raw=(32,), latent=(32,), nextctl=(5,)),
+        batch=ctl.shape[:-1],
+        per_row=("delta", "noise", "condition", "ctl"),
         Direct=direct,
     )
 
@@ -416,11 +447,13 @@ def normalize(x, params):
     return call(
         "normalize",
         _NORMALIZE,
-        (1, x.shape[0]),
+        (1, x.shape[-2]),
         32,
         dict(x=x, params=params),
-        dict(result=x.shape),
-        K=x.shape[1],
+        dict(result=x.shape[-2:]),
+        batch=x.shape[:-2],
+        per_row=("x",),
+        K=x.shape[-1],
     )[0]
 
 
@@ -476,19 +509,19 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False, history=No
         assert not keep and history is None and bias is None and act in (0, 1)
         n, k = w.shape
         if (
-            x.ndim == 2
+            x.ndim in (2, 3)
             and x.dtype == mx.float32
-            and x.shape[1] == k
-            and x.shape[0] > 0
-            and x.shape[0] % 16 == 0
+            and x.shape[-1] == k
+            and x.shape[-2] > 0
+            and x.shape[-2] % 16 == 0
             and n % 16 == 0
             and (scale is None or scale.shape == (n,))
-            and (skip is None or skip.shape == (x.shape[0], n))
+            and (skip is None or skip.shape == x.shape[:-1] + (n,))
         ):
             return call(
                 "packed_matrix",
                 PACKED_MATRIX,
-                (n // 16, x.shape[0] // 16),
+                (n // 16, x.shape[-2] // 16),
                 32,
                 dict(
                     x=x,
@@ -496,7 +529,9 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False, history=No
                     mult=x if scale is None else scale,
                     residual=x if skip is None else skip,
                 ),
-                dict(result=(x.shape[0], n)),
+                dict(result=(x.shape[-2], n)),
+                batch=x.shape[:-2],
+                per_row=("x", "residual"),
                 N=n,
                 K=k,
                 Bits=w.bits,
@@ -517,11 +552,11 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False, history=No
     n, k = w.shape[-2:]
     phases = w.shape[0] if w.ndim == 3 else 1
     stride = x.shape[-1]
-    rows = x.shape[0] + 1 - k // stride
+    rows = x.shape[-2] + 1 - k // stride
     assert rows % 16 == 0 and rows > 0 and n % 16 == 0 and k % stride == 0
     shape = (rows * phases, n)
-    left = 0 if history is None else history.shape[0]
-    assert history is None or history.shape == (left, n)
+    left = 0 if history is None else history.shape[-2]
+    assert history is None or history.shape == x.shape[:-2] + (left, n)
     outputs = dict(result=(left + shape[0], n))
     code = _MATRIX
     if keep:
@@ -541,6 +576,8 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False, history=No
             history=x if history is None else history,
         ),
         outputs,
+        batch=x.shape[:-2],
+        per_row=("x", "residual", "history"),
         History=left,
         K=k,
         N=n,
@@ -639,14 +676,16 @@ simdgroup_store(val, att + row * 128 + head + col, 128);
 
 
 def initial_attention(x, weight, norm):
-    assert x.shape == (16, 128)
+    assert x.shape[-2:] == (16, 128)
     return call(
         "initial_attention",
         _INITIAL_ATTENTION,
         (2 + 240 * 256 // 512, 1),
         512,
         dict(x=x, w=weight, norm=norm),
-        dict(att=x.shape, kv=(256, 256)),
+        dict(att=x.shape[-2:], kv=(256, 256)),
+        batch=x.shape[:-2],
+        per_row=("x",),
     )
 
 
@@ -716,11 +755,11 @@ if (simd < 8) {
 
 
 def codec_ffn(x, att, proj, up, down, norm, scales):
-    assert x.shape[0] % 8 == 0 and x.shape[1] == 128
+    assert x.shape[-2] % 8 == 0 and x.shape[-1] == 128
     return call(
         "codec_ffn",
         _CODEC_FFN,
-        (x.shape[0] // 8, 1),
+        (x.shape[-2] // 8, 1),
         512,
         dict(
             x=x,
@@ -732,7 +771,9 @@ def codec_ffn(x, att, proj, up, down, norm, scales):
             scale1=scales[0],
             scale2=scales[1],
         ),
-        dict(result=x.shape),
+        dict(result=x.shape[-2:]),
+        batch=x.shape[:-2],
+        per_row=("x", "att"),
     )[0]
 
 
@@ -762,8 +803,8 @@ combined[slot + D + 1] = in[2 * D + 1];
 
 
 def rotate(qkv, prev, ctl):
-    rows = qkv.shape[0]
-    dim = qkv.shape[1] // 3
+    rows = qkv.shape[-2]
+    dim = qkv.shape[-1] // 3
     total = rows + 256
     return call(
         "rotate",
@@ -772,6 +813,8 @@ def rotate(qkv, prev, ctl):
         32,
         dict(qkv=qkv, previous=prev, ctl=ctl),
         dict(query=(rows, dim), combined=(total, 2 * dim)),
+        batch=qkv.shape[:-2],
+        per_row=("qkv", "previous", "ctl"),
         D=dim,
     )
 
@@ -831,7 +874,7 @@ simdgroup_store(c, att + group.y * 8 * 128 + head + col, 128);
 
 
 def window(qkv, cache, ctl):
-    rows = qkv.shape[0]
+    rows = qkv.shape[-2]
     q, kv = rotate(qkv, cache, ctl)
     att = call(
         "window",
@@ -840,8 +883,10 @@ def window(qkv, cache, ctl):
         256,
         dict(query=q, cache=kv, ctl=ctl),
         dict(att=(rows, 128)),
+        batch=qkv.shape[:-2],
+        per_row=("query", "cache", "ctl"),
     )[0]
-    return att, kv[-256:]
+    return att, kv[..., -256:, :]
 
 
 # One latent produces 16 codec rows. Each uses the overlapping taps from
@@ -862,8 +907,10 @@ def upsample(latents, weights):
         _UPSAMPLE,
         (32, rows),
         128,
-        dict(x=mx.concatenate(latents), weights=weights),
+        dict(x=mx.concatenate(latents, axis=-1), weights=weights),
         dict(result=(rows, 128)),
+        batch=latents[0].shape[:-1],
+        per_row=("x",),
     )[0]
 
 
@@ -877,7 +924,7 @@ pcm[row] = v;
 
 
 def waveform(x, params):
-    rows = x.shape[0] - 2
+    rows = x.shape[-2] - 2
     return call(
         "waveform",
         _WAVE,
@@ -885,6 +932,8 @@ def waveform(x, params):
         128,
         dict(x=x, params=params),
         dict(pcm=(rows // 1920, 1920)),
+        batch=x.shape[:-2],
+        per_row=("x",),
     )[0]
 
 

@@ -1271,3 +1271,118 @@ def test_pending_warmup_skips_temporary_graph_and_preserves_rng(config, monkeypa
     assert model._compiled_block is not None
     np.testing.assert_array_equal(key, compiled_key)
     np.testing.assert_allclose(audio, compiled, atol=5e-5, rtol=1e-4)
+
+
+def test_batch_generate_validates_inputs_and_preserves_single_request(config):
+    model = Model(config)
+    assert list(model.batch_generate([])) == []
+    with pytest.raises(TypeError, match="list"):
+        list(model.batch_generate("Hello"))
+    with pytest.raises(ValueError, match="length"):
+        list(model.batch_generate(["Hello", "world"], voices=["Tilly"]))
+    with pytest.raises(ValueError, match="length"):
+        list(model.batch_generate(["Hello", "world"], ref_audios=[None]))
+    with pytest.raises(ValueError, match="nonempty"):
+        list(model.batch_generate(["Hello", " "]))
+    for temp in (-1, [0.2], [0.8, -1], [float("inf"), 0], [0, float("nan")]):
+        with pytest.raises(ValueError, match="temperature"):
+            list(model.batch_generate(["Hello", "world"], temperature=temp))
+    part = pocket_tts._build_generation_result(mx.ones(8), 16, 0, 0, 1)
+    with patch.object(model, "generate", return_value=[part]) as single:
+        out = list(model.batch_generate(["Hello"], voices=["Tilly"], temperature=0))
+        single.assert_called_once()
+        assert single.call_args.kwargs["voice"] == "Tilly"
+        assert single.call_args.kwargs["temperature"] == 0
+        assert out[0].audio is part.audio
+        assert out[0].sequence_idx == 0 and out[0].is_final_chunk
+        assert model._phonon_warmup is None
+
+
+def test_batch_serial_fallback_keeps_input_indices(config):
+    model = Model(config)
+    part = pocket_tts._build_generation_result(mx.ones(8), 16, 0, 0, 1)
+    with patch.object(model, "generate", return_value=[part]) as single:
+        out = list(
+            model.batch_generate(
+                ["Hello", "world"], temperature=[0, 0.8], noise_clamp=1.5
+            )
+        )
+        assert [c.kwargs["temperature"] for c in single.call_args_list] == [0, 0.8]
+        assert [r.sequence_idx for r in out] == [0, 1]
+        assert [c.args[0] for c in single.call_args_list] == ["Hello", "world"]
+        assert all(c.kwargs["noise_clamp"] == 1.5 for c in single.call_args_list)
+
+
+@pytest.mark.parametrize("temperature", [0.5, [0.1, 0.9]])
+@pytest.mark.parametrize("stop", [0, 1, 2, 3])
+def test_batch_streaming_keeps_individual_tails_and_indices(
+    config, monkeypatch, stop, temperature
+):
+    from types import SimpleNamespace
+
+    from mlx_audio.tts.models.pocket_tts import batch
+
+    model = Model(config)
+    monkeypatch.setattr(model, "_can_accelerate", lambda: True)
+    monkeypatch.setattr(
+        model, "_phonon_warmup", SimpleNamespace(pending=False, pipeline=object())
+    )
+    monkeypatch.setattr(batch, "_speaker", lambda *args: (None, ()))
+    monkeypatch.setattr(
+        batch, "split_into_best_sentences", lambda tok, text: text.split("|")
+    )
+
+    def packets(model, pipeline, rows, temp):
+        if isinstance(temperature, list):
+            assert temp == temperature[-len(rows) :]
+        else:
+            assert temp == [temperature] * len(rows)
+        if len(rows) == 1:
+            yield 0, mx.full((1, 1, 8), 4.0), [1]
+            return
+        yield 0, mx.stack([mx.ones((1, 8)), mx.full((1, 8), 2.0)]), [
+            stop if stop == 0 else 5,
+            4,
+        ]
+        yield 1, mx.stack([mx.ones((2, 8)), mx.full((2, 8), 2.0)]), [stop, 4]
+        yield 3, mx.stack([mx.ones((1, 8)), mx.full((1, 8), 2.0)]), [stop, 4]
+
+    monkeypatch.setattr(batch, "_packets", packets)
+    for stream in (False, True):
+        out = list(
+            model.batch_generate(
+                ["Hello", "Another|test"],
+                stream=stream,
+                streaming_interval=1,
+                temperature=temperature,
+            )
+        )
+        assert [r.sequence_idx for r in out if r.is_final_chunk] == [0, 1]
+        for i, expected in enumerate(
+            [mx.ones(stop * 8), mx.concatenate([mx.full(32, 2.0), mx.full(8, 4.0)])]
+        ):
+            parts = [r for r in out if r.sequence_idx == i]
+            assert parts[-1].is_final_chunk
+            assert all(p.is_streaming_chunk == stream for p in parts)
+            np.testing.assert_array_equal(
+                mx.concatenate([p.audio for p in parts]), expected
+            )
+
+
+def test_batch_prompt_bounds_padded_tokens_and_retains_row_order():
+    from types import SimpleNamespace
+
+    from mlx_audio.tts.models.pocket_tts import batch
+
+    def prefill(x, capacity, prefix):
+        size, width = x.shape
+        assert size * width < 512
+        return [x[:, 0] if size > 1 else x[0, 0]]
+
+    pipeline = SimpleNamespace(conditioner=lambda t: t.tokens, prefill=prefill)
+    rows = [
+        (batch._Sentence(mx.full((1, 32 + i % 8), i), 120, 3), None, ())
+        for i in range(32)
+    ]
+    (ids,) = batch._prefill(pipeline, rows, 512)
+    np.testing.assert_array_equal(ids, np.arange(32))
