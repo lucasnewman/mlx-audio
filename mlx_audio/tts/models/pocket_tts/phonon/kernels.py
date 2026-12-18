@@ -34,9 +34,36 @@ uint lane = thread_index_in_simdgroup;
 """
 
 
+def _single_inputs(inputs, _outputs, _size):
+    return list(inputs.values())
+
+
 @functools.lru_cache(None)
-def _kernel(name, inputs, outputs, source):
-    return mx.fast.metal_kernel(
+def _kernel(name, inputs, outputs, source, per_row, batched):
+    # Specialize the signature once. Even unused stride references make MLX
+    # bind extra buffers, so omit them entirely for a single request.
+    if batched:
+        rows = tuple(key for key in per_row if key in inputs)
+        inputs += ("row_sizes",)
+        offsets = ["uint request = threadgroup_position_in_grid.z;"]
+        # Activations may be strided views. Weights are shared across rows.
+        for key in rows:
+            offsets.append(f"{key} += request * {key}_strides[0];")
+        for index, key in enumerate(outputs):
+            offsets.append(f"{key} += request * row_sizes[{index}];")
+        source = "\n".join(offsets) + "\n" + source
+
+        def bind(inputs, outputs, size):
+            assert all(inputs[key].shape[0] == size for key in rows)
+            # Output rows are contiguous. Pass their sizes as data so packet
+            # lengths and batch sizes can share the same Metal program.
+            strides = [math.prod(shape) for shape in outputs.values()]
+            return [*inputs.values(), mx.array(strides, mx.uint32)]
+
+    else:
+        bind = _single_inputs
+
+    fn = mx.fast.metal_kernel(
         name="phonon_" + name,
         input_names=inputs,
         output_names=outputs,
@@ -47,6 +74,7 @@ def _kernel(name, inputs, outputs, source):
         ensure_row_contiguous=name == "packed_matrix",
         compile_options={"math_mode": "safe" if name == "prompt" else "fast"},
     )
+    return fn, bind
 
 
 # Only the compiler thread evaluates individual dispatches. Normal graph
@@ -57,33 +85,16 @@ _warmup = ContextVar("phonon_warmup", default=None)
 def call(
     name, source, groups, threads, inputs, outputs, *, batch=(), per_row=(), **constants
 ):
-    # A third grid dimension runs the same program for independent requests.
-    # Activations can be views (e.g. sliced history or a modulation block).
-    # All weights are shared. MLX allocates each output contiguously.
-    if batch:
-        (size,) = batch
-        offsets = ["uint request = threadgroup_position_in_grid.z;"]
-        for key in per_row:
-            if key in inputs:
-                assert inputs[key].shape[0] == size
-                offsets.append(f"{key} += request * {key}_strides[0];")
-        # Pass row sizes as data. Changing the number of frames in a
-        # packet must not specialize another copy of every Metal shader.
-        strides = [math.prod(shape) for shape in outputs.values()]
-        inputs = dict(inputs, row_sizes=mx.array(strides, mx.uint32))
-        for index, key in enumerate(outputs):
-            offsets.append(f"{key} += request * row_sizes[{index}];")
-        source = "\n".join(offsets) + "\n" + source
-        outputs = {key: batch + shape for key, shape in outputs.items()}
-    else:
-        size = 1
-    fn = _kernel(name, tuple(inputs), tuple(outputs), source)
+    # A batch with one remaining request keeps its leading axis but uses
+    # the same signature as a single request.
+    (size,) = batch or (1,)
+    fn, bind = _kernel(name, tuple(inputs), tuple(outputs), source, per_row, size > 1)
     result = fn(
-        inputs=list(inputs.values()),
+        inputs=bind(inputs, outputs, size),
         template=list(constants.items()),
         grid=(threads * groups[0], groups[1], size),
         threadgroup=(threads, 1, 1),
-        output_shapes=list(outputs.values()),
+        output_shapes=[batch + shape for shape in outputs.values()],
         output_dtypes=[mx.float32] * len(outputs),
     )
     warmup = _warmup.get()

@@ -815,6 +815,32 @@ def test_decode_group_keeps_frame_order_and_state_across_tiles(count, initial):
     np.testing.assert_array_equal(last, key)
 
 
+def test_kernel_signatures_reuse_singletons_and_varying_batch_sizes():
+    x = mx.random.normal((4, 17, 128), key=mx.random.key(42))
+    params = mx.ones((256,))
+    expected = mx.stack([kernels.normalize(row, params) for row in x])
+    signatures = []
+    token = kernels._warmup.set(lambda signature, _: signatures.append(signature))
+    try:
+        single = kernels.normalize(x[0], params)
+        last = kernels.normalize(x[:1], params)
+        pair = kernels.normalize(x[:2, :8], params)
+        full = kernels.normalize(x, params)
+    finally:
+        kernels._warmup.reset(token)
+
+    # A single remaining row keeps its batch axis. Larger batches share
+    # one signature even when packet lengths and row strides differ.
+    one_row, last_row, two_rows, four_rows = signatures
+    assert one_row == last_row
+    assert two_rows == four_rows
+    assert one_row != two_rows
+    np.testing.assert_array_equal(single, expected[0])
+    np.testing.assert_array_equal(last, expected[:1])
+    np.testing.assert_array_equal(pair, expected[:2, :8])
+    np.testing.assert_array_equal(full, expected)
+
+
 def test_batched_flow_uses_per_request_positions_noise_and_stops():
     key = mx.random.key(42)
     ctl = mx.array([[0, 7, 9, 1, 0], [1, 21, 5, 0, 1], [2, 14, 7, 2, 0]], mx.float32)
