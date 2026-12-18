@@ -154,6 +154,7 @@ def test_tts_speech(client, mock_model_provider):
         ("base", {"voice": "Vivian"}, "does not support 'voice'"),
         ("base", {"instruct": "Warm narrator"}, "does not support 'instruct'"),
         ("base", {"ref_audio": None}, "requires 'ref_audio'"),
+        ("base", {"ref_text": ["Reference transcript"]}, "single reference"),
     ],
 )
 def test_tts_speech_rejects_invalid_qwen_clone_options(
@@ -164,6 +165,7 @@ def test_tts_speech_rejects_invalid_qwen_clone_options(
     model = Model.__new__(Model)
     model.config = SimpleNamespace(tts_model_type=model_type)
     model.generate_config = {}
+    model.speech_tokenizer = None
     model._sample_rate = 24000
     mock_model_provider.load_model.return_value = model
     reference = tmp_path / "reference.wav"

@@ -17,7 +17,7 @@ import time
 import uuid
 import webbrowser
 from contextlib import ExitStack, asynccontextmanager, contextmanager
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
@@ -168,6 +168,50 @@ app.router.lifespan_context = app_lifespan
 _MAX_REQUEST_SEED = 2**32 - 1
 
 
+def _ref_audio_source(value: str) -> str | io.BytesIO:
+    """Keep paths intact and decode inline references once, before model loading."""
+    if os.path.isfile(value):
+        return value
+
+    payload = value
+    if value.startswith("data:"):
+        header, _, payload = value.partition(",")
+        if not header.endswith(";base64"):
+            raise HTTPException(status_code=400, detail="Invalid ref_audio data URI")
+    try:
+        data = base64.b64decode(payload, validate=True)
+    except ValueError as exc:
+        detail = "Invalid base64 ref_audio"
+        if not value.startswith("data:") and len(value) <= 1024:
+            detail = f"Reference audio file not found: {value}"
+        raise HTTPException(status_code=400, detail=detail) from exc
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty ref_audio")
+    return io.BytesIO(data)
+
+
+def _resolve_ref_audio(model, source: str | io.BytesIO) -> str | mx.array:
+    """Load inline audio just like a file, respecting model-specific preprocessing."""
+    import miniaudio
+
+    from mlx_audio.tts.generate import _model_preserves_ref_audio_paths, load_audio
+
+    if isinstance(source, str) and _model_preserves_ref_audio_paths(model):
+        return source
+    try:
+        audio = load_audio(
+            source,
+            sample_rate=model.sample_rate,
+            volume_normalize=getattr(model, "model_type", None) == "spark",
+            resampling_method=getattr(model, "ref_audio_resampling_method", "default"),
+        )
+    except (ValueError, OSError, RuntimeError, miniaudio.DecodeError) as exc:
+        raise ValueError("Unable to decode ref_audio") from exc
+    if not audio.size:
+        raise ValueError("Empty ref_audio")
+    return audio
+
+
 # Request schemas for OpenAI-compatible endpoints
 class SpeechRequest(BaseModel):
     model: str
@@ -178,8 +222,8 @@ class SpeechRequest(BaseModel):
     gender: str | None = "male"
     pitch: float | None = 1.0
     lang_code: str | None = None
-    ref_audio: str | None = None
-    ref_text: str | None = None
+    ref_audio: str | list[str] | None = None
+    ref_text: str | list[str] | None = None
     temperature: float | None = 0.7
     top_p: float | None = 0.95
     top_k: int | None = 40
@@ -225,6 +269,56 @@ INFERENCE_BROKER: Optional[InferenceBroker] = None
 @dataclass
 class SpeechTaskPayload:
     request: SpeechRequest
+    requires_serial: bool = field(init=False)
+    _sources: list[str | io.BytesIO] = field(init=False, repr=False)
+    _ref_audio: str | mx.array | list[str | mx.array] | None = field(
+        init=False, default=None, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        audio = self.request.ref_audio
+        if isinstance(audio, list):
+            self._sources = [_ref_audio_source(item) for item in audio]
+        else:
+            self._sources = [_ref_audio_source(audio)] if audio is not None else []
+        # Batch hooks consume the original strings and use them as cache keys.
+        self.requires_serial = (
+            isinstance(audio, list)
+            or isinstance(self.request.ref_text, list)
+            or any(isinstance(source, io.BytesIO) for source in self._sources)
+        )
+
+    def resolve_references(self, model):
+        """Cache preflight results for generation on the same inference worker."""
+        if self._sources:
+            refs = [_resolve_ref_audio(model, source) for source in self._sources]
+            self._ref_audio = (
+                refs if isinstance(self.request.ref_audio, list) else refs[0]
+            )
+            self._sources.clear()
+        return self._ref_audio
+
+    def preflight(self, model) -> None:
+        speech = self.request
+        validate = getattr(model, "validate_tts_request", None)
+        if callable(validate):
+            validate(**speech.model_dump(exclude={"model"}, exclude_none=True))
+
+        texts = speech.ref_text
+        if getattr(model, "requires_ref_text", False) is True or (
+            self.requires_serial and texts is not None
+        ):
+            from mlx_audio.tts.generate import _as_reference_list
+
+            if len(_as_reference_list(speech.ref_audio)) != len(
+                _as_reference_list(texts)
+            ):
+                raise ValueError(
+                    "ref_audio and ref_text must have the same number of entries"
+                )
+        # Decode on the inference worker before StreamingResponse commits HTTP 200.
+        if self.requires_serial:
+            self.resolve_references(model)
 
 
 @dataclass
@@ -250,7 +344,7 @@ def _load_model_for_inference(model_name: str):
 
 
 async def _preflight_model_load(
-    model_name: str, *, speech_request: SpeechRequest | None = None
+    model_name: str, *, speech_task: SpeechTaskPayload | None = None
 ) -> None:
     """Load the model and validate speech options before committing HTTP headers.
 
@@ -264,7 +358,7 @@ async def _preflight_model_load(
         handle = get_inference_broker().submit(
             endpoint_kind="model-load",
             model_name=model_name,
-            payload=speech_request,
+            payload=speech_task,
         )
         while True:
             chunk = await _next_inference_chunk(handle)
@@ -393,15 +487,10 @@ class ModelLoadExecutionAdapter(BaseModelExecutionAdapter):
     def run_serial(self, request: InferenceRequest) -> None:
         model = _load_model_for_inference(request.model_name)
         if request.payload is not None:
-            validate = getattr(model, "validate_tts_request", None)
-            if callable(validate):
-                options = request.payload.model_dump(
-                    exclude={"model"}, exclude_none=True
-                )
-                try:
-                    validate(**options)
-                except ValueError as exc:
-                    request.emit_error(HTTPException(status_code=400, detail=str(exc)))
+            try:
+                request.payload.preflight(model)
+            except ValueError as exc:
+                request.emit_error(HTTPException(status_code=400, detail=str(exc)))
         request.emit_done()
 
 
@@ -594,7 +683,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         continuous: bool,
     ) -> bool:
         speech_request: SpeechRequest = request.payload.request
-        if speech_request.seed is not None:
+        if speech_request.seed is not None or request.payload.requires_serial:
             return False
 
         hook_name = (
@@ -665,6 +754,8 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         return self._can_call_continuous_session(model, request)
 
     def batch_key(self, request: InferenceRequest) -> Any:
+        if request.payload.requires_serial:
+            return None
         speech_request: SpeechRequest = request.payload.request
         return (
             "tts",
@@ -722,26 +813,6 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         speech_request = payload.request
         model = self._get_model_for_request(request)
 
-        ref_audio = speech_request.ref_audio
-        if ref_audio and isinstance(ref_audio, str):
-            if not os.path.exists(ref_audio):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Reference audio file not found: {ref_audio}",
-                )
-
-            from mlx_audio.tts.generate import (
-                _model_preserves_ref_audio_paths,
-                load_audio,
-            )
-
-            if not _model_preserves_ref_audio_paths(model):
-                ref_audio = load_audio(
-                    ref_audio,
-                    sample_rate=model.sample_rate,
-                    volume_normalize=getattr(model, "model_type", None) == "spark",
-                )
-
         audio_chunks = []
         sample_rate = None
         generate_kwargs = {
@@ -751,7 +822,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             "pitch": speech_request.pitch,
             "instruct": speech_request.instruct,
             **_resolve_lang_code(speech_request),
-            "ref_audio": ref_audio,
+            "ref_audio": payload.resolve_references(model),
             "ref_text": speech_request.ref_text,
             **_resolve_sampling_params(model, speech_request),
             "stream": speech_request.stream,
@@ -1084,19 +1155,17 @@ async def remove_model(model_name: str):
 @app.post("/v1/audio/speech")
 async def tts_speech(payload: SpeechRequest, request: Request):
     """Generate speech audio following the OpenAI text-to-speech API."""
-    if payload.ref_audio and isinstance(payload.ref_audio, str):
-        if not os.path.exists(payload.ref_audio):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Reference audio file not found: {payload.ref_audio}",
-            )
-
-    await _preflight_model_load(payload.model, speech_request=payload)
+    # Keep path checks and base64 decoding off the event loop.
+    if payload.ref_audio is not None:
+        task = await asyncio.to_thread(SpeechTaskPayload, payload)
+    else:
+        task = SpeechTaskPayload(payload)
+    await _preflight_model_load(payload.model, speech_task=task)
 
     handle = get_inference_broker().submit(
         endpoint_kind="tts",
         model_name=payload.model,
-        payload=SpeechTaskPayload(request=payload),
+        payload=task,
         normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
         stream=payload.stream,
     )

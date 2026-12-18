@@ -230,6 +230,10 @@ class Model(nn.Module):
                 "Qwen3-TTS reference voice cloning requires 'ref_audio' "
                 "when 'ref_text' is provided."
             )
+        if isinstance(ref_audio, list) or isinstance(ref_text, list):
+            raise ValueError(
+                "Qwen3-TTS accepts a single reference. Pass ref_audio and ref_text as strings."
+            )
         if voice is not None:
             raise ValueError(
                 "Qwen3-TTS reference voice cloning does not support 'voice'; "
