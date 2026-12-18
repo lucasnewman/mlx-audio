@@ -150,35 +150,48 @@ def _model_preserves_ref_audio_paths(model: nn.Module) -> bool:
     return getattr(model, "preserve_ref_audio_path", False) is True
 
 
-# Sentence-ending punctuation (and any closing quotes or brackets) followed by
-# whitespace, or a line break. Requiring the whitespace keeps "3.5" whole even
-# when "3." and "5" arrive in different chunks. CJK full stops need no space.
-_SENTENCE_END = re.compile(
-    r"[.!?]+[\"'\u201d\u2019\u00bb)\]]*(?=\s)"
-    r"|[\u3002\uff01\uff1f]+[\u201d\u2019\u300d\u300f\uff09]*"
-    r"|\n+"
-)
+# Whitespace lets us check the preceding word for an ASCII sentence end.
+# CJK punctuation ends a sentence without requiring whitespace.
+_SENTENCE_END = re.compile(r"\s+|[。！？]+[”’」』）]*")
 
 
 def iter_sentences(chunks: Iterable[str]) -> Iterator[str]:
     """Buffer streamed text chunks and yield each sentence once it is complete."""
-    buffer = ""
+    sentence = []
+    word = []
     for chunk in chunks:
-        buffer += chunk
         start = 0
-        for match in _SENTENCE_END.finditer(buffer):
-            sentence = buffer[start : match.end()].strip()
+        for match in _SENTENCE_END.finditer(chunk):
+            # Keep the last word across chunks so "3." + "5" stays together.
+            word.append(chunk[start : match.start()])
+            last_word = "".join(word)
+            word.clear()
+            separator = match.group()
+            sentence.extend((last_word, separator))
             start = match.end()
-            # Skip pieces with nothing to say, such as a lone "...".
-            if re.search(r"\w", sentence):
-                yield sentence
-        buffer = buffer[start:]
-    if re.search(r"\w", buffer):
-        yield buffer.strip()
+            if (
+                separator.isspace()
+                and "\n" not in separator
+                and not last_word.rstrip("\"'”’»)]").endswith((".", "!", "?"))
+            ):
+                continue
+            text = "".join(sentence).strip()
+            sentence.clear()
+            if re.search(r"\w", text):
+                yield text
+        if start < len(chunk):
+            word.append(chunk[start:])
+    sentence.extend(word)
+    text = "".join(sentence).strip()
+    if re.search(r"\w", text):
+        yield text
 
 
 def _generate_from_text_stream(
-    model: nn.Module, chunks: Iterator[str], gen_kwargs: dict
+    model: nn.Module,
+    chunks: Iterator[str],
+    gen_kwargs: dict,
+    player: Optional[AudioPlayer],
 ) -> Iterator[Any]:
     """Run the model once per sentence, numbering segments across sentences."""
     offset = 0
@@ -191,6 +204,9 @@ def _generate_from_text_stream(
             result.segment_idx += offset
             yield result
         offset += last_segment + 1
+        # The next token may block. Play short sentences without waiting for it.
+        if player is not None:
+            player.start_if_buffered()
 
 
 def generate_audio(
@@ -261,6 +277,7 @@ def generate_audio(
     - bool: True when generation produces audio and finishes without errors, False otherwise.
       The function writes audio to a file when not streaming, or when streaming with saving enabled.
     """
+    player = None
     try:
         play = play or stream
 
@@ -422,7 +439,7 @@ def generate_audio(
             gen_kwargs["sigma"] = sigma
 
         if text_stream:
-            results = _generate_from_text_stream(model, text, gen_kwargs)
+            results = _generate_from_text_stream(model, text, gen_kwargs, player)
         else:
             results = model.generate(**gen_kwargs)
 
@@ -529,6 +546,7 @@ def generate_audio(
         if play:
             player.wait_for_drain()
             player.stop()
+            player = None
 
         return True
     except ImportError as e:
@@ -542,6 +560,9 @@ def generate_audio(
         import traceback
 
         traceback.print_exc()
+    finally:
+        if player is not None:
+            player.flush()
     return False
 
 
