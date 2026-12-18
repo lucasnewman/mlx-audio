@@ -185,6 +185,13 @@ def expand_abbreviations(text: str) -> str:
 _num_prefix_re = re.compile(r"#\d")
 _num_suffix_re = re.compile(r"\b\d+(K|M|B|T)\b", re.IGNORECASE)
 _comma_number_re = re.compile(r"(\d[\d,]+\d)")
+# "$1.5 million", "$5-million", "$12 million-dollar": the scale word belongs to
+# the amount, so the currency is read after it.
+_scaled_dollars_re = re.compile(
+    r"\$(\d+)(?:\.(\d+))?[\s-]+(thousand|million|billion|trillion)\b"
+    r"(?:([\s-]+)(dollars?)\b)?",
+    re.IGNORECASE,
+)
 # A ten-digit phone number, as in "(415) 555-0123" or "555.123.4567", not part of
 # a longer number.
 _phone_number_re = re.compile(r"(?<!\d)(\(?\d{3}\)?[-.\s]\d{3}[-.\s]?\d{4})(?!\d)")
@@ -215,6 +222,18 @@ def _split_alphanumeric(m):
 
 def _remove_commas(m):
     return m.group(1).replace(",", "")
+
+
+def _expand_scaled_dollars(m):
+    whole, fraction, scale, separator, unit = m.groups()
+    # Spell the whole part here so a later pass doesn't read "1250" as a year.
+    amount = _num_to_words(int(whole))
+    if fraction:
+        amount += f" point {fraction}"
+    if unit:
+        # Keep the text's own unit ("a $12 million-dollar deal").
+        return f"{amount} {scale.lower()}{separator}{unit.lower()}"
+    return f"{amount} {scale.lower()} dollars"
 
 
 def _expand_phone_number(m):
@@ -305,6 +324,7 @@ def normalize_numbers(text: str) -> str:
     text = re.sub(_num_prefix_re, _expand_num_prefix, text)
     text = re.sub(_num_suffix_re, _expand_num_suffix, text)
     text = re.sub(_comma_number_re, _remove_commas, text)
+    text = re.sub(_scaled_dollars_re, _expand_scaled_dollars, text)
     text = re.sub(_phone_number_re, _expand_phone_number, text)
     text = re.sub(_time_re, _expand_time, text)
     text = re.sub(_dollars_re, _expand_dollars, text)

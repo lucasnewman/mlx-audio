@@ -2498,6 +2498,35 @@ class TestSoprano(unittest.TestCase):
         self.assertIn("dollar", normalize_numbers("$5"))
         self.assertIn("first", normalize_numbers("1st"))
 
+    def test_scaled_dollar_amounts(self):
+        from mlx_audio.tts.models.soprano.text import clean_text, normalize_numbers
+
+        scaled_amounts = {
+            "$1.5 million": "one point five million dollars",
+            "They raised $2 billion today.": "They raised two billion dollars today.",
+            "$2.5M": "two point five million dollars",
+            "$5M": "five million dollars",
+            "$3K": "three thousand dollars",
+            "$10 Million": "ten million dollars",
+            "$1,250 million": "one thousand two hundred fifty million dollars",
+            "$5-million budget": "five million dollars budget",
+            "a $12 million-dollar deal": "a twelve million-dollar deal",
+            "$5 million dollars": "five million dollars",
+        }
+        for value, expected in scaled_amounts.items():
+            with self.subTest(value=value):
+                self.assertEqual(normalize_numbers(value), expected)
+                self.assertEqual(clean_text(value), expected.lower())
+
+        plain_amounts = {
+            "$5": "five dollars",
+            "$1.01": "one dollar, one cent",
+            "$3.50": "three dollars, fifty cents",
+        }
+        for value, expected in plain_amounts.items():
+            with self.subTest(value=value):
+                self.assertEqual(normalize_numbers(value), expected)
+
     def test_ordinals(self):
         from mlx_audio.tts.models.soprano.text import normalize_numbers
 
