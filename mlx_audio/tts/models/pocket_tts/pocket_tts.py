@@ -352,13 +352,35 @@ class Model(nn.Module):
                 frames_after_eos=chunk_frames_after_eos,
             )
 
+    def _prepare_text_tokens(self, text: str) -> TokenizedText:
+        conditioner = self.flow_lm.conditioner
+        prepared = conditioner.prepare(text)
+        # With a built-in voice and no audio prefix, very short text can
+        # lose its initial consonants. Supply extra context only to the
+        # tokenizer, leaving the original chunk and its frame budget intact.
+        if self.flow_lm.voice_name is None or prepared.tokens.shape[1] >= 4:
+            return prepared
+        if not text or text[-1] not in ".!?" or not text.isascii():
+            return prepared
+        words = text[:-1].split(" ")
+        if len(words) > 2 or any(
+            not word.isalpha() or (len(word) > 1 and word.isupper()) for word in words
+        ):
+            return prepared
+
+        # Quoting a lone word splits it into smaller pieces. In a pair,
+        # retain the first word's space marker so both words stay intact.
+        if len(words) == 1:
+            return conditioner.prepare(f'"{words[0]}"{text[-1]}')
+        return conditioner.prepare(f'" {words[0]}" {words[1]}{text[-1]}')
+
     def _generate_audio_stream_short_text(
         self, model_state: dict[str, Any], text_to_generate: str, frames_after_eos: int
     ) -> Iterable[mx.array]:
         gen_len_sec = len(text_to_generate.split()) * 1 + 2.0
         max_gen_len = int(gen_len_sec * self.mimi.frame_rate)
 
-        prepared = self.flow_lm.conditioner.prepare(text_to_generate)
+        prepared = self._prepare_text_tokens(text_to_generate)
         pipeline = model_state.get("_pipeline")
         if (
             pipeline is not None

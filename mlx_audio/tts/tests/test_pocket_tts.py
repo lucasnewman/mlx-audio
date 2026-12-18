@@ -955,6 +955,61 @@ def test_prompt_ends_with_terminal_punctuation(text, expected):
 
 
 @pytest.mark.parametrize(
+    "text, count, expected",
+    [
+        ("Hello!", 2, '"Hello"!'),
+        ("Ready?", 3, '"Ready"?'),
+        ("Come in.", 3, '" Come" in.'),
+        ("Where to?", 3, '" Where" to?'),
+        ("Good morning.", 4, None),
+        ("A B C.", 3, None),
+        ("I'm.", 3, None),
+        ("OK.", 2, None),
+        ("Café.", 2, None),
+        ("42.", 2, None),
+        ('"No!"', 3, None),
+        ("Wait...", 3, None),
+        ("Hello", 2, None),
+    ],
+)
+def test_short_text_conditioning(config, text, count, expected):
+    model = Model(config)
+    conditioner = model.flow_lm.conditioner
+    original = TokenizedText(mx.zeros((1, count), dtype=mx.int32))
+    with patch.object(conditioner, "prepare", return_value=original) as prepare:
+        # Models with an audio prefix keep their original tokens.
+        assert model._prepare_text_tokens(text) is original
+        prepare.assert_called_once_with(text)
+
+        model.flow_lm.voice_name = object()
+        prepare.reset_mock()
+        revised = TokenizedText(mx.ones((1, 6), dtype=mx.int32))
+        prepare.side_effect = [original, revised]
+        actual = model._prepare_text_tokens(text)
+        if expected is None:
+            prepare.assert_called_once_with(text)
+            assert actual is original
+        else:
+            assert [c.args for c in prepare.call_args_list] == [(text,), (expected,)]
+            assert actual is revised
+
+
+def test_short_batch_keeps_original_frame_budget(config):
+    from mlx_audio.tts.models.pocket_tts import batch
+
+    model = Model(config)
+    model.flow_lm.voice_name = object()
+    with patch.object(
+        batch, "split_into_best_sentences", return_value=["Hello world."]
+    ):
+        (sentence,) = batch._sentences(model, "hello world", None)
+    expected = model.flow_lm.conditioner.prepare('" Hello" world.')
+    assert mx.array_equal(sentence.prompt, expected.tokens).item()
+    assert sentence.limit == 4 * model.mimi.frame_rate
+    assert sentence.tail == 5
+
+
+@pytest.mark.parametrize(
     "chunks, expected",
     [
         # A short first sentence must not give the long ones its longer tail.

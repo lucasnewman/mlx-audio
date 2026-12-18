@@ -183,6 +183,12 @@ Sterling, Russell, Toby, Harper, Marlowe, Brooklyn or Freya with
 Names are case-insensitive. The [model card](https://huggingface.co/gradium/phonon-4.5m-en-9voices#voices)
 also lists the accepted `voice_name` IDs.
 
+For very short English prompts such as `Hello!` or `Come in`, the built-in
+voices can drop the first sound. MLX-Audio adds quotation marks around the
+first word during tokenization when a plain one- or two-word chunk uses
+fewer than four tokens. This can improve pronunciation, though some
+voices still struggle with short prompts.
+
 **6.8M, 13M, 31M and 40M** accept a Phonon voice embedding from the
 [Gradium catalog](https://huggingface.co/gradium/phonon-voices) or a custom
 embedding exported from Gradium Studio. Pass the local `.safetensors` path

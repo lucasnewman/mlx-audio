@@ -26,7 +26,7 @@ def _sentences(model, text, tail):
         _, guess = prepare_text_prompt(chunk)
         limit = int((len(chunk.split()) + 2) * model.mimi.frame_rate)
         yield _Sentence(
-            conditioner.prepare(chunk).tokens,
+            model._prepare_text_tokens(chunk).tokens,
             limit,
             guess + 2 if tail is None else tail,
         )
