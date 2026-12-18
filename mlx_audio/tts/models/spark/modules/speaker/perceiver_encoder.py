@@ -130,11 +130,12 @@ class RMSNorm(nn.Module):
         self.gamma = mx.ones((dim,)) if scale else None
 
     def __call__(self, x, cond=None):
+        dtype = x.dtype if mx.issubdtype(x.dtype, mx.floating) else mx.float32
         x_f32 = x.astype(mx.float32)
         norm = mx.sqrt(mx.sum(x_f32 * x_f32, axis=-1, keepdims=True))
-        out = (x_f32 / mx.maximum(norm, 1e-12)).astype(x.dtype) * self.scale
+        out = (x_f32 / mx.maximum(norm, 1e-12)).astype(dtype) * self.scale
         if self.gamma is not None:
-            out = out * self.gamma.astype(x.dtype)
+            out = out * self.gamma.astype(dtype)
 
         if not self.cond:
             return out

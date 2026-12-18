@@ -17,8 +17,9 @@ def test_resample_bfloat16_audio():
     np.testing.assert_array_equal(result, expected)
 
 
-def test_trim_bfloat16_audio():
-    audio = mx.ones((4096,), dtype=mx.bfloat16)
+@pytest.mark.parametrize("length", [0, 2047, 2048, 4096])
+def test_trim_bfloat16_audio(length):
+    audio = mx.ones((length,), dtype=mx.bfloat16)
     result = trim_silence(audio)
     assert isinstance(result, mx.array) and result.dtype == mx.float32
     np.testing.assert_array_equal(result, trim_silence(audio.astype(mx.float32)))

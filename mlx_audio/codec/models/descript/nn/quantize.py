@@ -8,9 +8,10 @@ from .layers import WNConv1d
 
 
 def normalize(input, p=2.0, dim=1, eps=1e-12):
+    dtype = input.dtype if mx.issubdtype(input.dtype, mx.floating) else mx.float32
     x = input.astype(mx.float32)
     norm = mx.power(mx.sum(mx.power(mx.abs(x), p), axis=dim, keepdims=True), 1 / p)
-    return (x / mx.maximum(norm, eps)).astype(input.dtype)
+    return (x / mx.maximum(norm, eps)).astype(dtype)
 
 
 class VectorQuantize(nn.Module):

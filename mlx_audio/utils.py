@@ -703,7 +703,8 @@ def trim_silence(
     """Trim leading/trailing low-energy regions using a simple RMS gate."""
     import numpy as np
 
-    audio_np = np.asarray(promote_bfloat16_audio(audio), dtype=np.float32)
+    audio = promote_bfloat16_audio(audio)
+    audio_np = np.asarray(audio, dtype=np.float32)
     n_frames = 1 + (len(audio_np) - frame_length) // hop_length
     if n_frames <= 0:
         return audio
