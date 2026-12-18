@@ -139,11 +139,7 @@ class StreamingDecoder:
         self.config = config or StreamingConfig()
         self.inference = Inference(model)
         self.tokenizer = model.get_tokenizer(language=language or "en", task=task)
-        self._emitted_tokens = []
-        self._emitted_frames = []
-        self._dropped_tokens = 0
-        self._pending_tokens = []
-        self._accumulated_mel = None
+        self.reset()
 
         # Cache alignment heads as a Python list to avoid per-token tolist() synchronization stalls
         self._alignment_heads_list = None
@@ -173,7 +169,8 @@ class StreamingDecoder:
         self.inference.reset()
         self._emitted_tokens = []
         self._emitted_frames = []
-        self._dropped_tokens = 0
+        self._mel_offset = 0
+        self._last_end_mel = 0
         self._pending_tokens = []
         self._accumulated_mel = None
 
@@ -182,7 +179,6 @@ class StreamingDecoder:
             (i for i, f in enumerate(self._emitted_frames) if f >= frame),
             len(self._emitted_frames),
         )
-        self._dropped_tokens += drop
         self._emitted_tokens = self._emitted_tokens[drop:]
         self._emitted_frames = [f - frame for f in self._emitted_frames[drop:]]
 
@@ -214,8 +210,8 @@ class StreamingDecoder:
             StreamingResult with decoded text and metadata.
         """
         from mlx_audio.stt.models.whisper.audio import (
+            FRAMES_PER_SECOND,
             N_FRAMES,
-            TOKENS_PER_SECOND,
             pad_or_trim,
         )
 
@@ -229,6 +225,7 @@ class StreamingDecoder:
         if self._accumulated_mel.shape[0] > N_FRAMES:
             trimmed = self._accumulated_mel.shape[0] - N_FRAMES
             self._accumulated_mel = self._accumulated_mel[-N_FRAMES:]
+            self._mel_offset += trimmed
             self._drop_emitted_before(trimmed // 2)
 
         # Reset KV cache for fresh decoding of accumulated audio
@@ -248,7 +245,6 @@ class StreamingDecoder:
         n_text_ctx = self.model.dims.n_text_ctx
         excess = len(self._emitted_tokens) - (n_text_ctx // 2 - 1)
         if excess > 0:
-            self._dropped_tokens += excess
             self._emitted_tokens = self._emitted_tokens[excess:]
             self._emitted_frames = self._emitted_frames[excess:]
         prefix_len = len(self._sot_sequence) + len(self._emitted_tokens)
@@ -283,7 +279,7 @@ class StreamingDecoder:
             tokens = mx.concatenate([tokens, mx.array([[next_token]])], axis=-1)
 
             # Check AlignAtt condition (only if we have alignment heads)
-            if self._alignment_heads_list is None:
+            if not self._alignment_heads_list:
                 frames.append(0)
                 continue
 
@@ -307,16 +303,28 @@ class StreamingDecoder:
 
         # Calculate what's new since last emission
         new_tokens, text = self._take_new_tokens(text_tokens, is_last)
-        self._emitted_frames += [f for _, f in generated[: len(new_tokens)]]
-        emitted_count = self._dropped_tokens + len(self._emitted_tokens)
+        new_frames = [f for _, f in generated[: len(new_tokens)]]
+        self._emitted_frames.extend(new_frames)
 
-        emit_start_time = (emitted_count - len(new_tokens)) / TOKENS_PER_SECOND
-        emit_end_time = emitted_count / TOKENS_PER_SECOND
+        start = self._last_end_mel
+        if new_frames:
+            window_length = self._accumulated_mel.shape[0]
+            audio_end = self._mel_offset + window_length
+            if not self._alignment_heads_list:
+                start = max(self._mel_offset, audio_end - mel.shape[0])
+                end = audio_end
+            else:
+                last_frame = max(0, (window_length - 1) // 2)
+                first = min(min(new_frames), last_frame)
+                start = max(start, self._mel_offset + 2 * first)
+                peak_end = self._mel_offset + 2 * (max(new_frames) + 1)
+                end = min(audio_end, max(start + 2, peak_end))
+            self._last_end_mel = max(start, end)
 
         return StreamingResult(
             text=text,
             tokens=new_tokens,
             is_final=is_last,
-            start_time=emit_start_time,
-            end_time=emit_end_time,
+            start_time=start / FRAMES_PER_SECOND,
+            end_time=self._last_end_mel / FRAMES_PER_SECOND,
         )

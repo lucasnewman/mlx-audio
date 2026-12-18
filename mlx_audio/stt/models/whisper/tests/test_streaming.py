@@ -545,10 +545,7 @@ class TestDecodeChunkWithStubModel:
         decoder._sot_sequence = (8,)
         decoder._logit_filters = []
         decoder._alignment_heads_list = [[0, 0]]
-        decoder._emitted_tokens = []
-        decoder._emitted_frames = []
-        decoder._dropped_tokens = 0
-        decoder._accumulated_mel = None
+        decoder.reset()
         decoder.inputs = inputs
         return decoder
 
@@ -567,6 +564,7 @@ class TestDecodeChunkWithStubModel:
             result = decoder.decode_chunk(mel, is_last=True)
 
         assert result.text == "123"
+        assert (result.start_time, result.end_time) == (0.98, 1.0)
 
     def test_next_chunk_continues_after_the_emitted_text(self):
         from unittest.mock import patch
@@ -604,6 +602,7 @@ class TestDecodeChunkWithStubModel:
         assert result.text == "1"
         assert decoder._emitted_tokens == [1]
         assert decoder._emitted_frames == [10]
+        assert (result.start_time, result.end_time) == (0.2, 0.22)
 
     def test_prefix_and_new_tokens_fit_the_text_context(self):
         from unittest.mock import patch
@@ -623,7 +622,7 @@ class TestDecodeChunkWithStubModel:
         prefix = len(decoder.inputs[0][0])
         assert prefix == 1 + 223
         assert prefix + len(decoder.inputs) - 1 <= 448
-        assert decoder._dropped_tokens == 300 - 223
+        assert len(decoder._emitted_frames) == len(decoder._emitted_tokens) == 447
 
     def test_window_slide_drops_tokens_from_the_prefix(self):
         from unittest.mock import patch
@@ -641,7 +640,7 @@ class TestDecodeChunkWithStubModel:
 
         assert decoder.inputs[calls] == [[8, 2]]
         assert second.text == "3"
-        assert decoder._dropped_tokens == 1
+        assert (second.start_time, second.end_time) == (20.0, 20.02)
 
     def test_sliding_window_drops_emitted_tokens_behind_it(self):
         decoder = self.make_decoder([])
@@ -652,4 +651,72 @@ class TestDecodeChunkWithStubModel:
 
         assert decoder._emitted_tokens == [3]
         assert decoder._emitted_frames == [5]
-        assert decoder._dropped_tokens == 2
+
+    def test_timestamps_follow_new_attention_peaks_across_window_slides(self):
+        from unittest.mock import patch
+
+        import mlx.core as mx
+
+        decoder = self.make_decoder([1, 1, 9, 1, 9, 1, 9])
+        with patch(
+            "mlx_audio.stt.models.whisper.streaming.get_most_attended_frame",
+            side_effect=[120, 100, 1400, 1450],
+        ):
+            first = decoder.decode_chunk(mx.zeros((3000, 80)))
+            second = decoder.decode_chunk(mx.zeros((101, 80)))
+            third = decoder.decode_chunk(mx.zeros((101, 80)))
+
+        assert (first.start_time, first.end_time) == (2.0, 2.42)
+        assert (second.start_time, second.end_time) == (29.01, 29.03)
+        assert (third.start_time, third.end_time) == (31.02, 31.04)
+
+    def test_repeated_and_earlier_peaks_keep_nonempty_spans(self):
+        from unittest.mock import patch
+
+        import mlx.core as mx
+
+        decoder = self.make_decoder([1, 9, 2, 9, 3, 9])
+        with patch(
+            "mlx_audio.stt.models.whisper.streaming.get_most_attended_frame",
+            side_effect=[10, 10, 5],
+        ):
+            results = [decoder.decode_chunk(mx.zeros((100, 80))) for _ in range(3)]
+
+        assert [(r.start_time, r.end_time) for r in results] == [
+            (0.2, 0.22),
+            (0.22, 0.24),
+            (0.24, 0.26),
+        ]
+
+    def test_empty_and_earlier_peaks_do_not_rewind_timestamps(self):
+        from unittest.mock import patch
+
+        import mlx.core as mx
+
+        decoder = self.make_decoder([1, 9, 9, 2, 3, 9])
+        mel = mx.zeros((100, 80))
+        with patch(
+            "mlx_audio.stt.models.whisper.streaming.get_most_attended_frame",
+            side_effect=[10, 5, 1499],
+        ):
+            first = decoder.decode_chunk(mel)
+            empty = decoder.decode_chunk(mel)
+            last = decoder.decode_chunk(mel, is_last=True)
+
+        assert (first.start_time, first.end_time) == (0.2, 0.22)
+        assert (empty.start_time, empty.end_time) == (0.22, 0.22)
+        assert (last.start_time, last.end_time) == (0.22, 3.0)
+
+    @pytest.mark.parametrize("heads", [None, []])
+    def test_without_alignment_heads_timestamps_follow_input_chunks(self, heads):
+        import mlx.core as mx
+
+        decoder = self.make_decoder([1, 9] * 3)
+        decoder._alignment_heads_list = heads
+        decoder.decode_chunk(mx.zeros((3000, 80)))
+        second = decoder.decode_chunk(mx.zeros((100, 80)))
+        decoder.reset()
+        fresh = decoder.decode_chunk(mx.zeros((50, 80)))
+
+        assert (second.start_time, second.end_time) == (30.0, 31.0)
+        assert (fresh.start_time, fresh.end_time) == (0.0, 0.5)
