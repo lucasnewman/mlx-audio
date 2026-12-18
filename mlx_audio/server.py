@@ -1908,54 +1908,56 @@ async def realtime_ws(websocket: WebSocket):
                 )
                 fmt = audio_input.get("format") or {}
                 requested_rate = fmt.get("rate")
-                if isinstance(requested_rate, int) and requested_rate > 0:
-                    client_input_rate = requested_rate
-                target_model_name = _resolve_realtime_model_name(resolved_model)
-                if target_model_name and target_model_name != model_name:
-                    try:
-                        model = model_provider.load_model(target_model_name)
-                    except Exception as e:
-                        await send_error(f"load failed: {e}")
-                        continue
-                    if not hasattr(model, "create_streaming_session"):
-                        await send_error(
-                            f"model {target_model_name!r} does not support streaming"
-                        )
-                        continue
-                    model_name = target_model_name
-                    async with REALTIME_INFERENCE_LOCK:
-                        session = _open_streaming_session(
-                            model,
-                            temperature=temperature,
-                            delay_ms=transcription_delay_ms,
-                        )
-                    full_text_parts = []
-                    current_item_id = None
 
-                if "turn_detection" in audio_input:
+                # Prepare VAD before a model switch can discard the active turn.
+                update_vad = "turn_detection" in audio_input
+                if update_vad:
                     try:
-                        turn_config = parse_turn_detection(
-                            audio_input.get("turn_detection")
-                        )
-                    except TurnDetectionError as e:
-                        await send_error(str(e))
-                        continue
-                    if turn_config is None:
-                        turn_detector = None
-                    else:
-                        try:
+                        new_config = parse_turn_detection(audio_input["turn_detection"])
+                        new_detector = None
+                        if new_config is not None:
                             vad_model = _load_realtime_vad_model(
                                 _resolve_vad_model_name()
                             )
-                        except Exception as e:
-                            turn_config = None
-                            turn_detector = None
-                            await send_error(f"vad load failed: {e}")
+                            new_detector = StreamingVad(vad_model, new_config)
+                    except TurnDetectionError as e:
+                        await send_error(str(e))
+                        continue
+                    except Exception as e:
+                        await send_error(f"vad load failed: {e}")
+                        continue
+
+                target_model_name = _resolve_realtime_model_name(resolved_model)
+                if target_model_name and target_model_name != model_name:
+                    try:
+                        new_model = model_provider.load_model(target_model_name)
+                        if not hasattr(new_model, "create_streaming_session"):
+                            await send_error(
+                                f"model {target_model_name!r} does not support streaming"
+                            )
                             continue
-                        turn_detector = StreamingVad(vad_model, turn_config)
-                        feeding = False
-                        preroll = []
-                        preroll_samples = 0
+                        async with REALTIME_INFERENCE_LOCK:
+                            session = _open_streaming_session(
+                                new_model,
+                                temperature=temperature,
+                                delay_ms=transcription_delay_ms,
+                            )
+                    except Exception as e:
+                        await send_error(f"load failed: {e}")
+                        continue
+                    model = new_model
+                    model_name = target_model_name
+                    full_text_parts = []
+                    current_item_id = None
+
+                if isinstance(requested_rate, int) and requested_rate > 0:
+                    client_input_rate = requested_rate
+                if update_vad:
+                    turn_config = new_config
+                    turn_detector = new_detector
+                    feeding = False
+                    preroll = []
+                    preroll_samples = 0
 
                 await send_event(
                     {"type": "session.updated", "session": _session_snapshot()}

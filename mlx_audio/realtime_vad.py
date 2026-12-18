@@ -30,6 +30,9 @@ VAD_SAMPLE_RATE: int = 16000
 VAD_FRAME_SIZE: int = 512
 VAD_FRAME_MS: float = 1000.0 * VAD_FRAME_SIZE / VAD_SAMPLE_RATE
 
+# Bound both the buffered lead-in and the wait for a turn to end.
+_MAX_DURATION_MS = 60_000
+
 
 class TurnDetectionError(ValueError):
     """Raised when a client requests an unsupported ``turn_detection`` config."""
@@ -66,11 +69,12 @@ def _finite_number(turn_detection: dict, key: str, default: float) -> float:
     )
 
 
-def _whole_number(turn_detection: dict, key: str, default: int) -> int:
+def _duration_ms(turn_detection: dict, key: str, default: int) -> int:
     number: float = _finite_number(turn_detection, key, default)
-    if not number.is_integer():
+    if not number.is_integer() or not 0 <= number <= _MAX_DURATION_MS:
         raise TurnDetectionError(
-            f"turn_detection.{key} must be an integer, got {number!r}"
+            f"turn_detection.{key} must be an integer between 0 and "
+            f"{_MAX_DURATION_MS}, got {number!r}"
         )
     return int(number)
 
@@ -93,12 +97,17 @@ def parse_turn_detection(turn_detection: Optional[dict]) -> Optional[ServerVadCo
     td_type: Optional[str] = turn_detection.get("type")
     if td_type == "server_vad":
         defaults: ServerVadConfig = ServerVadConfig()
+        threshold = _finite_number(turn_detection, "threshold", defaults.threshold)
+        if not 0 <= threshold <= 1:
+            raise TurnDetectionError(
+                f"turn_detection.threshold must be between 0 and 1, got {threshold!r}"
+            )
         return ServerVadConfig(
-            threshold=_finite_number(turn_detection, "threshold", defaults.threshold),
-            prefix_padding_ms=_whole_number(
+            threshold=threshold,
+            prefix_padding_ms=_duration_ms(
                 turn_detection, "prefix_padding_ms", defaults.prefix_padding_ms
             ),
-            silence_duration_ms=_whole_number(
+            silence_duration_ms=_duration_ms(
                 turn_detection, "silence_duration_ms", defaults.silence_duration_ms
             ),
         )
