@@ -79,11 +79,11 @@ def _prefill(pipeline, rows, capacity):
 
     # Very short prompts use a different attention implementation. Preserve
     # their exact shape and never pad between different speaker prefixes.
-    if len(rows) == 1 or len(offsets) != 1 or min(lengths) <= 8:
+    if len(offsets) != 1 or min(lengths) <= 8:
         caches = [
             pipeline.prefill(embed(x), capacity, p) for x, p in zip(tokens, prefixes)
         ]
-        return [mx.stack(layer) for layer in zip(*caches)]
+        return [mx.concatenate(layer, axis=0) for layer in zip(*caches)]
 
     # MLX can change FP32 accumulation order at 512 flattened tokens.
     # Limit the prompt projections only. All rows still decode together.

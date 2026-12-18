@@ -158,6 +158,9 @@ UNPACK = """
 # in registers for a full quantization group without changing the order
 # of the floating-point dot products.
 PACKED_MATRIX = """
+x += request * threadgroups_per_grid.y * 16 * K;
+if (Skip) residual += request * threadgroups_per_grid.y * 16 * N;
+result += request * threadgroups_per_grid.y * 16 * N;
 const device float *scales = reinterpret_cast<const device float*>(packed + N * K * Bits / 32);
 const device float *extra = scales + N * K / GroupSize;
 // Compute W @ X.T so each lane owns two adjacent codes in a single group.

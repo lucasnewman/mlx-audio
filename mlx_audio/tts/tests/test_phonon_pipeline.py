@@ -614,7 +614,7 @@ def test_compiled_prompt_only_reads_live_tokens_and_current_speaker(offset):
         actual = run(x, prefix)
         assert len(actual) == len(expected)
         for a, b in zip(actual, expected):
-            np.testing.assert_array_equal(a[: offset + n], b[: offset + n])
+            np.testing.assert_array_equal(a[:, : offset + n], b[:, : offset + n])
 
 
 @pytest.mark.parametrize("length", [1, 7, 34, 65, 256])
@@ -628,12 +628,14 @@ def test_prompt_cache_matches_growing_cache(length):
     transformer(x, caches)
     packed = _prefill(SimpleNamespace(transformer=transformer), x, 512)
     for layer, cache in zip(packed, caches):
-        assert layer.shape == (512, 512)
-        for actual, expected in zip(mx.split(layer[:length], 2, axis=-1), cache.state):
+        assert layer.shape == (1, 512, 512)
+        for actual, expected in zip(
+            mx.split(layer[0, :length], 2, axis=-1), cache.state
+        ):
             np.testing.assert_array_equal(
                 actual.reshape(length, 4, 64), expected[0].transpose(1, 0, 2)
             )
-        np.testing.assert_array_equal(layer[length:], 0)
+        np.testing.assert_array_equal(layer[0, length:], 0)
 
 
 @pytest.mark.parametrize("width", [256, 384])
@@ -653,7 +655,7 @@ def test_prompt_packs_strided_speaker_and_last_position(width):
     packed = _prefill(lm, prompt, 1280, prefix, angles=kernels.prompt_angles(1280))
     transformer(prompt, caches)
     for result, cache in zip(packed, caches):
-        for x, y in zip(mx.split(result, 2, axis=-1), cache.state):
+        for x, y in zip(mx.split(result[0], 2, axis=-1), cache.state):
             np.testing.assert_array_equal(
                 x, y[0].transpose(1, 0, 2).reshape(1280, width)
             )
@@ -689,7 +691,7 @@ def test_drifting_step_matches_speaker_conditioned_flow(width):
     lm.transformer(speaker, reference)
     prefix = tuple(c.state for c in reference)
     prompt = mx.random.normal((1, 5, width), key=mx.random.key(44))
-    packed = _prefill(lm, prompt, 64, prefix)
+    packed = [layer[0] for layer in _prefill(lm, prompt, 64, prefix)]
     lm.transformer(prompt, reference)
     for cache, kv in zip(reference, packed):
         for x, y in zip(cache.state, mx.split(kv[:14], 2, axis=-1)):
@@ -815,7 +817,7 @@ def test_decode_group_keeps_frame_order_and_state_across_tiles(count, initial):
     np.testing.assert_array_equal(last, key)
 
 
-def test_kernel_signatures_reuse_singletons_and_varying_batch_sizes():
+def test_one_kernel_signature_across_batch_and_packet_sizes():
     x = mx.random.normal((4, 17, 128), key=mx.random.key(42))
     params = mx.ones((256,))
     expected = mx.stack([kernels.normalize(row, params) for row in x])
@@ -829,12 +831,9 @@ def test_kernel_signatures_reuse_singletons_and_varying_batch_sizes():
     finally:
         kernels._warmup.reset(token)
 
-    # A single remaining row keeps its batch axis. Larger batches share
-    # one signature even when packet lengths and row strides differ.
-    one_row, last_row, two_rows, four_rows = signatures
-    assert one_row == last_row
-    assert two_rows == four_rows
-    assert one_row != two_rows
+    # The packet length and number of requests only change the grid.
+    assert len(signatures) == 4
+    assert len(set(signatures)) == 1
     np.testing.assert_array_equal(single, expected[0])
     np.testing.assert_array_equal(last, expected[:1])
     np.testing.assert_array_equal(pair, expected[:2, :8])
@@ -914,4 +913,4 @@ def test_batched_prompt_packs_broadcast_speaker_with_distinct_text():
             qkv[i : i + 1], angles, tuple(x[i : i + 1] for x in prefix), 64
         )
         np.testing.assert_array_equal(q[i], query[0])
-        np.testing.assert_array_equal(cache[i], kv)
+        np.testing.assert_array_equal(cache[i : i + 1], kv)

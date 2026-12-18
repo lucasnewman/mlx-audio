@@ -29,41 +29,15 @@ inline float phonon_gelu(float x) {
 """
 _INDEX = """
 uint2 group = threadgroup_position_in_grid.xy;
+uint request = threadgroup_position_in_grid.z;
 uint t = thread_index_in_threadgroup;
 uint lane = thread_index_in_simdgroup;
 """
 
 
-def _single_inputs(inputs, _outputs, _size):
-    return list(inputs.values())
-
-
 @functools.lru_cache(None)
-def _kernel(name, inputs, outputs, source, per_row, batched):
-    # Specialize the signature once. Even unused stride references make MLX
-    # bind extra buffers, so omit them entirely for a single request.
-    if batched:
-        rows = tuple(key for key in per_row if key in inputs)
-        inputs += ("row_sizes",)
-        offsets = ["uint request = threadgroup_position_in_grid.z;"]
-        # Activations may be strided views. Weights are shared across rows.
-        for key in rows:
-            offsets.append(f"{key} += request * {key}_strides[0];")
-        for index, key in enumerate(outputs):
-            offsets.append(f"{key} += request * row_sizes[{index}];")
-        source = "\n".join(offsets) + "\n" + source
-
-        def bind(inputs, outputs, size):
-            assert all(inputs[key].shape[0] == size for key in rows)
-            # Output rows are contiguous. Pass their sizes as data so packet
-            # lengths and batch sizes can share the same Metal program.
-            strides = [math.prod(shape) for shape in outputs.values()]
-            return [*inputs.values(), mx.array(strides, mx.uint32)]
-
-    else:
-        bind = _single_inputs
-
-    fn = mx.fast.metal_kernel(
+def _kernel(name, inputs, outputs, source):
+    return mx.fast.metal_kernel(
         name="phonon_" + name,
         input_names=inputs,
         output_names=outputs,
@@ -71,10 +45,11 @@ def _kernel(name, inputs, outputs, source, per_row, batched):
         + (_ACCUMULATE if name == "step" else "")
         + (CODE_READER if name in ("packed_matrix", "project_packed") else ""),
         source=_INDEX + source,
-        ensure_row_contiguous=name == "packed_matrix",
+        # Only the prompt reads potentially broadcast or sliced speaker KV
+        # through explicit strides. Decoder rows use contiguous storage.
+        ensure_row_contiguous=name != "prompt",
         compile_options={"math_mode": "safe" if name == "prompt" else "fast"},
     )
-    return fn, bind
 
 
 # Only the compiler thread evaluates individual dispatches. Normal graph
@@ -82,15 +57,13 @@ def _kernel(name, inputs, outputs, source, per_row, batched):
 _warmup = ContextVar("phonon_warmup", default=None)
 
 
-def call(
-    name, source, groups, threads, inputs, outputs, *, batch=(), per_row=(), **constants
-):
-    # A batch with one remaining request keeps its leading axis but uses
-    # the same signature as a single request.
-    (size,) = batch or (1,)
-    fn, bind = _kernel(name, tuple(inputs), tuple(outputs), source, per_row, size > 1)
+def call(name, source, groups, threads, inputs, outputs, *, batch=(), **constants):
+    # Every request uses the same program. A single input uses grid z = 1,
+    # so its row offset is zero. Keep the caller's leading dimensions.
+    size = math.prod(batch)
+    fn = _kernel(name, tuple(inputs), tuple(outputs), source)
     result = fn(
-        inputs=bind(inputs, outputs, size),
+        inputs=list(inputs.values()),
         template=list(constants.items()),
         grid=(threads * groups[0], groups[1], size),
         threadgroup=(threads, 1, 1),
@@ -112,6 +85,11 @@ _PROMPT = """
     uint row = group.y, j = 2 * t;
     uint width = qkv_shape[2] / 3;
     uint offset = keys_shape[2];
+    qkv += request * qkv_shape[1] * 3 * width;
+    keys += request * keys_strides[0];
+    values += request * values_strides[0];
+    query += request * qkv_shape[1] * width;
+    packed += request * threadgroups_per_grid.y * 2 * width;
     uint slot = row * 2 * width + j;
     if (row < offset) {
         uint head = j / 64;
@@ -149,16 +127,14 @@ def prompt_angles(length):
 def pack_prompt(qkv, angles, prefix, capacity):
     size, n, width = qkv.shape[0], qkv.shape[1], qkv.shape[2] // 3
     keys, values = prefix
-    query = (n, width // 64, 64)
     return call(
         "prompt",
         _PROMPT,
         (1, capacity),
         width // 2,
         dict(qkv=mx.contiguous(qkv), angles=angles, keys=keys, values=values),
-        dict(query=(1, *query) if size == 1 else query, packed=(capacity, 2 * width)),
-        batch=() if size == 1 else (size,),
-        per_row=("qkv", "keys", "values"),
+        dict(query=(n, width // 64, 64), packed=(capacity, 2 * width)),
+        batch=(size,),
     )
 
 
@@ -166,6 +142,9 @@ def pack_prompt(qkv, angles, prefix, capacity):
 # residual into each projection. The control array is [frame, prompt, stop,
 # tail, threshold]. Only the flow head advances the frame counter.
 _MV = """
+x += request * InputWidth;
+ctl += request * 5;
+result += request * N;
 uint row = group.x * 2 + t / 32;
 if (row >= N || ctl[0] >= ctl[2]) return;
 constexpr int L = K / 32;
@@ -287,13 +266,17 @@ class Linear:
         # Bind only the optional buffers used by this variant.
         inputs = dict(x=x, params=self.params, ctl=ctl)
         source = self.source
+        if noise:
+            source = source.replace("InputWidth", "x_strides[0]")
         if skip is not None:
             inputs["residual"] = skip
+            source = "residual += request * N;\n" + source
         else:
             source = source.replace("residual[", "x[")
         if mod is not None:
-            # Bind a view so every residual block shares the same Metal program.
-            inputs["modulation"] = mod[..., offset:] if offset else mod
+            width = 2 * self.k if self.norm else self.n
+            inputs["modulation"] = mod[..., offset : offset + width]
+            source = "modulation += request * (Ada ? 2 * K : N);\n" + source
         else:
             source = source.replace("modulation[", "x[")
         return call(
@@ -304,7 +287,7 @@ class Linear:
             inputs,
             dict(result=(self.n,)),
             batch=ctl.shape[:-1],
-            per_row=("x", "ctl", "residual", "modulation"),
+            InputWidth=x.shape[-1],
             K=self.k,
             N=self.n,
             Norm=self.norm,
@@ -334,6 +317,11 @@ inline void phonon_accumulate(float2 q, float2 k, float2 v, thread float &hi,
 """
 
 _STEP = """
+qkv += request * 3 * Width;
+ctl += request * 5;
+att += request * Width;
+updated += request * cache_strides[0];
+cache += request * cache_strides[0];
 if (ctl[0] >= ctl[2]) return;
 uint pos = uint(ctl[0] + ctl[1]);
 uint h = group.x, split = t / 32;
@@ -399,13 +387,19 @@ def step(qkv, cache, ctl):
         dict(qkv=qkv, cache=cache, ctl=ctl),
         dict(att=(width,), updated=cache.shape[-2:]),
         batch=ctl.shape[:-1],
-        per_row=("qkv", "cache", "ctl"),
         Width=width,
     )
 
 
 # stop is exclusive. A later positive EOS cannot extend an existing tail.
 _EMIT = """
+noise += request * noise_strides[0];
+delta += request * 32;
+condition += request * 193;
+ctl += request * 5;
+raw += request * 32;
+latent += request * 32;
+nextctl += request * 5;
 float stop = ctl[2];
 bool active = ctl[0] < stop;
 float z = active ? delta[t] : 0.f;
@@ -432,12 +426,13 @@ def emit(delta, noise, condition, stats, ctl, *, direct=False):
         dict(delta=delta, noise=noise, condition=condition, stats=stats, ctl=ctl),
         dict(raw=(32,), latent=(32,), nextctl=(5,)),
         batch=ctl.shape[:-1],
-        per_row=("delta", "noise", "condition", "ctl"),
         Direct=direct,
     )
 
 
 _NORMALIZE = """
+x += request * threadgroups_per_grid.y * K;
+result += request * threadgroups_per_grid.y * K;
 uint row = group.y;
 float sum = 0, sq = 0;
 for (uint i = lane; i < K; i += 32) {
@@ -463,7 +458,6 @@ def normalize(x, params):
         dict(x=x, params=params),
         dict(result=x.shape[-2:]),
         batch=x.shape[:-2],
-        per_row=("x",),
         K=x.shape[-1],
     )[0]
 
@@ -471,6 +465,11 @@ def normalize(x, params):
 # Each SIMD group computes a 16x16 tile. A row stride smaller than K
 # turns the same projection into a causal convolution over adjacent rows.
 _MATRIX = """
+uint elements = threadgroups_per_grid.y * 16 * Phases * N;
+x += request * ((threadgroups_per_grid.y * 16 - 1) * Stride + K);
+if (Skip) residual += request * elements;
+if (History) history += request * History * N;
+result += request * (History * N + elements);
 // Prefix the activation with the next convolution's left context. Only
 // the first phase of the first row tile copies these one or two rows.
 if (History && !group.y && group.x < N / 16) {
@@ -542,7 +541,6 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False, history=No
                 ),
                 dict(result=(x.shape[-2], n)),
                 batch=x.shape[:-2],
-                per_row=("x", "residual"),
                 N=n,
                 K=k,
                 Bits=w.bits,
@@ -572,7 +570,7 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False, history=No
     code = _MATRIX
     if keep:
         outputs["original"] = shape
-        code = code.replace("// RESIDUAL", "original[o]=v;")
+        code = code.replace("// RESIDUAL", "original[request * elements + o] = v;")
     return call(
         "transpose_conv" if keep else "matrix",
         code,
@@ -588,7 +586,6 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False, history=No
         ),
         outputs,
         batch=x.shape[:-2],
-        per_row=("x", "residual", "history"),
         History=left,
         K=k,
         N=n,
@@ -605,6 +602,9 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False, history=No
 # memory. Each of the two heads owns one group. Write the same right-aligned
 # cache as window() so the next packet can use the regular rolling window.
 _INITIAL_ATTENTION = """
+x += request * 16 * 128;
+att += request * 16 * 128;
+kv += request * 256 * 256;
 if (group.x >= 2) {
     // All 240 unused rows of the 256-row cache.
     kv[(group.x - 2) * 512 + t] = 0;
@@ -696,7 +696,6 @@ def initial_attention(x, weight, norm):
         dict(x=x, w=weight, norm=norm),
         dict(att=x.shape[-2:], kv=(256, 256)),
         batch=x.shape[:-2],
-        per_row=("x",),
     )
 
 
@@ -705,6 +704,10 @@ def initial_attention(x, weight, norm):
 # activations. Only the residual after the second projection leaves the GPU
 # threadgroup. This tile works for both single packets and full blocks.
 _CODEC_FFN = """
+uint elements = threadgroups_per_grid.x * 8 * 128;
+x += request * elements;
+att += request * elements;
+result += request * elements;
 uint simd = t / 32, row = group.x * 8, col = simd * 8;
 threadgroup float tile[8 * 128], hidden[8 * 384];
 simdgroup_float8x8 projected(0.f);
@@ -784,11 +787,15 @@ def codec_ffn(x, att, proj, up, down, norm, scales):
         ),
         dict(result=x.shape[-2:]),
         batch=x.shape[:-2],
-        per_row=("x", "att"),
     )[0]
 
 
 _ROTATE = """
+qkv += request * (threadgroups_per_grid.y - 256) * 3 * D;
+previous += request * 256 * 2 * D;
+ctl += request * 5;
+query += request * (threadgroups_per_grid.y - 256) * D;
+combined += request * threadgroups_per_grid.y * 2 * D;
 uint row = group.y, j = group.x * 64 + 2 * lane;
 uint slot = row * 2 * D + j;
 if (row < 256) {
@@ -825,7 +832,6 @@ def rotate(qkv, prev, ctl):
         dict(qkv=qkv, previous=prev, ctl=ctl),
         dict(query=(rows, dim), combined=(total, 2 * dim)),
         batch=qkv.shape[:-2],
-        per_row=("qkv", "previous", "ctl"),
         D=dim,
     )
 
@@ -835,6 +841,10 @@ def rotate(qkv, prev, ctl):
 # Keep the 8 x 264 score tile in one threadgroup through softmax and
 # value projection. No score or probability matrix crosses a kernel boundary.
 _WINDOW = """
+query += request * threadgroups_per_grid.y * 8 * 128;
+cache += request * (threadgroups_per_grid.y * 8 + 256) * 256;
+ctl += request * 5;
+att += request * threadgroups_per_grid.y * 8 * 128;
 uint head = group.x * 64, row = t / 32;
 threadgroup float scores[8 * 264];
 const device float *q = query + group.y * 8 * 128 + head;
@@ -895,7 +905,6 @@ def window(qkv, cache, ctl):
         dict(query=q, cache=kv, ctl=ctl),
         dict(att=(rows, 128)),
         batch=qkv.shape[:-2],
-        per_row=("query", "cache", "ctl"),
     )[0]
     return att, kv[..., -256:, :]
 
@@ -903,6 +912,8 @@ def window(qkv, cache, ctl):
 # One latent produces 16 codec rows. Each uses the overlapping taps from
 # the previous and current latent, including across block boundaries.
 _UPSAMPLE = """
+x += request * (threadgroups_per_grid.y / 16 + 1) * 32;
+result += request * threadgroups_per_grid.y * 128;
 uint phase = group.y % 16, j = group.x * 4 + t / 32;
 uint src = 32 * (group.y / 16) + lane;
 uint at = (phase * 128 + j) * 64 + lane;
@@ -921,11 +932,12 @@ def upsample(latents, weights):
         dict(x=mx.concatenate(latents, axis=-1), weights=weights),
         dict(result=(rows, 128)),
         batch=latents[0].shape[:-1],
-        per_row=("x",),
     )[0]
 
 
 _WAVE = """
+x += request * (threadgroups_per_grid.y * 128 + 2) * 32;
+pcm += request * threadgroups_per_grid.y * 128;
 uint row = group.y * 128 + t;
 float v = params[96];
 for (uint j = 0; j < 96; ++j)
@@ -944,7 +956,6 @@ def waveform(x, params):
         dict(x=x, params=params),
         dict(pcm=(rows // 1920, 1920)),
         batch=x.shape[:-2],
-        per_row=("x",),
     )[0]
 
 

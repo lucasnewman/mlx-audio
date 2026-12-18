@@ -1432,7 +1432,7 @@ def test_batch_prompt_bounds_padded_tokens_and_retains_row_order():
     def prefill(x, capacity, prefix):
         size, width = x.shape
         assert size * width < 512
-        return [x[:, 0] if size > 1 else x[0, 0]]
+        return [x[:, 0]]
 
     pipeline = SimpleNamespace(conditioner=lambda t: t.tokens, prefill=prefill)
     rows = [

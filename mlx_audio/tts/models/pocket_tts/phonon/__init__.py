@@ -591,6 +591,8 @@ class Pipeline:
             cache = fast_prompt(prompt, prefix)
         else:
             cache = self.prefill(prompt, capacity, prefix)
+        # Prefill preserves the request axis. This decoder consumes one row.
+        cache = [layer.squeeze(0) for layer in cache]
         # Start GPU prefill while the caller builds the first decoder graph.
         mx.async_eval(cache)
         std = mx.array(model.temp**0.5, mx.float32)
