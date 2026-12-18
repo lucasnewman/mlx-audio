@@ -637,19 +637,22 @@ def test_compute_fbank_kaldi_matches_kaldi_hamming(
     from mlx_audio.dsp import compute_fbank_kaldi
 
     x = np.random.default_rng(0).standard_normal(sample_rate // 2).astype(np.float32)
-    fbank = compute_fbank_kaldi(
-        mx.array(x),
-        sample_rate=sample_rate,
-        win_len=win,
-        win_inc=hop,
-        num_mels=num_mels,
-        dither=0.0,
-        snip_edges=snip_edges,
-    )
     expected = _kaldi_fbank_reference(x, sample_rate, win, hop, num_mels, snip_edges)
-
-    assert fbank.shape == expected.shape
-    assert np.max(np.abs(np.array(fbank) - expected)) < 1e-3
+    # The GPU mel projection can use TF32 products. Keep the strict CPU check.
+    devices = [mx.cpu, mx.gpu] if mx.metal.is_available() else [mx.cpu]
+    for device in devices:
+        with mx.stream(device):
+            fbank = compute_fbank_kaldi(
+                mx.array(x),
+                sample_rate=sample_rate,
+                win_len=win,
+                win_inc=hop,
+                num_mels=num_mels,
+                dither=0.0,
+                snip_edges=snip_edges,
+            )
+            atol = 2e-3 if device == mx.gpu else 1e-3
+            np.testing.assert_allclose(np.array(fbank), expected, atol=atol, rtol=0)
 
 
 def test_compute_fbank_kaldi_uses_exact_sample_counts():

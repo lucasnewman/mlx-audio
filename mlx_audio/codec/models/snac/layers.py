@@ -76,6 +76,8 @@ class WNConvTranspose1d(nn.Module):
     ):
         super().__init__()
 
+        if groups <= 0 or in_channels % groups or out_channels % groups:
+            raise ValueError("groups must be positive and divide both channel counts")
         self.bias = mx.zeros((out_channels,)) if bias else None
 
         self.kernel_size = kernel_size
@@ -108,9 +110,15 @@ class WNConvTranspose1d(nn.Module):
             * self.weight_v
             / normalize_weight(self.weight_v, except_dim=0)
         )
+        # Swap input and output channels within each group. MLX expects
+        # (out_channels, kernel_size, in_channels // groups).
+        in_channels, kernel_size, out_per_group = weight.shape
+        in_per_group = in_channels // self.groups
+        weight = weight.reshape(self.groups, in_per_group, kernel_size, out_per_group)
+        weight = weight.swapaxes(1, 3).reshape(-1, kernel_size, in_per_group)
         y = mx.conv_transpose1d(
             x,
-            weight.swapaxes(0, 2),  # mlx uses (out_channels, kernel_size, in_channels)
+            weight,
             self.stride,
             self.padding,
             self.dilation,
