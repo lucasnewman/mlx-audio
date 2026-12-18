@@ -38,8 +38,11 @@ class RMSNorm(nn.Module):
         self.weight = mx.ones((dim,))
 
     def __call__(self, x: mx.array) -> mx.array:
-        norm = mx.sqrt(mx.sum(x * x, axis=-1, keepdims=True))
-        return (x / mx.maximum(norm, 1e-12)) * self.scale * self.weight
+        dtype = x.dtype if mx.issubdtype(x.dtype, mx.floating) else mx.float32
+        x_f32 = x.astype(mx.float32)
+        norm = mx.sqrt(mx.sum(x_f32 * x_f32, axis=-1, keepdims=True))
+        out = (x_f32 / mx.maximum(norm, 1e-12)).astype(dtype)
+        return out * self.scale * self.weight.astype(dtype)
 
 
 @dataclass

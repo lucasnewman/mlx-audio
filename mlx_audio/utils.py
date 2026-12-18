@@ -683,7 +683,10 @@ def resample_audio(
         return audio
 
     resampled = resample_audio_array(
-        np.asarray(audio), orig_sample_rate, sample_rate, axis=axis
+        np.asarray(promote_bfloat16_audio(audio)),
+        orig_sample_rate,
+        sample_rate,
+        axis=axis,
     )
 
     if isinstance(audio, mx.array):
@@ -700,7 +703,8 @@ def trim_silence(
     """Trim leading/trailing low-energy regions using a simple RMS gate."""
     import numpy as np
 
-    audio_np = np.asarray(audio)
+    audio = promote_bfloat16_audio(audio)
+    audio_np = np.asarray(audio, dtype=np.float32)
     n_frames = 1 + (len(audio_np) - frame_length) // hop_length
     if n_frames <= 0:
         return audio
@@ -725,9 +729,7 @@ def trim_silence(
     end_sample = min(end_frame * hop_length + frame_length, len(audio_np))
     trimmed = audio_np[start_sample:end_sample]
 
-    if isinstance(audio, mx.array):
-        return mx.array(trimmed.astype(np.float32, copy=False))
-    return trimmed.astype(np.float32, copy=False)
+    return mx.array(trimmed) if isinstance(audio, mx.array) else trimmed
 
 
 def load_audio(

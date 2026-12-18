@@ -13,7 +13,7 @@ from mlx import nn
 from mlx_audio.dsp import hanning, mel_filters, stft
 from mlx_audio.lm.models.base import create_attention_mask
 from mlx_audio.lm.models.cache import RotatingKVCache
-from mlx_audio.utils import load_audio
+from mlx_audio.utils import load_audio, promote_bfloat16_audio
 
 SAMPLE_RATE = 16000
 HOP = 160
@@ -25,7 +25,7 @@ BLOCK_FRAMES = 100
 def waveform(audio):
     if isinstance(audio, (str, Path)):
         audio = load_audio(str(audio), sample_rate=SAMPLE_RATE)
-    pcm = np.asarray(audio, dtype=np.float32)
+    pcm = np.asarray(promote_bfloat16_audio(audio), dtype=np.float32)
     if pcm.ndim != 1 or not np.isfinite(pcm).all():
         raise ValueError("Expected finite mono 16 kHz PCM")
     return pcm
