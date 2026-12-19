@@ -72,25 +72,46 @@ def test_stft_reflect_matches_numpy(length):
     np.testing.assert_allclose(np.array(actual), np.fft.rfft(frames), atol=1e-5)
 
 
-@pytest.mark.parametrize("length", [3, 1600])
-def test_stft_reflect_mono_column_matches_flat_audio(length):
+@pytest.mark.parametrize(
+    "length, center", [(1, True), (3, True), (1600, True), (1600, False)]
+)
+def test_stft_mono_row_and_column_match_flat_audio(length, center):
     import mlx.core as mx
 
     from mlx_audio.dsp import stft
 
     samples = mx.arange(length, dtype=mx.float32)
-    expected = stft(samples, n_fft=400, hop_length=160)
-    actual = stft(samples[:, None], n_fft=400, hop_length=160)
-    np.testing.assert_array_equal(np.array(actual), np.array(expected))
+    expected = stft(samples, n_fft=400, hop_length=160, center=center)
+    stereo = mx.stack([samples, -samples], axis=1)
+    for waveform in (
+        samples[:, None],
+        samples[None, :],
+        stereo[:, :1],
+        stereo[:, :1].T,
+    ):
+        actual = stft(waveform, n_fft=400, hop_length=160, center=center)
+        assert actual.shape == expected.shape
+        np.testing.assert_array_equal(np.array(actual), np.array(expected))
 
 
-def test_stft_rejects_empty_reflect_input():
+@pytest.mark.parametrize("shape", [(2, 1600), (1600, 2), (2, 3, 4)])
+def test_stft_rejects_non_mono_input(shape):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import stft
+
+    with pytest.raises(ValueError, match="mono"):
+        stft(mx.zeros(shape), n_fft=400, hop_length=160)
+
+
+@pytest.mark.parametrize("shape", [(0,), (1, 0), (0, 1)])
+def test_stft_rejects_empty_reflect_input(shape):
     import mlx.core as mx
 
     from mlx_audio.dsp import stft
 
     with pytest.raises(ValueError, match="empty"):
-        stft(mx.zeros((0,)))
+        stft(mx.zeros(shape))
 
 
 def test_istft_cache_can_constrain_inverse_frames_to_window_envelope():

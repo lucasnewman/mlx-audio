@@ -400,6 +400,12 @@ def stft(
     center=True,
     pad_mode="reflect",
 ):
+    """Compute a (frames, frequencies) STFT for a mono vector, row, or column."""
+    if x.ndim == 2 and 1 in x.shape:
+        x = x.reshape(-1)
+    elif x.ndim != 1:
+        raise ValueError(f"Expected a mono waveform, got shape {x.shape}")
+
     if hop_length is None:
         hop_length = n_fft // 4
     if win_length is None:
@@ -424,8 +430,7 @@ def stft(
             if x.shape[0] == 0:
                 raise ValueError("Cannot reflect an empty input")
             if x.shape[0] <= padding:
-                widths = [(padding, padding)] + [(0, 0)] * (x.ndim - 1)
-                return mx.pad(x, widths, mode="reflect")
+                return mx.pad(x, (padding, padding), mode="reflect")
             prefix = x[1 : padding + 1][::-1]
             suffix = x[-(padding + 1) : -1][::-1]
             return mx.concatenate([prefix, x, suffix])
@@ -434,6 +439,9 @@ def stft(
 
     if center:
         x = _pad(x, n_fft // 2, pad_mode)
+    else:
+        # A channel sliced from interleaved audio can be strided.
+        x = mx.contiguous(x)
 
     num_frames = 1 + (x.shape[0] - n_fft) // hop_length
     if num_frames <= 0:
