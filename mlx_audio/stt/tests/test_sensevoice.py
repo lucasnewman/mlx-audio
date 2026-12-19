@@ -206,6 +206,17 @@ class TestSenseVoiceSmall:
         # 4 query tokens + 10 feature frames = 14
         assert log_probs.shape == (1, 14, 100)
 
+    def test_sanitize_without_model(self):
+        key = "encoder.encoders.0.self_attn.fsmn_block.weight"
+        conv = mx.arange(64 * 11).reshape(64, 1, 11)
+        bias = mx.zeros((100,))
+        weights = SenseVoiceSmall.sanitize({key: conv, "ctc.ctc_lo.bias": bias})
+
+        assert weights["ctc_lo.bias"] is bias
+        assert mx.array_equal(weights[key], conv.swapaxes(1, 2)).item()
+        reloaded = SenseVoiceSmall.sanitize(weights)
+        assert mx.array_equal(reloaded[key], weights[key]).item()
+
     def test_sanitize_round_trip(self, small_model):
         native = dict(tree_flatten(small_model.parameters()))
         weights = {

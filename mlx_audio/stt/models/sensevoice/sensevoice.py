@@ -7,7 +7,6 @@ from typing import Dict, List, Optional, Tuple, Union
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx.utils import tree_flatten
 
 from mlx_audio.stt.models.base import STTOutput
 from mlx_audio.stt.utils import load_audio
@@ -552,16 +551,15 @@ class SenseVoiceSmall(nn.Module):
             ],
         )
 
-    def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
-        expected = {k: v.shape for k, v in tree_flatten(self.parameters())}
+    @staticmethod
+    def sanitize(weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
         new_weights = {}
         for k, v in weights.items():
             new_key = k.replace("ctc.ctc_lo.", "ctc_lo.")
-            shape = expected.get(new_key)
-            if v.ndim == 3 and v.shape != shape:
-                transposed = v.swapaxes(1, 2)
-                if transposed.shape == shape:
-                    v = transposed
+            # Depthwise Conv1d uses (channels, 1, kernel) in PyTorch and
+            # (channels, kernel, 1) in MLX.
+            if k.endswith("fsmn_block.weight") and v.ndim == 3 and v.shape[1] == 1:
+                v = v.swapaxes(1, 2)
 
             new_weights[new_key] = v
         return new_weights
