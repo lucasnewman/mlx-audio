@@ -243,7 +243,10 @@ def _number_to_words(n: int) -> str:
 _comma_number_re = re.compile(r"(\d{1,3}(,\d{3})+)")
 _decimal_number_re = re.compile(r"(\d+\.\d+)")
 _ordinal_re = re.compile(r"(\d+)(st|nd|rd|th)\b")
-_currency_re = re.compile(r"([$£€¥])(\d+(?:\.\d+)?)")
+_currency_re = re.compile(
+    r"([$£€¥])((?:\d+(?:\.\d+)?|\.\d+))"
+    r"(?:(?:\s+(thousand|million|billion|trillion)\b)|(k|m|bn?)\b)?"
+)
 _number_re = re.compile(r"\d+")
 # A clock time, "3:30" or "15:05", with an optional "am", "p.m." and so on. Not
 # part of a longer time or ratio such as "1:30:45".
@@ -301,9 +304,30 @@ def _expand_ordinal(m):
 def _expand_currency(m):
     unit, units, subunit, subunits = _currencies[m.group(1)]
     integer, _, fraction = m.group(2).partition(".")
+    suffix_scales = {
+        "k": "thousand",
+        "m": "million",
+        "b": "billion",
+        "bn": "billion",
+    }
+    scale = m.group(3) or suffix_scales.get(m.group(4))
+    if scale:
+        amount = m.group(2)
+        if fraction:
+            if not integer:
+                amount = "0" + amount
+            amount = re.sub(_decimal_number_re, _expand_decimal, amount)
+        else:
+            amount = _number_to_words(int(integer))
+        expanded = f"{amount} {scale}"
+        tail = m.string[m.end() :]
+        unit_words = sorted({unit.split()[0], units.split()[0]}, key=len, reverse=True)
+        written_unit_re = rf"(?:-|\s+)(?:{'|'.join(map(re.escape, unit_words))})\b"
+        return expanded if re.match(written_unit_re, tail) else f"{expanded} {units}"
     if len(fraction) > 2:
-        return re.sub(_decimal_number_re, _expand_decimal, m.group(2)) + " " + units
-    whole = int(integer)
+        amount = m.group(2) if integer else "0" + m.group(2)
+        return re.sub(_decimal_number_re, _expand_decimal, amount) + " " + units
+    whole = int(integer) if integer else 0
     cents = int(fraction.ljust(2, "0")) if fraction else 0
     parts = []
     if whole:
