@@ -185,11 +185,17 @@ def expand_abbreviations(text: str) -> str:
 _num_prefix_re = re.compile(r"#\d")
 _num_suffix_re = re.compile(r"\b\d+(K|M|B|T)\b", re.IGNORECASE)
 _comma_number_re = re.compile(r"(\d[\d,]+\d)")
-# "$1.5 million", "$5-million", "$12 million-dollar": the scale word belongs to
-# the amount, so the currency is read after it.
+# Accept "$5-million" but stop at the spaced dash produced by convert_to_ascii.
 _scaled_dollars_re = re.compile(
-    r"\$(\d+)(?:\.(\d+))?[\s-]+(thousand|million|billion|trillion)\b"
-    r"(?:([\s-]+)(dollars?)\b)?",
+    r"(\ban?\s+)?\$(\d+)(?:\.(\d+))?"
+    r"(?:\s+|-)(thousand|million|billion|trillion)\b"
+    r"((?:\s+|-)dollars?\b)?",
+    re.IGNORECASE,
+)
+_following_word_re = re.compile(r"\s+[a-z]", re.IGNORECASE)
+_currency_head_noun_re = re.compile(
+    r"\s+(?:acquisition|award|bid|budget|contract|deal|donation|fine|grant|"
+    r"investment|loan|offer|prize|project|purchase|settlement)s?\b",
     re.IGNORECASE,
 )
 # A ten-digit phone number, as in "(415) 555-0123" or "555.123.4567", not part of
@@ -225,15 +231,21 @@ def _remove_commas(m):
 
 
 def _expand_scaled_dollars(m):
-    whole, fraction, scale, separator, unit = m.groups()
+    article, whole, fraction, scale, explicit_unit = m.groups()
     # Spell the whole part here so a later pass doesn't read "1250" as a year.
-    amount = _num_to_words(int(whole))
+    amount = (article or "") + _num_to_words(int(whole))
     if fraction:
+        # Separate digits so the integer pass keeps the zeros in "$1.005M".
+        if fraction.startswith("0"):
+            fraction = " ".join(fraction)
         amount += f" point {fraction}"
-    if unit:
+    if explicit_unit:
         # Keep the text's own unit ("a $12 million-dollar deal").
-        return f"{amount} {scale.lower()}{separator}{unit.lower()}"
-    return f"{amount} {scale.lower()} dollars"
+        return f"{amount} {scale.lower()}{explicit_unit.lower()}"
+    # As in Voxtral, use the singular in "a $5M telescope" or "their $5M budget".
+    following = _following_word_re if article else _currency_head_noun_re
+    unit = "dollar" if following.match(m.string, m.end()) else "dollars"
+    return f"{amount} {scale.lower()} {unit}"
 
 
 def _expand_phone_number(m):

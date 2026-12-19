@@ -2503,13 +2503,21 @@ class TestSoprano(unittest.TestCase):
 
         scaled_amounts = {
             "$1.5 million": "one point five million dollars",
+            "$1.05M": "one point zero five million dollars",
+            "$0.01B": "zero point zero one billion dollars",
+            "$1.005 million": "one point zero zero five million dollars",
+            "$1.25 billion": "one point twenty five billion dollars",
             "They raised $2 billion today.": "They raised two billion dollars today.",
             "$2.5M": "two point five million dollars",
             "$5M": "five million dollars",
             "$3K": "three thousand dollars",
             "$10 Million": "ten million dollars",
             "$1,250 million": "one thousand two hundred fifty million dollars",
-            "$5-million budget": "five million dollars budget",
+            "$5-million budget": "five million dollar budget",
+            "a $5 million deal": "a five million dollar deal",
+            "An $8M telescope": "An eight million dollar telescope",
+            "their $2B investment": "their two billion dollar investment",
+            "$5 million a year": "five million dollars a year",
             "a $12 million-dollar deal": "a twelve million-dollar deal",
             "$5 million dollars": "five million dollars",
         }
@@ -2526,6 +2534,22 @@ class TestSoprano(unittest.TestCase):
         for value, expected in plain_amounts.items():
             with self.subTest(value=value):
                 self.assertEqual(normalize_numbers(value), expected)
+
+    def test_scaled_dollars_respect_dashes(self):
+        from mlx_audio.tts.models.soprano.text import clean_text, normalize_numbers
+
+        self.assertEqual(
+            clean_text("Raffle tickets are $5\u2014million-dollar prizes await."),
+            "raffle tickets are five dollars - million-dollar prizes await.",
+        )
+        self.assertEqual(
+            normalize_numbers("$5 - Million Dollar Baby"),
+            "five dollars - Million Dollar Baby",
+        )
+        self.assertEqual(
+            clean_text("It cost $2 million\u2014dollars were scarce."),
+            "it cost two million dollars - dollars were scarce.",
+        )
 
     def test_ordinals(self):
         from mlx_audio.tts.models.soprano.text import normalize_numbers
