@@ -58,7 +58,7 @@ class DeepFilterNetStreamer:
     def reset(self) -> None:
         p = self.p
         self._sample_in = np.zeros((0,), dtype=np.float32)
-        self._sample_out = np.zeros((0,), dtype=np.float32)
+        self._pending_samples = 0
 
         # libDF-style streaming STFT/ISTFT memories.
         self._analysis_mem = np.zeros((p.fft_size - p.hop_size,), dtype=np.float32)
@@ -93,7 +93,6 @@ class DeepFilterNetStreamer:
         self._erb_dec_state: Optional[List[mx.array]] = None
         self._df_dec_state: Optional[List[mx.array]] = None
 
-        self._emitted_samples = 0
         self._delay_samples = self.p.fft_size - self.p.hop_size
         self._delay_dropped = 0
 
@@ -103,7 +102,21 @@ class DeepFilterNetStreamer:
 
     def process_chunk(self, chunk: np.ndarray, is_last: bool = False) -> np.ndarray:
         x = np.asarray(chunk, dtype=np.float32).reshape(-1)
-        if x.size:
+        if self.config.compensate_delay:
+            self._pending_samples += x.size
+            if not self._pending_samples:
+                return np.zeros((0,), dtype=np.float32)
+
+        if is_last:
+            pad = self.config.pad_end_frames * self.hop_size
+            if self.config.compensate_delay:
+                delay = self.p.conv_lookahead * self.hop_size + self._delay_samples
+                pad = max(pad, delay)
+                pad += -(self._sample_in.size + x.size + pad) % self.hop_size
+            self._sample_in = np.concatenate(
+                [self._sample_in, x, np.zeros(pad, dtype=np.float32)]
+            )
+        elif x.size:
             self._sample_in = np.concatenate([self._sample_in, x], axis=0)
 
         out_frames: List[np.ndarray] = []
@@ -113,19 +126,6 @@ class DeepFilterNetStreamer:
             y = self._process_hop(frame)
             if y is not None:
                 out_frames.append(y)
-
-        if is_last:
-            pad = np.zeros(
-                (self.config.pad_end_frames * self.p.hop_size,), dtype=np.float32
-            )
-            if pad.size:
-                self._sample_in = np.concatenate([self._sample_in, pad], axis=0)
-            while self._sample_in.shape[0] >= self.p.hop_size:
-                frame = self._sample_in[: self.p.hop_size]
-                self._sample_in = self._sample_in[self.p.hop_size :]
-                y = self._process_hop(frame)
-                if y is not None:
-                    out_frames.append(y)
 
         if not out_frames:
             return np.zeros((0,), dtype=np.float32)
@@ -138,7 +138,8 @@ class DeepFilterNetStreamer:
                 drop = min(need, y.shape[0])
                 y = y[drop:]
                 self._delay_dropped += drop
-        self._emitted_samples += y.shape[0]
+            y = y[: self._pending_samples]
+            self._pending_samples -= y.size
         return y
 
     def flush(self) -> np.ndarray:

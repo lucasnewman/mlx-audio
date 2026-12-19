@@ -131,6 +131,43 @@ class TestDeepFilterNetRuntimeHelpers(unittest.TestCase):
         y2 = streamer.flush()
         self.assertIsInstance(y1, np.ndarray)
         self.assertIsInstance(y2, np.ndarray)
+        self.assertEqual(y1.size + y2.size, x.size)
+
+    def test_streamer_preserves_partial_hops(self):
+        from mlx_audio.sts.models.deepfilternet.config import DeepFilterNet3Config
+        from mlx_audio.sts.models.deepfilternet.model import DeepFilterNetModel
+
+        cfg = DeepFilterNet3Config(conv_lookahead=2, df_lookahead=2)
+        streamer = DeepFilterNetModel(cfg).create_streamer()
+        hop = cfg.hop_size
+        with mock.patch.object(
+            streamer, "_infer_frame_v23", side_effect=lambda spec, *_: spec
+        ):
+            for length in (hop - 1, 5 * hop, 5 * hop + 1, 6 * hop - 1):
+                with self.subTest(length=length):
+                    streamer.reset()
+                    x = np.linspace(-0.5, 0.5, length, dtype=np.float32)
+                    x[-1] = 0.875
+                    first = streamer.process_chunk(x[: 4 * hop + 17])
+                    last = streamer.process_chunk(x[4 * hop + 17 :], is_last=True)
+                    np.testing.assert_allclose(
+                        np.concatenate([first, last]), x, atol=1e-6
+                    )
+                    self.assertEqual(streamer.flush().size, 0)
+
+    def test_streamer_flush_with_short_padding(self):
+        from mlx_audio.sts.models.deepfilternet.config import DeepFilterNet3Config
+        from mlx_audio.sts.models.deepfilternet.model import DeepFilterNetModel
+
+        cfg = DeepFilterNet3Config(conv_lookahead=2, df_lookahead=2)
+        model = DeepFilterNetModel(cfg)
+        x = np.zeros(5 * cfg.hop_size + 1, dtype=np.float32)
+        for compensate, expected in ((True, len(x)), (False, 5 * cfg.hop_size)):
+            streamer = model.create_streamer(
+                pad_end_frames=2, compensate_delay=compensate
+            )
+            output = streamer.process_chunk(x)
+            self.assertEqual(output.size + streamer.flush().size, expected)
 
     def test_load_weights_updates_runtime_filterbanks(self):
         # The shared STS loader builds the runtime first and loads weights
@@ -292,6 +329,14 @@ class TestDeepFilterNetIntegration(unittest.TestCase):
         enhanced = self.model.enhance_array_streaming(self.audio)
         self.assertEqual(enhanced.shape[0], self.audio.shape[0])
         self.assertLessEqual(float(np.max(np.abs(enhanced))), 1.0)
+
+    def test_streaming_partial_hop_matches_padded_reference(self):
+        hop = self.model.config.hop_size
+        clip = self.audio[: 5 * hop + 1]
+        actual = self.model.enhance_array_streaming(clip, chunk_samples=hop - 17)
+        padded = np.pad(clip, (0, hop - 1))
+        expected = self.model.enhance_array_streaming(padded, chunk_samples=hop)
+        np.testing.assert_allclose(actual, expected[: len(clip)], atol=1e-6)
 
     def test_streaming_reduces_noise(self):
         """Streaming enhancement reduces RMS energy."""
