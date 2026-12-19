@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import ANY, MagicMock, PropertyMock, patch
+from unittest.mock import ANY, MagicMock, PropertyMock, call, patch
 
 import mlx.core as mx
 import numpy as np
@@ -137,7 +137,7 @@ class TestWhisperModel(unittest.TestCase):
 
         self.assertEqual(
             [c.args[0] for c in load_processor.call_args_list],
-            ["dummy_path", "openai/whisper-tiny"],
+            ["dummy_path", "openai/whisper-tiny", "openai/whisper-tiny"],
         )
         self.assertIsNone(model_instance._processor)
 
@@ -171,11 +171,42 @@ class TestWhisperModel(unittest.TestCase):
                         [c.args[0] for c in load_processor.call_args_list],
                         [model_path, repo],
                     )
+                    self.assertTrue(
+                        load_processor.call_args_list[1].kwargs["local_files_only"]
+                    )
                     self.assertIs(model._processor, processor)
+
+    def test_post_load_hook_uses_cached_turbo_before_downloading(self):
+        canonical = "openai/whisper-large-v3"
+        turbo = "openai/whisper-large-v3-turbo"
+        for cached in (True, False):
+            model = SimpleNamespace(dims=SimpleNamespace(n_vocab=51866))
+            processor = MagicMock()
+            failures = [OSError("missing"), ValueError("incomplete cache")]
+            if not cached:
+                failures.append(OSError("not cached"))
+            with (
+                self.subTest(cached=cached),
+                tempfile.TemporaryDirectory() as model_path,
+                patch(
+                    "transformers.WhisperProcessor.from_pretrained",
+                    side_effect=[*failures, processor],
+                ) as load_processor,
+            ):
+                self.Model.post_load_hook(model, Path(model_path))
+                expected = [
+                    call(model_path),
+                    call(canonical, local_files_only=True),
+                    call(turbo, local_files_only=True),
+                ]
+                if not cached:
+                    expected.append(call(canonical))
+                self.assertEqual(load_processor.call_args_list, expected)
+                self.assertIs(model._processor, processor)
 
     def test_post_load_hook_keeps_none_when_no_processor_available(self):
         with tempfile.TemporaryDirectory() as model_path:
-            for n_vocab, calls in ((51865, 2), (52000, 1)):
+            for n_vocab, calls in ((51865, 3), (51866, 4), (52000, 1)):
                 with self.subTest(n_vocab=n_vocab):
                     model = SimpleNamespace(dims=SimpleNamespace(n_vocab=n_vocab))
                     with (
