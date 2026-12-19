@@ -312,6 +312,10 @@ class Model(nn.Module):
         if isinstance(audio, list):
             audio = audio[0]
         wav = self._load_single_audio(audio)
+        if wav.ndim == 2 and wav.size:
+            # Accept both (samples, channels) and (channels, samples).
+            channel_axis = 0 if wav.shape[0] < wav.shape[1] else 1
+            return wav.mean(axis=channel_axis)
         return wav.reshape(-1)
 
     @staticmethod
