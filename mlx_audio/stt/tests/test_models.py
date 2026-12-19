@@ -135,7 +135,10 @@ class TestWhisperModel(unittest.TestCase):
                 path_or_hf_repo="mlx-community/whisper-tiny-asr-fp16", dtype=mx.float32
             )
 
-        load_processor.assert_called_once_with("dummy_path")
+        self.assertEqual(
+            [c.args[0] for c in load_processor.call_args_list],
+            ["dummy_path", "openai/whisper-tiny"],
+        )
         self.assertIsNone(model_instance._processor)
 
         self.assertIsInstance(model_instance, self.Model)
@@ -146,6 +149,48 @@ class TestWhisperModel(unittest.TestCase):
         mock_open.assert_any_call("dummy_path/config.json", "r")
         self.assertGreaterEqual(mock_open.call_count, 1)
         mock_mx_load.assert_called_once_with("dummy_path/weights.safetensors")
+
+    def test_post_load_hook_falls_back_to_canonical_processor(self):
+        cases = {
+            51864: "openai/whisper-tiny.en",
+            51865: "openai/whisper-tiny",
+            51866: "openai/whisper-large-v3",
+        }
+        with tempfile.TemporaryDirectory() as model_path:
+            for n_vocab, repo in cases.items():
+                with self.subTest(n_vocab=n_vocab):
+                    model = SimpleNamespace(dims=SimpleNamespace(n_vocab=n_vocab))
+                    processor = MagicMock()
+                    with patch(
+                        "transformers.WhisperProcessor.from_pretrained",
+                        side_effect=[OSError("missing"), processor],
+                    ) as load_processor:
+                        self.Model.post_load_hook(model, Path(model_path))
+
+                    self.assertEqual(
+                        [c.args[0] for c in load_processor.call_args_list],
+                        [model_path, repo],
+                    )
+                    self.assertIs(model._processor, processor)
+
+    def test_post_load_hook_keeps_none_when_no_processor_available(self):
+        with tempfile.TemporaryDirectory() as model_path:
+            for n_vocab, calls in ((51865, 2), (52000, 1)):
+                with self.subTest(n_vocab=n_vocab):
+                    model = SimpleNamespace(dims=SimpleNamespace(n_vocab=n_vocab))
+                    with (
+                        patch(
+                            "transformers.WhisperProcessor.from_pretrained",
+                            side_effect=OSError("offline"),
+                        ) as load_processor,
+                        pytest.warns(
+                            UserWarning, match="Could not load WhisperProcessor"
+                        ),
+                    ):
+                        self.Model.post_load_hook(model, Path(model_path))
+
+                    self.assertEqual(load_processor.call_count, calls)
+                    self.assertIsNone(model._processor)
 
     @patch("mlx_audio.stt.models.whisper.whisper.pad_or_trim")
     @patch("mlx_audio.stt.models.whisper.whisper.tqdm.tqdm")

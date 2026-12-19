@@ -312,6 +312,10 @@ class Model(nn.Module):
         if isinstance(audio, list):
             audio = audio[0]
         wav = self._load_single_audio(audio)
+        if wav.ndim == 2 and wav.size:
+            # Accept both (samples, channels) and (channels, samples).
+            channel_axis = 0 if wav.shape[0] < wav.shape[1] else 1
+            return wav.mean(axis=channel_axis)
         return wav.reshape(-1)
 
     @staticmethod
@@ -345,8 +349,10 @@ class Model(nn.Module):
             raise RuntimeError("Tokenizer not initialized. Call post_load_hook first.")
 
         start_time = time.time()
+        wav = self._load_audio(audio)
+        duration = len(wav) / self.sample_rate
         input_ids, inputs_embeds, prompt_tokens = self.get_input_embeddings(
-            audio, prompt, verbose
+            wav, prompt, verbose
         )
         prefill_time = time.time() - start_time
 
@@ -384,7 +390,7 @@ class Model(nn.Module):
 
         return STTOutput(
             text=text,
-            segments=[{"start": 0.0, "end": elapsed, "text": text}],
+            segments=[{"start": 0.0, "end": duration, "text": text}],
             prompt_tokens=prompt_tokens,
             generation_tokens=gen_tokens,
             total_tokens=prompt_tokens + gen_tokens,

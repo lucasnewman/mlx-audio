@@ -119,6 +119,32 @@ def test_get_input_embeddings_merges_audio():
     assert plen == embeds.shape[1]
 
 
+def test_segment_end_matches_audio_duration():
+    m = _tiny_model()
+    m.config.vad_cut = False
+    m._tokenizer = _StubTokenizer(m.config.audio_in_token_idx)
+    wav = np.zeros(10 * m.sample_rate, dtype=np.float32)
+
+    result = m.generate(wav, max_tokens=1)
+
+    assert result.segments[0]["end"] == pytest.approx(10.0)
+
+
+@pytest.mark.parametrize("channels_first", [False, True])
+def test_stereo_downmix_preserves_duration(channels_first):
+    m = _tiny_model()
+    m.config.vad_cut = False
+    m._tokenizer = _StubTokenizer(m.config.audio_in_token_idx)
+    left = np.linspace(-1, 1, m.sample_rate, dtype=np.float32)
+    stereo = np.stack([left, np.zeros_like(left)], axis=1)
+    audio = mx.array(stereo.T) if channels_first else stereo
+
+    result = m.generate(audio, max_tokens=1)
+
+    assert result.segments[0]["end"] == pytest.approx(1.0)
+    np.testing.assert_array_equal(m._load_audio(audio), left / 2)
+
+
 def test_vad_chunk_ranges_fallback_when_no_backend():
     from mlx_audio.stt.models.higgs_audio_3.vad import vad_chunk_ranges
 
@@ -223,6 +249,9 @@ class _StubTokenizer:
             return [self._audio_id]
         n = max(1, len(text.split()))
         return list(range(1, 1 + n))
+
+    def decode(self, tokens, skip_special_tokens=False):
+        return "test"
 
 
 @pytest.mark.requires_weights
