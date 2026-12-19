@@ -153,6 +153,50 @@ def test_inference_broker_initializes_thread_local_mlx_streams():
         broker.stop_and_join()
 
 
+@pytest.mark.parametrize("operation", ["new_stream", "set_default_stream"])
+@pytest.mark.parametrize("fail_at", [1, 2])
+def test_broker_finishes_requests_when_stream_setup_fails(
+    monkeypatch, operation, fail_at
+):
+    started = threading.Event()
+    release = threading.Event()
+
+    original = getattr(mx, operation)
+    calls = 0
+
+    def fail_stream_setup(value):
+        nonlocal calls
+        calls += 1
+        if calls != fail_at:
+            return original(value)
+        started.set()
+        assert release.wait(timeout=5)
+        raise RuntimeError("stream setup failed")
+
+    monkeypatch.setattr(mx, operation, fail_stream_setup)
+    broker = InferenceBroker()
+    broker.register_adapter("serial", SerializedAdapter())
+
+    def submit():
+        return broker.submit(endpoint_kind="serial", model_name="model", payload=None)
+
+    try:
+        assert started.wait(timeout=2)
+        pending, cancelled = submit(), submit()
+        cancelled.cancel()
+        release.set()
+
+        chunks = _collect(pending)
+        assert [chunk.kind for chunk in chunks] == ["error", "done"]
+        assert "stream setup failed" in str(chunks[0].error)
+        assert [chunk.kind for chunk in _collect(cancelled)] == ["done"]
+        with pytest.raises(RuntimeError, match="stream setup failed"):
+            submit()
+    finally:
+        release.set()
+        broker.stop_and_join()
+
+
 def test_inference_broker_routes_continuous_batch_sessions():
     broker = InferenceBroker(idle_poll_s=0.01)
     adapter = ContinuousAdapter()

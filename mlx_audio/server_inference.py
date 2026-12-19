@@ -147,6 +147,7 @@ class InferenceBroker:
         self._continuous_sessions: dict[Any, ContinuousBatchSession] = {}
         self._submission_lock = threading.Lock()
         self._stop = threading.Event()
+        self._stop_reason = "Inference broker stopped."
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -194,7 +195,7 @@ class InferenceBroker:
         # No request may land behind the shutdown sentinel.
         with self._submission_lock:
             if self._stop.is_set():
-                raise RuntimeError("Inference broker stopped.")
+                raise RuntimeError(self._stop_reason)
             self._requests.put(request)
         return InferenceHandle(
             context=InferenceContext(
@@ -209,15 +210,20 @@ class InferenceBroker:
         )
 
     def _run(self) -> None:
-        # MLX default streams are thread-local. The inference broker owns all
-        # model execution on this worker, so create its CPU/GPU streams here
-        # rather than inheriting streams from the ASGI or model-load threads.
-        worker_streams = [mx.new_stream(mx.cpu), mx.new_stream(mx.gpu)]
-        for stream in worker_streams:
-            mx.set_default_stream(stream)
-
         pending: list[InferenceRequest] = []
         try:
+            # MLX default streams are thread-local. The inference broker owns all
+            # model execution on this worker, so create its CPU/GPU streams here
+            # rather than inheriting streams from the ASGI or model-load threads.
+            try:
+                worker_streams = [mx.new_stream(mx.cpu), mx.new_stream(mx.gpu)]
+                for stream in worker_streams:
+                    mx.set_default_stream(stream)
+            except Exception as exc:
+                self._stop_reason = f"Failed to initialize MLX streams: {exc}"
+                traceback.print_exc()
+                return
+
             while not self._stop.is_set():
                 has_continuous_work = bool(self._continuous_sessions)
                 self._fill_pending(
@@ -243,10 +249,10 @@ class InferenceBroker:
             self._fill_pending(pending, block=False)
             for request in pending:
                 if not request.finish_if_cancelled():
-                    request.emit_error(RuntimeError("Inference broker stopped."))
+                    request.emit_error(RuntimeError(self._stop_reason))
                     request.emit_done()
             for session in list(self._continuous_sessions.values()):
-                session.fail(RuntimeError("Inference broker stopped."))
+                session.fail(RuntimeError(self._stop_reason))
             self._continuous_sessions.clear()
 
     def _run_next(self, pending: list[InferenceRequest]) -> None:
