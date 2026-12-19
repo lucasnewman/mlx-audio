@@ -59,6 +59,61 @@ def test_dsp_all_exports():
         assert hasattr(dsp, name), f"Missing export: {name}"
 
 
+@pytest.mark.parametrize("length", [1, 3, 7, 8, 9, 32])
+def test_stft_reflect_matches_numpy(length):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import stft
+
+    samples = np.arange(1, length + 1, dtype=np.float32)
+    padded = np.pad(samples, 8, mode="reflect")
+    frames = np.lib.stride_tricks.sliding_window_view(padded, 16)[::4]
+    actual = stft(mx.array(samples), n_fft=16, hop_length=4, window=mx.ones(16))
+    np.testing.assert_allclose(np.array(actual), np.fft.rfft(frames), atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "length, center", [(1, True), (3, True), (1600, True), (1600, False)]
+)
+def test_stft_mono_row_and_column_match_flat_audio(length, center):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import stft
+
+    samples = mx.arange(length, dtype=mx.float32)
+    expected = stft(samples, n_fft=400, hop_length=160, center=center)
+    stereo = mx.stack([samples, -samples], axis=1)
+    for waveform in (
+        samples[:, None],
+        samples[None, :],
+        stereo[:, :1],
+        stereo[:, :1].T,
+    ):
+        actual = stft(waveform, n_fft=400, hop_length=160, center=center)
+        assert actual.shape == expected.shape
+        np.testing.assert_array_equal(np.array(actual), np.array(expected))
+
+
+@pytest.mark.parametrize("shape", [(2, 1600), (1600, 2), (2, 3, 4)])
+def test_stft_rejects_non_mono_input(shape):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import stft
+
+    with pytest.raises(ValueError, match="mono"):
+        stft(mx.zeros(shape), n_fft=400, hop_length=160)
+
+
+@pytest.mark.parametrize("shape", [(0,), (1, 0), (0, 1)])
+def test_stft_rejects_empty_reflect_input(shape):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import stft
+
+    with pytest.raises(ValueError, match="empty"):
+        stft(mx.zeros(shape))
+
+
 def test_istft_cache_can_constrain_inverse_frames_to_window_envelope():
     import mlx.core as mx
 

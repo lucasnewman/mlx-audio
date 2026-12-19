@@ -124,6 +124,25 @@ def test_chunked_log_mel_matches_full():
     np.testing.assert_allclose(np.array(chunked), np.array(full), rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.parametrize("length", [1, 159, 160, 240, 256, 257])
+def test_short_reflect_log_mel_matches_full(length):
+    args = ModelConfig.from_dict(_tiny_config()).config.preprocessor
+    audio = mx.array(np.random.default_rng(0).normal(0, 0.1, length).astype(np.float32))
+    full = log_mel_spectrogram(audio, args)
+
+    chunked = mx.concatenate(
+        list(iter_log_mel_spectrogram(audio, args, chunk_frames=1)), axis=1
+    )
+    frontend = StreamingLogMelSpectrogram(args)
+    streamed = mx.concatenate([frontend.push(audio), frontend.flush()], axis=1)
+    final = StreamingLogMelSpectrogram(args).push(audio, final=True)
+
+    for actual in (chunked, streamed, final):
+        np.testing.assert_allclose(
+            np.array(actual), np.array(full), rtol=1e-3, atol=1e-3
+        )
+
+
 def test_log_mel_uses_nemo_reflect_padding():
     args = ModelConfig.from_dict(_tiny_config()).config.preprocessor
     audio = mx.array(np.linspace(-0.5, 0.75, args.n_fft * 2, dtype=np.float32))
