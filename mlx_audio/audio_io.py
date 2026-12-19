@@ -338,7 +338,7 @@ def _decode_miniaudio_resampled(
             normalized_chunks(),
             input_sample_rate,
             output_sample_rate,
-            input_num_frames,
+            input_num_frames or None,
             chunk_duration_seconds=_RESAMPLE_CHUNK_DURATION_SECONDS,
             max_output_frames=max_output_frames,
         )

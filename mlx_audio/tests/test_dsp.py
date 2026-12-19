@@ -403,7 +403,8 @@ def test_resample_noop_when_rates_equal():
 
 
 @pytest.mark.parametrize("orig", [24000, 44100, 48000])
-def test_chunked_resample_matches_whole_buffer(orig):
+@pytest.mark.parametrize("known_length", [True, False])
+def test_chunked_resample_matches_whole_buffer(orig, known_length):
     from mlx_audio.resample import resample_audio_chunks
     from mlx_audio.utils import resample_audio
 
@@ -426,7 +427,7 @@ def test_chunked_resample_matches_whole_buffer(orig):
         chunks(),
         orig,
         target,
-        len(audio),
+        len(audio) if known_length else None,
         chunk_duration_seconds=0.025,
     )
 
@@ -434,7 +435,8 @@ def test_chunked_resample_matches_whole_buffer(orig):
 
 
 @pytest.mark.parametrize("orig", [8000, 16000, 44100])
-def test_chunked_resample_stops_at_max_output_frames(orig):
+@pytest.mark.parametrize("known_length", [True, False])
+def test_chunked_resample_stops_at_max_output_frames(orig, known_length):
     from mlx_audio.resample import resample_audio_chunks
     from mlx_audio.utils import resample_audio
 
@@ -451,11 +453,18 @@ def test_chunked_resample_stops_at_max_output_frames(orig):
 
     expected = resample_audio(audio, orig, target, axis=0)[:target]
     actual = resample_audio_chunks(
-        chunks(), orig, target, len(audio), max_output_frames=target
+        chunks(),
+        orig,
+        target,
+        len(audio) if known_length else None,
+        max_output_frames=target,
     )
 
     np.testing.assert_array_equal(actual, expected)
-    assert consumed <= 20  # of 100 chunks
+    if orig == target:
+        assert consumed == 10
+    else:
+        assert consumed <= 20
 
 
 def test_integrated_loudness_validation_matches_previous_behavior():
