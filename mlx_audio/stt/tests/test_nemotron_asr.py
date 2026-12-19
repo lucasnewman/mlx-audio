@@ -276,9 +276,10 @@ def test_stream_generate_runs_and_is_clean():
 def test_stream_matches_offline():
     # Cache-aware streaming tracks the offline chunked_limited encoder closely at
     # the native chunk size, so the greedy decode must be identical.
+    mx.random.seed(0)
     model = _build_tiny()
     sr = model.preprocessor_config.sample_rate
-    audio = mx.array((np.random.randn(int(2.5 * sr)) * 0.1).astype(np.float32))
+    audio = mx.random.normal((int(2.5 * sr),), scale=0.1)
 
     offline = model.generate(audio, language="auto")
     streamed = list(model.stream_generate(audio, language="auto"))[-1]
@@ -321,22 +322,25 @@ def test_short_clip_decodes_in_one_encoder_pass(monkeypatch):
 
 
 def test_one_shot_decode_matches_stream_encode():
+    mx.random.seed(0)
     model = _build_tiny()
     sr = model.preprocessor_config.sample_rate
-    audio = mx.array((np.random.randn(int(7.3 * sr)) * 0.1).astype(np.float32))
+    audio = mx.random.normal((int(7.3 * sr),), scale=0.1)
     mel = log_mel_spectrogram(audio, model.preprocessor_config)
 
     encoded, lengths = model.encoder(mel, att_context_size=[56, 13])
     one_shot = model.apply_prompt(encoded[:, : int(lengths[0])], "auto")
     streamed = mx.concatenate(list(streaming.stream_encode(model, mel, "auto")), axis=1)
     assert one_shot.shape == streamed.shape
-    np.testing.assert_allclose(np.array(one_shot), np.array(streamed), atol=1e-5)
+    # Metal rounds differently for the full and chunked matrix shapes.
+    atol = 1e-3 if mx.default_device() == mx.gpu else 1e-5
+    np.testing.assert_allclose(np.array(one_shot), np.array(streamed), atol=atol)
 
     expected = list(model._decode_prompted_chunks([streamed]))[-1]
     actual = model.decode(mel, language="auto")
-    assert [t.id for s in actual.sentences for t in s.tokens] == [
-        t.id for s in expected.sentences for t in s.tokens
-    ]
+    expected_ids = [t.id for s in expected.sentences for t in s.tokens]
+    assert expected_ids
+    assert [t.id for s in actual.sentences for t in s.tokens] == expected_ids
 
 
 def test_long_clip_falls_back_to_stream_encode(monkeypatch):
