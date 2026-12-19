@@ -763,12 +763,11 @@ class ISTFTCache:
         output = output / norm_buffer[None, :]
 
         # Final trimming
-        if center:
-            start_cut = n_fft // 2
-            output = output[:, start_cut:]
-
-        if audio_length is not None:
-            output = output[:, :audio_length]
+        start = n_fft // 2 if center else 0
+        end = start + audio_length if audio_length is not None else ola_len - start
+        output = output[:, start:end]
+        if audio_length is not None and output.shape[1] < audio_length:
+            output = mx.pad(output, [(0, 0), (0, audio_length - output.shape[1])])
 
         return output
 
@@ -813,10 +812,14 @@ def compute_deltas_kaldi(
         raise ValueError(f"win_length should be >= 3, got {win_length}")
 
     original_shape = specgram.shape
+    if specgram.size == 0:
+        return mx.zeros(original_shape, dtype=specgram.dtype)
+
     specgram = specgram.reshape(-1, original_shape[-1])
     num_features = specgram.shape[0]
 
     n = (win_length - 1) // 2
+    kernel_size = 2 * n + 1
     denom = float(n * (n + 1) * (2 * n + 1)) / 3.0
 
     # Pad the specgram
@@ -832,7 +835,7 @@ def compute_deltas_kaldi(
     output = mx.zeros((num_features, time_steps), dtype=padded.dtype)
 
     for i in range(time_steps):
-        window = padded[:, i : i + win_length]
+        window = padded[:, i : i + kernel_size]
         weighted = window * kernel_weights
         output[:, i] = mx.sum(weighted, axis=1) / denom
 
