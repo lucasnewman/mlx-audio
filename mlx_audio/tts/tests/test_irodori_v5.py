@@ -24,6 +24,10 @@ from mlx_audio.tts.models.irodori_tts.duration_units import (
     bracket_code,
     build_duration_token_layout,
 )
+from mlx_audio.tts.models.irodori_tts.model import (
+    AttentionPooling,
+    CrossAttentionPooling,
+)
 from mlx_audio.tts.models.irodori_tts.sampling_v5 import (
     CfgGuidanceV5,
     _tag_coefficients,
@@ -366,6 +370,43 @@ def test_prepend_masked_mean_token_masks_the_summary_of_an_empty_row():
     )
     assert out[0, 0].tolist() == [0.0]
     assert out_mask.tolist() == [[False, False, False]]
+
+
+def test_attention_pooling_handles_fully_masked_rows():
+    pool = AttentionPooling(dim=8, heads=2, norm_eps=1e-6)
+    x = mx.arange(48, dtype=mx.float32).reshape(2, 3, 8)
+    mask = mx.array([[True, True, False], [False, False, False]])
+    original_x, original_mask = x.tolist(), mask.tolist()
+
+    out = pool(x, mask)
+
+    # Keep the batch shape fixed so TF32 kernel selection is unchanged.
+    # Alter only masked values in row zero and unmask the other row.
+    changed = mx.where(mask[..., None], x, x + 50)
+    other_mask = mx.array([[True, True, False], [True, True, True]])
+    assert mx.all(mx.isfinite(out))
+    assert mx.allclose(out[0], pool(changed, other_mask)[0])
+    assert mx.all(out[1] == 0)
+    assert x.tolist() == original_x
+    assert mask.tolist() == original_mask
+
+
+def test_cross_attention_pooling_handles_mixed_and_masked_rows():
+    pool = CrossAttentionPooling(
+        query_dim=8, context_dim=8, output_dim=8, heads=2, norm_eps=1e-6
+    )
+    query = mx.arange(16, dtype=mx.float32).reshape(2, 8)
+    context = mx.arange(48, dtype=mx.float32).reshape(2, 3, 8)
+    mask = mx.array([[True, True, False], [False, False, False]])
+
+    out = pool(query, context, mask)
+
+    changed = mx.where(mask[..., None], context, context + 50)
+    other_mask = mx.array([[True, True, False], [True, True, True]])
+    assert out.shape == (2, 8)
+    assert mx.all(mx.isfinite(out))
+    assert mx.allclose(out[0], pool(query, changed, other_mask)[0])
+    assert mx.all(out[1] == 0)
 
 
 def test_rotary_rotates_each_row_by_its_own_positions():

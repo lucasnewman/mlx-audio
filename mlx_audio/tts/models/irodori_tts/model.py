@@ -94,8 +94,6 @@ def _safe_attention_mask(
         return x, mask
     if x.shape[1] <= 0:
         raise ValueError("Cannot attention-pool an empty sequence.")
-    x = mx.copy(x)
-    mask = mx.copy(mask)
     x = mx.where(has_any[:, None, None], x, mx.zeros_like(x))
     # Set first position valid for batches with no valid positions
     fallback = ~has_any
@@ -738,7 +736,7 @@ class AttentionPooling(nn.Module):
         q = self.wq(self.q_norm(q)).reshape(bsz, 1, self.heads, self.head_dim)
         k = self.wk(self.k_norm(x)).reshape(bsz, seq_len, self.heads, self.head_dim)
         v = self.wv(x).reshape(bsz, seq_len, self.heads, self.head_dim)
-        attn_mask = _bool_to_additive_mask(mask)
+        attn_mask = _bool_to_additive_mask(mask[:, None, :])
         y = mx.fast.scaled_dot_product_attention(
             q=mx.transpose(q, (0, 2, 1, 3)),
             k=mx.transpose(k, (0, 2, 1, 3)),
@@ -796,7 +794,7 @@ class CrossAttentionPooling(nn.Module):
             bsz, seq_len, self.heads, self.head_dim
         )
         v = self.wv(context).reshape(bsz, seq_len, self.heads, self.head_dim)
-        attn_mask = _bool_to_additive_mask(context_mask)
+        attn_mask = _bool_to_additive_mask(context_mask[:, None, :])
         y = mx.fast.scaled_dot_product_attention(
             q=mx.transpose(q, (0, 2, 1, 3)),
             k=mx.transpose(k, (0, 2, 1, 3)),

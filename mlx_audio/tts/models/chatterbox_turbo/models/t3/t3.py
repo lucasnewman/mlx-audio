@@ -1,6 +1,6 @@
 # Copyright (c) 2025, Prince Canuma and contributors (https://github.com/Blaizzy/mlx-audio)
 
-from typing import Optional, Tuple
+from typing import Iterator, Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -84,6 +84,51 @@ class T3(nn.Module):
 
         return embeds, len_cond
 
+    def _generate_speech_tokens(
+        self,
+        t3_cond: T3Cond,
+        text_tokens: mx.array,
+        temperature: float,
+        top_k: int,
+        top_p: float,
+        repetition_penalty: float,
+        max_gen_len: int,
+    ) -> Iterator[mx.array]:
+        """Sample up to max_gen_len speech tokens, excluding EOS."""
+        if max_gen_len <= 0:
+            return
+
+        batch_size = text_tokens.shape[0]
+        embeds, _ = self.prepare_input_embeds(
+            t3_cond=t3_cond,
+            text_tokens=text_tokens,
+            speech_tokens=mx.full(
+                (batch_size, 1), self.hp.start_speech_token, dtype=mx.int32
+            ),
+        )
+        history = mx.zeros((batch_size, max_gen_len), dtype=mx.int32)
+        cache = None
+        # The prompt forward pass produces the first prediction.
+        for step in range(max_gen_len):
+            hidden_states, cache = self.tfmr(inputs_embeds=embeds, cache=cache)
+            speech_logits = self.speech_head(hidden_states[:, -1:, :])
+            token = self._sample_token(
+                speech_logits[:, -1, :],
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                generated_tokens=history[:, :step] if step else None,
+                repetition_penalty=repetition_penalty,
+            )
+            mx.eval(token)
+            if int(token[0, 0]) == self.hp.stop_speech_token:
+                break
+            yield token
+
+            if step + 1 < max_gen_len:
+                history[:, step] = token[:, 0]
+                embeds = self.speech_emb(token)
+
     def inference_turbo_stream(
         self,
         t3_cond: T3Cond,
@@ -112,101 +157,34 @@ class T3(nn.Module):
         Yields:
             Chunks of generated speech tokens
         """
-        # Ensure batch dimension
         if text_tokens.ndim == 1:
             text_tokens = text_tokens[None, :]
 
-        # Initial speech token
-        B = text_tokens.shape[0]
-        speech_start_token = (
-            mx.ones((B, 1), dtype=mx.int32) * self.hp.start_speech_token
+        tokens = self._generate_speech_tokens(
+            t3_cond,
+            text_tokens,
+            temperature,
+            top_k,
+            top_p,
+            repetition_penalty,
+            max_gen_len,
         )
-
-        # Prepare initial embeddings
-        embeds, _ = self.prepare_input_embeds(
-            t3_cond=t3_cond,
-            text_tokens=text_tokens,
-            speech_tokens=speech_start_token,
-        )
-
-        # Initial forward pass
-        hidden_states, cache = self.tfmr(inputs_embeds=embeds, cache=None)
-
-        # Get first speech prediction
-        speech_hidden = hidden_states[:, -1:, :]
-        speech_logits = self.speech_head(speech_hidden)
-
-        # Sample first token
-        next_speech_token = self._sample_token(
-            speech_logits[:, -1, :],
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            generated_tokens=None,
-            repetition_penalty=repetition_penalty,
-        )
-
-        # Pre-allocate buffer for generated tokens (in-place approach)
-        all_generated = mx.zeros((B, max_gen_len + 1), dtype=mx.int32)
-        all_generated[:, 0] = next_speech_token[:, 0]
-        num_generated = 1
-
-        chunk_tokens = [next_speech_token]
-        current_speech_token = next_speech_token
-
-        # Generation loop - match non-streaming version closely
-        for _ in range(max_gen_len):
-            # Get embedding for current token
-            current_speech_embed = self.speech_emb(current_speech_token)
-
-            # Forward pass with cache
-            hidden_states, cache = self.tfmr(
-                inputs_embeds=current_speech_embed,
-                cache=cache,
-            )
-
-            # Get logits
-            speech_logits = self.speech_head(hidden_states)
-
-            # Sample next token (use slice of pre-allocated buffer for repetition penalty)
-            next_speech_token = self._sample_token(
-                speech_logits[:, -1, :],
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                generated_tokens=all_generated[:, :num_generated],
-                repetition_penalty=repetition_penalty,
-            )
-
-            # In-place update of pre-allocated buffer
-            all_generated[:, num_generated] = next_speech_token[:, 0]
-            num_generated += 1
-
-            chunk_tokens.append(next_speech_token)
-            current_speech_token = next_speech_token
-
-            # Check for EOS - need to evaluate to check the value
-            mx.eval(next_speech_token)
-            if int(next_speech_token[0, 0]) == self.hp.stop_speech_token:
-                # Yield remaining tokens (excluding EOS)
-                if len(chunk_tokens) > 1:
-                    chunk = mx.concatenate(chunk_tokens[:-1], axis=1)
-                    mx.eval(chunk)
-                    yield chunk, True  # is_final=True
-                return
-
-            # Yield chunk if we've accumulated enough tokens
+        chunk_tokens = []
+        for token in tokens:
+            chunk_tokens.append(token)
             if len(chunk_tokens) >= chunk_size:
                 chunk = mx.concatenate(chunk_tokens, axis=1)
                 mx.eval(chunk)
-                yield chunk, False  # is_final=False
+                yield chunk, False
                 chunk_tokens = []
 
-        # Yield any remaining tokens
+        # An empty final chunk still flushes S3Gen's lookahead.
         if chunk_tokens:
             chunk = mx.concatenate(chunk_tokens, axis=1)
-            mx.eval(chunk)
-            yield chunk, True  # is_final=True
+        else:
+            chunk = mx.zeros((text_tokens.shape[0], 0), dtype=mx.int32)
+        mx.eval(chunk)
+        yield chunk, True
 
     def inference_turbo(
         self,
@@ -233,90 +211,24 @@ class T3(nn.Module):
         Returns:
             Generated speech tokens
         """
-        # Ensure batch dimension
         if text_tokens.ndim == 1:
             text_tokens = text_tokens[None, :]
 
-        # Initial speech token
-        B = text_tokens.shape[0]
-        speech_start_token = (
-            mx.ones((B, 1), dtype=mx.int32) * self.hp.start_speech_token
+        tokens = self._generate_speech_tokens(
+            t3_cond,
+            text_tokens,
+            temperature,
+            top_k,
+            top_p,
+            repetition_penalty,
+            max_gen_len,
         )
-
-        # Prepare initial embeddings
-        embeds, _ = self.prepare_input_embeds(
-            t3_cond=t3_cond,
-            text_tokens=text_tokens,
-            speech_tokens=speech_start_token,
+        generated = list(
+            tqdm(tokens, total=max_gen_len, desc="Generating speech tokens")
         )
-
-        # Initial forward pass
-        hidden_states, cache = self.tfmr(inputs_embeds=embeds, cache=None)
-
-        # Get first speech prediction
-        speech_hidden = hidden_states[:, -1:, :]
-        speech_logits = self.speech_head(speech_hidden)
-
-        # Sample first token
-        generated_speech_tokens = []
-        next_speech_token = self._sample_token(
-            speech_logits[:, -1, :],
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            generated_tokens=None,
-            repetition_penalty=repetition_penalty,
-        )
-        generated_speech_tokens.append(next_speech_token)
-        current_speech_token = next_speech_token
-
-        # Generation loop
-        for _ in tqdm(range(max_gen_len), desc="Generating speech tokens"):
-            # Get embedding for current token
-            current_speech_embed = self.speech_emb(current_speech_token)
-
-            # Forward pass with cache
-            hidden_states, cache = self.tfmr(
-                inputs_embeds=current_speech_embed,
-                cache=cache,
-            )
-
-            # Get logits
-            speech_logits = self.speech_head(hidden_states)
-
-            # Gather generated tokens for repetition penalty
-            all_generated = mx.concatenate(generated_speech_tokens, axis=1)
-
-            # Sample next token
-            next_speech_token = self._sample_token(
-                speech_logits[:, -1, :],
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                generated_tokens=all_generated,
-                repetition_penalty=repetition_penalty,
-            )
-
-            generated_speech_tokens.append(next_speech_token)
-            current_speech_token = next_speech_token
-
-            # Check for EOS
-            mx.eval(next_speech_token)
-            if int(next_speech_token[0, 0]) == self.hp.stop_speech_token:
-                break
-
-        # Concatenate all tokens
-        all_tokens = mx.concatenate(generated_speech_tokens, axis=1)
-
-        # Remove EOS token if present
-        if all_tokens.shape[1] > 0:
-            # Check last token
-            mx.eval(all_tokens)
-            last_token = int(all_tokens[0, -1])
-            if last_token == self.hp.stop_speech_token:
-                all_tokens = all_tokens[:, :-1]
-
-        return all_tokens
+        if not generated:
+            return mx.zeros((text_tokens.shape[0], 0), dtype=mx.int32)
+        return mx.concatenate(generated, axis=1)
 
     def _sample_token(
         self,

@@ -3747,7 +3747,9 @@ class TestQwen3TTSGenerateICL(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(len(results), 51)
+        self.assertEqual(len(results), 52)
+        self.assertTrue(results[-1].is_final_chunk)
+        self.assertEqual(results[-1].samples, 0)
         decoder_calls = model.speech_tokenizer.decoder.streaming_step.call_args_list
         # One reference-priming call precedes the 51 generated audio chunks.
         self.assertEqual(len(decoder_calls), 52)
