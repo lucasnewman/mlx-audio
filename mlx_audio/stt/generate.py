@@ -341,7 +341,13 @@ def _transcribe(
         if k in parameters or (accepts_kwargs and v is not None)
     }
 
-    if kwargs.get("stream", False):
+    stream = kwargs.get("stream", False)
+    if not stream and "generation_stream" in parameters:
+        kwargs.setdefault("generation_stream", generation_stream)
+    segments = model.generate(audio, **kwargs)
+
+    # Models accepting **kwargs may ignore stream and return a complete transcript.
+    if stream and not hasattr(segments, "text"):
         all_segments = []
         accumulated_text = ""
         pending_text = ""
@@ -349,7 +355,7 @@ def _transcribe(
         language = "en"
         prompt_tokens = 0
         generation_tokens = 0
-        for result in model.generate(audio, **kwargs):
+        for result in segments:
             # Accumulate text (handles both incremental and cumulative streaming)
             accumulated_text += result.text
             pending_text += result.text
@@ -405,10 +411,6 @@ def _transcribe(
                 generation_tokens / stream_duration if stream_duration > 0 else 0
             ),
         )
-    else:
-        if "generation_stream" in parameters:
-            kwargs.setdefault("generation_stream", generation_stream)
-        segments = model.generate(audio, **kwargs)
 
     if verbose:
         if hasattr(segments, "text"):
