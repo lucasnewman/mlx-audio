@@ -177,6 +177,49 @@ class TestSortformerModel(unittest.TestCase):
         self.assertGreater(state.fifo_len, 0)
         self.assertGreaterEqual(state.fifo_len, fifo1)
 
+    def test_stream_timestamps_follow_input_chunks(self):
+        model = _make_model(use_aosc=True)
+        model.update(tree_map(mx.zeros_like, model.parameters()))
+        chunks = [mx.zeros((n,)) for n in (80000, 1280, 1600)]
+        results = list(model.generate_stream(chunks, threshold=0.4, fifo_max=8))
+
+        self.assertEqual(len(results), 3)
+        self.assertEqual([r.segments[0].start for r in results], [0.0, 5.0, 5.08])
+        for result, end in zip(results, (5.0, 5.08, 5.18)):
+            self.assertAlmostEqual(result.segments[0].end, end)
+
+    def test_stream_file_clips_final_segment_to_audio(self):
+        model = _make_model(use_aosc=True)
+        model.update(tree_map(mx.zeros_like, model.parameters()))
+        results = list(
+            model.generate_stream(mx.zeros((17000,)), threshold=0.4, chunk_duration=0.4)
+        )
+        self.assertAlmostEqual(results[-1].segments[0].end, 17000 / 16000)
+
+    def test_file_chunks_at_minimum_duration(self):
+        model = _make_model(use_aosc=True)
+        model.update(tree_map(mx.zeros_like, model.parameters()))
+        results = list(
+            model.generate_stream(
+                mx.zeros((32000,)), threshold=0.4, chunk_duration=0.4, min_duration=0.4
+            )
+        )
+        self.assertEqual(len(results), 5)
+        for i, result in enumerate(results):
+            self.assertAlmostEqual(result.segments[0].start, i * 0.4)
+            self.assertAlmostEqual(result.segments[0].end, (i + 1) * 0.4)
+
+    def test_feed_min_duration_excludes_padding(self):
+        model = _make_model()
+        model.update(tree_map(mx.zeros_like, model.parameters()))
+        result, _ = model.feed(
+            mx.zeros((1600,)),
+            model.init_streaming_state(),
+            threshold=0.4,
+            min_duration=0.12,
+        )
+        self.assertEqual(result.segments, [])
+
     def test_context_gated_by_aosc(self):
         self.assertFalse(_make_model(use_aosc=False).config.modules_config.use_aosc)
         self.assertTrue(_make_model(use_aosc=True).config.modules_config.use_aosc)
