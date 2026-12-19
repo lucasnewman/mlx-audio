@@ -66,3 +66,8 @@ class FishModel(nn.Module):
         return path.startswith("language_model.") and not path.endswith(
             ("mlp.gate", "shared_expert_gate")
         )
+
+    @staticmethod
+    def model_load_quant_predicate(path, module):
+        # Restore quantized gates when the checkpoint supplies scales or overrides.
+        return path.startswith("language_model.")
