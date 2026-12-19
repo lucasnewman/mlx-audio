@@ -245,8 +245,9 @@ _decimal_number_re = re.compile(r"(\d+\.\d+)")
 _ordinal_re = re.compile(r"(\d+)(st|nd|rd|th)\b")
 _currency_re = re.compile(
     r"([$£€¥])((?:\d+(?:\.\d+)?|\.\d+))"
-    r"(?:(?:\s+(thousand|million|billion|trillion)\b)|(k|m|bn?)\b)?"
+    r"(?:(?:\s+|-)(thousand|million|billion|trillion)\b|(k|m|bn?)\b)?"
 )
+_word_after_scale_re = re.compile(r"(?:\s+|-)(\w+)")
 _number_re = re.compile(r"\d+")
 # A clock time, "3:30" or "15:05", with an optional "am", "p.m." and so on. Not
 # part of a longer time or ratio such as "1:30:45".
@@ -320,10 +321,16 @@ def _expand_currency(m):
         else:
             amount = _number_to_words(int(integer))
         expanded = f"{amount} {scale}"
-        tail = m.string[m.end() :]
-        unit_words = sorted({unit.split()[0], units.split()[0]}, key=len, reverse=True)
-        written_unit_re = rf"(?:-|\s+)(?:{'|'.join(map(re.escape, unit_words))})\b"
-        return expanded if re.match(written_unit_re, tail) else f"{expanded} {units}"
+        following = _word_after_scale_re.match(m.string, m.end())
+        if following:
+            word = following.group(1)
+            plural, _, qualifier = units.partition(" ")
+            if word in (unit.split()[0], plural):
+                return expanded
+            # In "£5m sterling" only "pounds" is missing.
+            if word == qualifier:
+                return f"{expanded} {plural}"
+        return f"{expanded} {units}"
     if len(fraction) > 2:
         amount = m.group(2) if integer else "0" + m.group(2)
         return re.sub(_decimal_number_re, _expand_decimal, amount) + " " + units

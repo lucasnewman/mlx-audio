@@ -7,6 +7,9 @@ class TestMeloTTSCurrencyNormalization(unittest.TestCase):
     def test_scaled_and_leading_decimal_amounts(self):
         cases = [
             ("It costs $1.5 million.", "it costs one point five million dollars."),
+            ("$1.5-million", "one point five million dollars"),
+            ("$.5-million", "zero point five million dollars"),
+            ("a $3-million-dollar home", "a three million-dollar home"),
             ("$2 billion", "two billion dollars"),
             ("$5M budget", "five million dollars budget"),
             ("$5K budget", "five thousand dollars budget"),
@@ -29,6 +32,9 @@ class TestMeloTTSCurrencyNormalization(unittest.TestCase):
             ("$.5", "fifty cents"),
             ("$.05", "five cents"),
             ("£2 billion", "two billion pounds sterling"),
+            ("£5m sterling", "five million pounds sterling"),
+            ("£2 billion sterling.", "two billion pounds sterling."),
+            ("£2 billion pounds sterling", "two billion pounds sterling"),
             ("€2 billion", "two billion euros"),
             ("¥2 billion", "two billion yen"),
             ("£.50", "fifty pence"),
@@ -45,6 +51,7 @@ class TestMeloTTSCurrencyNormalization(unittest.TestCase):
             ("$5", "five dollars"),
             ("$1", "one dollar"),
             ("$3.50", "three dollars fifty cents"),
+            ("$5-$10", "five dollars-ten dollars"),
             (
                 "$1,234.56",
                 "one thousand two hundred thirty four dollars fifty six cents",
