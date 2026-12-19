@@ -549,7 +549,7 @@ class TestDecodeChunkWithStubModel:
         decoder.inputs = inputs
         return decoder
 
-    def test_last_chunk_ignores_attention_at_the_end(self):
+    def test_last_chunk_emits_tokens_at_the_last_audio_frame(self):
         from unittest.mock import patch
 
         import mlx.core as mx
@@ -559,7 +559,7 @@ class TestDecodeChunkWithStubModel:
 
         with patch(
             "mlx_audio.stt.models.whisper.streaming.get_most_attended_frame",
-            return_value=50,
+            return_value=49,
         ):
             result = decoder.decode_chunk(mel, is_last=True)
 
@@ -697,7 +697,7 @@ class TestDecodeChunkWithStubModel:
         mel = mx.zeros((100, 80))
         with patch(
             "mlx_audio.stt.models.whisper.streaming.get_most_attended_frame",
-            side_effect=[10, 5, 1499],
+            side_effect=[10, 5, 149],
         ):
             first = decoder.decode_chunk(mel)
             empty = decoder.decode_chunk(mel)

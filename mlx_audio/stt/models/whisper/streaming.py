@@ -55,7 +55,10 @@ class StreamingResult:
 
 
 def get_most_attended_frame(
-    cross_qk: List[mx.array], alignment_heads: Union[mx.array, List[List[int]]]
+    cross_qk: List[mx.array],
+    alignment_heads: Union[mx.array, List[List[int]]],
+    *,
+    valid_frames: int | None = None,
 ) -> int:
     """Extract the most attended audio frame from cross-attention weights.
 
@@ -65,15 +68,20 @@ def get_most_attended_frame(
         cross_qk: List of cross-attention weights per layer.
                   Each element shape: [batch, n_heads, seq_len, audio_frames]
         alignment_heads: Array or list of [layer, head] pairs to use for alignment.
+        valid_frames: Limit the peak search to this many encoder frames.
 
     Returns:
         Frame index that receives highest average attention for the last token.
     """
+    if valid_frames == 0:
+        return 0
     if hasattr(alignment_heads, "tolist"):
         heads_list = alignment_heads.tolist()
     else:
         heads_list = alignment_heads
-    weights = mx.stack([cross_qk[layer][0, head, -1, :] for layer, head in heads_list])
+    weights = mx.stack(
+        [cross_qk[layer][0, head, -1, :valid_frames] for layer, head in heads_list]
+    )
 
     avg_attention = weights.mean(axis=0)
     most_attended = int(mx.argmax(avg_attention).item())
@@ -240,7 +248,11 @@ class StreamingDecoder:
 
         # Encode audio
         audio_features = self.model.encoder(mel_padded.astype(self.model.dtype))
-        content_frames = self._accumulated_mel.shape[0] // 2  # Encoder has stride 2
+        window_length = self._accumulated_mel.shape[0]
+        content_frames = window_length // 2  # Encoder has stride 2
+        # A peak in padding tells AlignAtt to wait. On the final chunk we
+        # must emit, so time tokens using only frames that overlap real audio.
+        valid_frames = (window_length + 1) // 2 if is_last else None
 
         n_text_ctx = self.model.dims.n_text_ctx
         excess = len(self._emitted_tokens) - (n_text_ctx // 2 - 1)
@@ -284,7 +296,7 @@ class StreamingDecoder:
                 continue
 
             most_attended = get_most_attended_frame(
-                cross_qk, self._alignment_heads_list
+                cross_qk, self._alignment_heads_list, valid_frames=valid_frames
             )
             frames.append(most_attended)
 
@@ -308,7 +320,6 @@ class StreamingDecoder:
 
         start = self._last_end_mel
         if new_frames:
-            window_length = self._accumulated_mel.shape[0]
             audio_end = self._mel_offset + window_length
             if not self._alignment_heads_list:
                 start = max(self._mel_offset, audio_end - mel.shape[0])
