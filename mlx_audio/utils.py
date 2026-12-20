@@ -518,9 +518,12 @@ def base_load_model(
     hook = getattr(model_class.Model, "post_load_hook", None)
     if hook is not None:
         hook_kwargs = {}
-        with suppress(KeyError, TypeError, ValueError):
-            param = inspect.signature(hook).parameters["lazy"]
-            if param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+        with suppress(TypeError, ValueError):
+            param = inspect.signature(hook).parameters.get("lazy")
+            if param is not None and param.kind in (
+                param.POSITIONAL_OR_KEYWORD,
+                param.KEYWORD_ONLY,
+            ):
                 hook_kwargs["lazy"] = lazy
         model = hook(model, model_path, **hook_kwargs)
 
