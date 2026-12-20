@@ -14,6 +14,7 @@ import json
 import keyword
 import logging
 import re
+from contextlib import suppress
 from pathlib import Path
 from typing import (
     List,
@@ -516,19 +517,12 @@ def base_load_model(
 
     hook = getattr(model_class.Model, "post_load_hook", None)
     if hook is not None:
-        # Only hooks that explicitly accept lazy should receive it. Preserve
-        # the two-argument call for legacy and opaque callables.
-        try:
-            param = inspect.signature(hook).parameters.get("lazy")
-        except (TypeError, ValueError):
-            param = None
-        if param is not None and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            model = hook(model, model_path, lazy=lazy)
-        else:
-            model = hook(model, model_path)
+        hook_kwargs = {}
+        with suppress(KeyError, TypeError, ValueError):
+            param = inspect.signature(hook).parameters["lazy"]
+            if param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+                hook_kwargs["lazy"] = lazy
+        model = hook(model, model_path, **hook_kwargs)
 
     if missing:
         _warn_unloaded_parameters(model, missing, source_model_path)
