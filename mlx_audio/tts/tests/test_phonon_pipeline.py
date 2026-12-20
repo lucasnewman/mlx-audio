@@ -515,13 +515,13 @@ def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
     assert kernels._warmup.get() is None
 
 
-@pytest.mark.parametrize("eager,budget", [(False, 10), (True, 0), (True, 10)])
-def test_decode_reuses_the_primed_thread(monkeypatch, eager, budget):
+@pytest.mark.parametrize("eager", [False, True])
+def test_decode_primes_first_packet_and_defers_groups(monkeypatch, eager):
     from mlx_audio.tts.models.pocket_tts import phonon
 
-    monkeypatch.setattr(phonon, "_LOCAL_PRIME_BUDGET", budget)
     pipeline = synthetic_pipeline(30, 70)
-    pipeline.warmup = lambda: None
+    compilers = []
+    pipeline.warmup = lambda: compilers.append(threading.get_ident())
     monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
     calls = []
 
@@ -542,11 +542,10 @@ def test_decode_reuses_the_primed_thread(monkeypatch, eager, budget):
         assert mx.random.state[0] is before
         worker = calls[0][1]
         loader = threading.get_ident()
+        # The decoder must never be blocked on speculative compilation at exit.
+        assert len(compilers) == 1 and compilers[0] not in (loader, worker)
         assert worker not in (loader, audio.submit(threading.get_ident).result())
-        assert calls[:2] == [(1, worker), (28, worker)]
-        passes = phonon._LOCAL_PASSES if budget else 1
-        expected = [(1, loader)] + [(28, loader)] * passes
-        assert calls[2:] == (expected if eager else [])
+        assert calls == ([(1, worker), (1, loader)] if eager else [(1, worker)])
         calls.clear()
         assert len(list(synthetic_stream(30, 70, pipeline))) == 30
         result = audio.submit(lambda: list(synthetic_stream(30, 70, pipeline)))
@@ -753,6 +752,35 @@ def test_reload_abandons_warmup_before_priming(monkeypatch):
         finally:
             release.set()
         assert future.result(timeout=10) is None
+        assert job.pipeline is None
+
+
+def test_shutdown_stops_warmup_between_shaders(monkeypatch):
+    from mlx_audio.tts.models.pocket_tts import phonon
+
+    stopping = threading.Event()
+    monkeypatch.setattr(
+        threading.main_thread(), "is_alive", lambda: not stopping.is_set()
+    )
+    monkeypatch.setattr(kernels, "compatible_keys", lambda count: True)
+    pipeline = synthetic_pipeline(30, 70)
+    monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
+    submitted = []
+
+    def warmup():
+        dispatch = kernels._warmup.get()
+        assert not threading.current_thread().daemon
+        dispatch("first", mx.zeros(1))
+        stopping.set()
+        dispatch("second", mx.zeros(1))
+
+    monkeypatch.setattr(mx, "async_eval", lambda outputs: submitted.append(outputs))
+    pipeline.warmup = warmup
+    pipeline.prime = lambda: pytest.fail("No priming during shutdown")
+    with pipeline.worker:
+        job = phonon.Warmup(None, 28)
+        assert job.future.result(timeout=10) is None
+        assert len(submitted) == 1
         assert job.pipeline is None
 
 

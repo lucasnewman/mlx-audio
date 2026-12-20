@@ -1191,7 +1191,7 @@ def test_phonon_warmup_switches_only_between_requests(
     mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
     config["model_type"] = "pocket_tts"
     (tmp_path / "config.json").write_text(json.dumps(config))
-    pipeline = SimpleNamespace(worker=ThreadPoolExecutor(max_workers=1))
+    pipeline = SimpleNamespace()
     job = Future()
     monkeypatch.setattr(Model, "_can_accelerate", lambda self: self.noise_clamp is None)
     monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
@@ -1205,11 +1205,11 @@ def test_phonon_warmup_switches_only_between_requests(
 
     monkeypatch.setattr(Model, "generate_audio_stream", packets)
     with (
-        patch.object(pipeline.worker, "submit", return_value=job) as submit,
+        patch.object(phonon.Warmup, "_start", return_value=job) as start,
         patch.object(phonon, "wait") as wait,
     ):
         loaded = load(tmp_path, lazy=lazy, strict=True)
-        assert submit.call_count == int(not lazy)
+        assert start.call_count == int(not lazy)
         interrupted = loaded.generate(
             "Hello world.", stream=True, streaming_interval=0.1
         )
@@ -1228,7 +1228,7 @@ def test_phonon_warmup_switches_only_between_requests(
         assert paths[-2:] == [pipeline, pipeline]
         list(loaded.generate("Hello world.", noise_clamp=1.0))
         assert paths[-2:] == [None, None]
-        submit.assert_called_once()
+        start.assert_called_once_with(pipeline)
         if lazy:
             wait.assert_not_called()
         else:

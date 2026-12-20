@@ -3,8 +3,7 @@
 import itertools
 import logging
 import threading
-import time
-from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from functools import partial
 from pathlib import Path
 
@@ -16,13 +15,8 @@ from . import kernels
 from .model import Codec, Flow, check_layout
 from .quantized import Packed
 
-# Allow cached Metal programs to become ready during eager model loading.
-# A shader cache miss can take seconds, so never wait for the full build.
-_WARMUP_BUDGET = 0.06
-# Bound optional eager work on slower devices. The first pass traces the
-# local decoder. Replays use only already compiled programs and scratch state.
-_LOCAL_PRIME_BUDGET = 0.040
-_LOCAL_PASSES = 5
+# Give cached shaders time to prepare, then let grouped MLX serve the request.
+_WARMUP_BUDGET = 0.025
 _YIELD_TIMEOUT = 0.15
 # Share a warmed trace across short and medium sentences. A prompt and
 # its generation allowance can exceed 256 positions even for 16 words.
@@ -113,7 +107,7 @@ class Warmup:
             # Materialize captured weights on their owning stream.
             pipeline = prepare(model, count)
             if pipeline is not None:
-                self.future = pipeline.worker.submit(self._run, pipeline)
+                self.future = self._start(pipeline)
                 if eager:
                     wait([self.future], timeout=_WARMUP_BUDGET)
                     # Only trace locally once the worker has built all shaders.
@@ -156,9 +150,25 @@ class Warmup:
     def resume(self):
         self._idle.set()
 
+    def _start(self, pipeline):
+        # Python joins executor workers before the main thread is marked
+        # stopped. A regular thread can observe that exit between shaders.
+        future = Future()
+
+        def run():
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                future.set_result(self._run(pipeline))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+        threading.Thread(target=run, name="phonon-warmup", daemon=False).start()
+        return future
+
     def _yield_to_request(self):
         self._idle.wait(timeout=_YIELD_TIMEOUT)
-        if self._cancelled.is_set():
+        if self._cancelled.is_set() or not threading.main_thread().is_alive():
             raise CancelledError
 
     def _run(self, pipeline):
@@ -185,10 +195,10 @@ class Warmup:
                 pipeline.warmup()
             finally:
                 kernels._warmup.reset(token)
-            # Trace only after all individual Metal programs are available.
-            # The dispatch hook must never evaluate a tracer inside mx.compile.
+            # MLX traces belong to the thread that will decode. Keep the
+            # shader dispatch hook outside mx.compile.
             self._yield_to_request()
-            pipeline.prime()
+            pipeline.worker.submit(pipeline.prime).result()
             return pipeline
         except CancelledError:
             return None
@@ -442,13 +452,12 @@ class Pipeline:
         mx.eval(self.codec.decode(pair, ctl, self.empty, initial=True))
 
     def prime(self, *, local=False):
-        """Prepare GPU programs for sampling and both decoder packet sizes."""
-        # The worker only needs one active step to trace both packet sizes.
-        # Use private arrays and a private random key on both threads.
-        stop = self.count + 1 if local else 1
+        """Prime first audio on this thread without running scratch decoder groups."""
+        # The full group can trace after the first packet, on the thread
+        # that actually uses it. Keep both warmup calls off the public RNG.
         args = (
             mx.zeros((self.width,)),
-            mx.array([0, 1, stop, 0, 4], mx.float32),
+            mx.array([0, 1, 1, 0, 4], mx.float32),
             self.bos,
             self.silence,
             [mx.zeros((_MIN_CAPACITY, 2 * self.width)) for _ in range(6)],
@@ -458,13 +467,11 @@ class Pipeline:
         )
         mx.eval(args)
         if not local:
-            mx.async_eval(self.first(*args))
-            mx.eval(self.block(*args))
+            mx.eval(self.first(*args))
             return
 
         # Prime tokenization and embedding lookup as well as the transformer
         # near the normal 50-token chunk size. No user text or voice is used.
-        deadline = time.monotonic() + _LOCAL_PRIME_BUDGET
         tokens = self.conditioner.prepare(" test" * 48)
         prompt = self.conditioner(tokens).astype(mx.float32)
         prefix = self._speaker[1] if self._speaker is not None else ()
@@ -484,14 +491,8 @@ class Pipeline:
             cache = fast_prompt(prompt, prefix)
         else:
             cache = self.prefill(prompt, max(_MIN_CAPACITY, length), prefix)
-        mx.async_eval(cache, self.first(*args))
+        mx.eval(cache, self.first(*args))
         stream = mx.new_stream(mx.gpu)
-        with mx.stream(stream):
-            for _ in range(_LOCAL_PASSES):
-                mx.eval(self.block(*args))
-                if time.monotonic() >= deadline:
-                    break
-        mx.synchronize()
         self._local.prompt = fast_prompt
         self._local.offset = offset
         self._local.stream = stream
