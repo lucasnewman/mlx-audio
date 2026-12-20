@@ -133,5 +133,7 @@ class ResidualVectorQuantize(nn.Module):
 
 def normalize(x, p=2.0, dim=1, eps=1e-12):
     """L2 normalization function"""
-    norm = mx.power(mx.sum(mx.power(mx.abs(x), p), axis=dim, keepdims=True), 1 / p)
-    return x / mx.maximum(norm, eps)
+    dtype = x.dtype if mx.issubdtype(x.dtype, mx.floating) else mx.float32
+    x_f32 = x.astype(mx.float32)
+    norm = mx.power(mx.sum(mx.power(mx.abs(x_f32), p), axis=dim, keepdims=True), 1 / p)
+    return (x_f32 / mx.maximum(norm, eps)).astype(dtype)

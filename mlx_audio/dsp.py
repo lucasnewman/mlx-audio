@@ -28,6 +28,7 @@ __all__ = [
     "get_mel_banks_kaldi",
     "compute_fbank_kaldi",
 ]
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Optional
 
@@ -399,6 +400,12 @@ def stft(
     center=True,
     pad_mode="reflect",
 ):
+    """Compute a (frames, frequencies) STFT for a mono vector, row, or column."""
+    if x.ndim == 2 and 1 in x.shape:
+        x = x.reshape(-1)
+    elif x.ndim != 1:
+        raise ValueError(f"Expected a mono waveform, got shape {x.shape}")
+
     if hop_length is None:
         hop_length = n_fft // 4
     if win_length is None:
@@ -420,6 +427,10 @@ def stft(
         if pad_mode == "constant":
             return mx.pad(x, [(padding, padding)])
         elif pad_mode == "reflect":
+            if x.shape[0] == 0:
+                raise ValueError("Cannot reflect an empty input")
+            if x.shape[0] <= padding:
+                return mx.pad(x, (padding, padding), mode="reflect")
             prefix = x[1 : padding + 1][::-1]
             suffix = x[-(padding + 1) : -1][::-1]
             return mx.concatenate([prefix, x, suffix])
@@ -428,6 +439,9 @@ def stft(
 
     if center:
         x = _pad(x, n_fft // 2, pad_mode)
+    else:
+        # A channel sliced from interleaved audio can be strided.
+        x = mx.contiguous(x)
 
     num_frames = 1 + (x.shape[0] - n_fft) // hop_length
     if num_frames <= 0:
@@ -626,22 +640,32 @@ class ISTFTCache:
     Automatically caches normalization buffers and position indices for maximum performance.
     """
 
-    def __init__(self):
-        self.norm_buffer_cache = {}
-        self.position_cache = {}
+    def __init__(self, max_size: int = 16):
+        if max_size < 0:
+            raise ValueError("max_size must be non-negative")
+        self.max_size = max_size
+        self.norm_buffer_cache = OrderedDict()
+        self.position_cache = OrderedDict()
+
+    def _store(self, cache: OrderedDict, key, value):
+        cache[key] = value
+        while len(cache) > self.max_size:
+            cache.popitem(last=False)
+        return value
 
     def get_positions(self, num_frames: int, frame_length: int, hop_length: int):
         """Get cached position indices or create new ones"""
         key = (num_frames, frame_length, hop_length)
 
-        if key not in self.position_cache:
-            positions = (
-                mx.arange(num_frames)[:, None] * hop_length
-                + mx.arange(frame_length)[None, :]
-            )
-            self.position_cache[key] = positions.reshape(-1)
+        if key in self.position_cache:
+            self.position_cache.move_to_end(key)
+            return self.position_cache[key]
 
-        return self.position_cache[key]
+        positions = (
+            mx.arange(num_frames)[:, None] * hop_length
+            + mx.arange(frame_length)[None, :]
+        )
+        return self._store(self.position_cache, key, positions.reshape(-1))
 
     def get_norm_buffer(
         self,
@@ -655,20 +679,21 @@ class ISTFTCache:
         window_hash = hash(tuple(window.tolist()))
         key = (n_fft, hop_length, win_length, window_hash, num_frames)
 
-        if key not in self.norm_buffer_cache:
-            frame_length = window.shape[0]
-            ola_len = (num_frames - 1) * hop_length + frame_length
-            positions_flat = self.get_positions(num_frames, frame_length, hop_length)
+        if key in self.norm_buffer_cache:
+            self.norm_buffer_cache.move_to_end(key)
+            return self.norm_buffer_cache[key]
 
-            window_squared = window**2
-            norm_buffer = mx.zeros(ola_len, dtype=mx.float32)
-            window_sq_tiled = mx.tile(window_squared, num_frames)
-            norm_buffer = norm_buffer.at[positions_flat].add(window_sq_tiled)
-            norm_buffer = mx.maximum(norm_buffer, 1e-10)
+        frame_length = window.shape[0]
+        ola_len = (num_frames - 1) * hop_length + frame_length
+        positions_flat = self.get_positions(num_frames, frame_length, hop_length)
 
-            self.norm_buffer_cache[key] = norm_buffer
+        window_squared = window**2
+        norm_buffer = mx.zeros(ola_len, dtype=mx.float32)
+        window_sq_tiled = mx.tile(window_squared, num_frames)
+        norm_buffer = norm_buffer.at[positions_flat].add(window_sq_tiled)
+        norm_buffer = mx.maximum(norm_buffer, 1e-10)
 
-        return self.norm_buffer_cache[key]
+        return self._store(self.norm_buffer_cache, key, norm_buffer)
 
     def istft(
         self,
@@ -841,15 +866,13 @@ def _get_strided_kaldi(
         m = 1 + (num_samples - window_size) // window_shift
     else:
         m = (num_samples + (window_shift // 2)) // window_shift
+        if m == 0:
+            return mx.zeros((0, 0))
         pad = window_size // 2 - window_shift // 2
-
-        if pad > 0:
-            pad_left = waveform[1 : pad + 1][::-1]
-            pad_right = waveform[-1 : -pad - 1 : -1] if pad > 1 else waveform[-1:0:-1]
-            waveform = mx.concatenate([pad_left, waveform, pad_right])
-        else:
-            pad_right = waveform[::-1]
-            waveform = mx.concatenate([waveform[-pad:], pad_right])
+        end = (m - 1) * window_shift + window_size - pad
+        idx = np.arange(-pad, end) % (2 * num_samples)
+        idx = np.where(idx < num_samples, idx, 2 * num_samples - 1 - idx)
+        waveform = waveform[mx.array(idx)]
 
     return mx.as_strided(waveform, shape=(m, window_size), strides=(window_shift, 1))
 
@@ -940,10 +963,8 @@ def compute_fbank_kaldi(
     if waveform.ndim == 2:
         waveform = waveform[0]
 
-    frame_length_ms = win_len / sample_rate * 1000
-    frame_shift_ms = win_inc / sample_rate * 1000
-    window_shift_samples = int(sample_rate * frame_shift_ms * 0.001)
-    window_size = int(sample_rate * frame_length_ms * 0.001)
+    window_shift_samples = int(win_inc)
+    window_size = int(win_len)
     padded_window_size = _next_power_of_2(window_size)
 
     # Get frames
@@ -965,9 +986,8 @@ def compute_fbank_kaldi(
 
     # Apply preemphasis
     if preemphasis != 0.0:
-        first_col = strided_input[:, 0:1]
-        other_cols = strided_input[:, 1:] - preemphasis * strided_input[:, :-1]
-        strided_input = mx.concatenate([first_col, other_cols], axis=1)
+        previous = mx.concatenate([strided_input[:, :1], strided_input[:, :-1]], axis=1)
+        strided_input = strided_input - preemphasis * previous
 
     # Apply window function
     if win_type == "hamming":
@@ -1002,6 +1022,6 @@ def compute_fbank_kaldi(
 
     # Apply mel filterbank and log
     mel_features = mx.matmul(spectrum, mel_energies.T)
-    mel_features = mx.log(mx.maximum(mel_features, 1e-8))
+    mel_features = mx.log(mx.maximum(mel_features, float(np.finfo(np.float32).eps)))
 
     return mel_features

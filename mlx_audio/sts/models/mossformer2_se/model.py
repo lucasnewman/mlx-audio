@@ -290,21 +290,14 @@ class MossFormer2SEModel(nn.Module):
                 output_segment = self._process_chunk(audio_segment, window, window_size)
                 mx.eval(output_segment)
 
-                if current_idx == 0:
-                    output_segments.append(output_segment[:-give_up_length])
-                    output_ranges.append(
-                        (current_idx, current_idx + window_size - give_up_length)
-                    )
-                else:
-                    output_segments.append(
-                        output_segment[give_up_length:-give_up_length]
-                    )
-                    output_ranges.append(
-                        (
-                            current_idx + give_up_length,
-                            current_idx + window_size - give_up_length,
-                        )
-                    )
+                start = 0 if current_idx == 0 else give_up_length
+                end = (
+                    window_size
+                    if current_idx + stride + window_size > t
+                    else window_size - give_up_length
+                )
+                output_segments.append(output_segment[start:end])
+                output_ranges.append((current_idx + start, current_idx + end))
 
                 current_idx += stride
 

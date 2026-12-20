@@ -123,6 +123,75 @@ class ChatterboxT3InferenceParityTest(unittest.TestCase):
         self.assertEqual(speech_tokens.shape, (2, 1))
         self.assertTrue(mx.all(speech_tokens == 6561).item())
 
+    @staticmethod
+    def _fake_t3(step_logits):
+        return SimpleNamespace(
+            hp=SimpleNamespace(start_speech_token=0, stop_speech_token=-1),
+            _prepare_inference_context=lambda **_: mx.zeros((1, 1, 1)),
+            tfmr=SimpleNamespace(model=lambda **_: mx.zeros((1, 1, 1))),
+            speech_head=lambda _: mx.array([[step_logits]]),
+            speech_emb=lambda _: mx.zeros((1, 1, 1)),
+            speech_pos_emb=SimpleNamespace(
+                get_fixed_embedding=lambda _: mx.zeros((1, 1, 1))
+            ),
+        )
+
+    def _sample(self, step_logits, max_new_tokens, **kwargs):
+        with patch(
+            "mlx_audio.tts.models.chatterbox.t3.t3.make_prompt_cache",
+            return_value=None,
+        ):
+            tokens = T3.inference(
+                self._fake_t3(step_logits),
+                t3_cond=None,
+                text_tokens=mx.array([1, 2]),
+                max_new_tokens=max_new_tokens,
+                repetition_penalty=1.0,
+                cfg_weight=0.0,
+                **kwargs,
+            )
+        return tokens[0, 1:].tolist()
+
+    def test_temperature_scales_logits_before_min_p_and_top_p(self):
+        for top_p, min_p in [(1.0, 0.05), (0.95, 0.0), (0.95, 0.05)]:
+            with self.subTest(top_p=top_p, min_p=min_p):
+                mx.random.seed(0)
+                tokens = self._sample(
+                    [0.0, -2.8],
+                    max_new_tokens=400,
+                    temperature=0.8,
+                    top_p=top_p,
+                    min_p=min_p,
+                )
+                self.assertEqual(len(tokens), 400)
+                self.assertEqual(tokens.count(1), 0)
+
+    def test_zero_temperature_is_greedy(self):
+        tokens = self._sample(
+            [0.0, 1.0, 0.5], max_new_tokens=5, temperature=0.0, top_p=0.95, min_p=0.05
+        )
+        self.assertEqual(tokens, [1] * 5)
+
+    def test_top_p_uses_probabilities_renormalized_after_min_p(self):
+        # Min-p drops the last token. The renormalized first probability is
+        # just above 0.95 in the first case and just below it in the second.
+        temperature = 1.2
+        for probs, expected in [
+            ([0.94, 0.048, 0.012], [True, False, False]),
+            ([0.92, 0.049, 0.031], [True, True, False]),
+        ]:
+            with (
+                self.subTest(probs=probs),
+                patch(
+                    "mlx_audio.lm.sample_utils.categorical_sampling",
+                    return_value=mx.array([0]),
+                ) as sample,
+            ):
+                logits = (temperature * np.log(probs)).tolist()
+                self._sample(logits, 1, temperature=temperature, top_p=0.95, min_p=0.05)
+                filtered = sample.call_args.args[0]
+                self.assertEqual(mx.isfinite(filtered).tolist(), [expected])
+
 
 if __name__ == "__main__":
     unittest.main()

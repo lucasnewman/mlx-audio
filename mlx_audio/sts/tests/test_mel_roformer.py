@@ -58,6 +58,25 @@ class TestMelRoFormerConfig:
             MelRoFormerConfig.custom(8)
 
 
+@pytest.mark.parametrize(
+    "length, hop_length, n_fft", [(5000, 441, 2048), (1000, 512, 1536)]
+)
+def test_istft_preserves_partial_hop(length, hop_length, n_fft):
+    import mlx.core as mx
+    import numpy as np
+
+    from mlx_audio.sts.models.mel_roformer.model import istft, stft
+
+    window = mx.array(np.hanning(n_fft + 1)[:-1].astype(np.float32))
+    audio = mx.random.uniform(0.1, 1.0, (1, 2, length), key=mx.random.key(0))
+    real, imag = stft(audio, n_fft, hop_length, window)
+    reconstructed = istft(real, imag, n_fft, hop_length, window, length)
+
+    assert reconstructed.shape == audio.shape
+    assert mx.all(reconstructed[..., -(length % hop_length) :] != 0).item()
+    assert mx.max(mx.abs(reconstructed - audio)).item() < 1e-4
+
+
 class TestMelRoFormerModel:
     def test_model_creation_kim_vocal_2(self):
         config = MelRoFormerConfig.kim_vocal_2()

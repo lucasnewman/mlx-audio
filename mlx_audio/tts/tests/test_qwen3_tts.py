@@ -1564,5 +1564,133 @@ class TestQwen3TTSCloneRefValidation(unittest.TestCase):
                     list(model.generate("Hello world", **kwargs))
 
 
+class _BatchTalker(_FakeTalker):
+    def __call__(self, input_embeds, cache=None, attention_mask=None):
+        batch_size = input_embeds.shape[0]
+        logits = mx.zeros((batch_size, 1, self.vocab_size), dtype=mx.float32)
+        hidden = mx.zeros((batch_size, 1, self.hidden_size), dtype=mx.float32)
+        return logits, hidden
+
+
+class TestQwen3TTSStreamFinalChunk(unittest.TestCase):
+    """A stream must end with a final chunk even when EOS lands on a chunk
+    boundary and the last audio already went out as a partial chunk."""
+
+    upsample = 4
+    streaming_interval = 0.4  # chunk size of 5 tokens
+
+    def _model(self, token_count):
+        model, decoder = _make_icl_streaming_model(ref_time=0)
+        eos = model.config.talker_config.codec_eos_token_id
+        model._sample_token = lambda *args, generated_tokens=None, **kwargs: mx.array(
+            [[eos if len(generated_tokens or []) >= token_count else 1]],
+            dtype=mx.int32,
+        )
+        return model, decoder
+
+    def _assert_stream(self, results, token_count):
+        self.assertTrue(all(r.is_streaming_chunk for r in results))
+        self.assertEqual([r.is_final_chunk for r in results].count(True), 1)
+        self.assertTrue(results[-1].is_final_chunk)
+        self.assertEqual(sum(r.token_count for r in results), token_count)
+        self.assertEqual(sum(r.samples for r in results), token_count * self.upsample)
+
+    def test_single_sequence_paths(self):
+        paths = {
+            "base": lambda model: model.generate(
+                "hello", stream=True, streaming_interval=self.streaming_interval
+            ),
+            "instruct": lambda model: model._generate_with_instruct(
+                text="hello",
+                speaker=None,
+                language="English",
+                instruct="warm voice",
+                temperature=0.9,
+                max_tokens=100,
+                top_k=50,
+                top_p=1.0,
+                repetition_penalty=1.05,
+                verbose=False,
+                stream=True,
+                streaming_interval=self.streaming_interval,
+            ),
+            "icl": lambda model: model._generate_icl(
+                text="hello",
+                ref_audio=mx.zeros((2400,), dtype=mx.float32),
+                ref_text="reference transcript",
+                stream=True,
+                max_tokens=100,
+                streaming_interval=self.streaming_interval,
+            ),
+        }
+        for name, run in paths.items():
+            for token_count in (0, 7, 10):
+                with self.subTest(path=name, token_count=token_count):
+                    model, _ = self._model(token_count)
+                    results = list(run(model))
+                    self._assert_stream(results, token_count)
+                    if token_count % 5 == 0:
+                        self.assertEqual(results[-1].samples, 0)
+                        self.assertEqual(results[-1].token_count, 0)
+
+    def test_batch_generate_ends_every_sequence(self):
+        hidden_size = 4
+        token_counts = [10, 7, 5, 0]
+        batch_size = len(token_counts)
+        model = _make_generation_test_model()
+        eos = model.config.talker_config.codec_eos_token_id
+        model.talker = _BatchTalker(hidden_size=hidden_size, vocab_size=1100)
+        model.speech_tokenizer = SimpleNamespace(
+            decoder=_FrameDecoder(self.upsample),
+            decode_upsample_rate=self.upsample,
+        )
+        model._prepare_batch_inputs = lambda *args, **kwargs: SimpleNamespace(
+            input_embeds=mx.zeros((batch_size, 1, hidden_size)),
+            trailing_text_hidden=mx.zeros((batch_size, 1, hidden_size)),
+            tts_pad_embed=mx.zeros((1, 1, hidden_size)),
+            attention_mask=mx.ones((batch_size, 1)),
+        )
+        model._next_batch_input_embeds = lambda *args, **kwargs: mx.zeros(
+            (batch_size, 1, hidden_size)
+        )
+        model._sample_token_batch = lambda *args, generated_tokens_per_seq, **kw: (
+            mx.array(
+                [
+                    [eos if len(tokens) >= count else 1]
+                    for tokens, count in zip(generated_tokens_per_seq, token_counts)
+                ],
+                dtype=mx.int32,
+            )
+        )
+
+        results = list(
+            model.batch_generate(
+                ["a", "b", "c", "d"],
+                stream=True,
+                max_tokens=100,
+                streaming_interval=self.streaming_interval,
+            )
+        )
+
+        for b, token_count in enumerate(token_counts):
+            with self.subTest(sequence=b):
+                seq = [r for r in results if r.sequence_idx == b]
+                self._assert_stream(seq, token_count)
+
+    def test_multi_segment_stream_marks_only_last_segment_final(self):
+        for token_count in (7, 10):
+            with self.subTest(token_count=token_count):
+                model, _ = self._model(token_count)
+                results = list(
+                    model.generate(
+                        "hello\nworld",
+                        stream=True,
+                        streaming_interval=self.streaming_interval,
+                    )
+                )
+                self._assert_stream(results, token_count * 2)
+                self.assertTrue(all(r.samples > 0 for r in results[:-1]))
+
+
 if __name__ == "__main__":
     unittest.main()

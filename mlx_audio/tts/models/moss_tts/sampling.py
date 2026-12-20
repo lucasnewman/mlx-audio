@@ -4,7 +4,6 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_audio.lm.sample_utils import apply_top_k as _apply_top_k_logprobs
-from mlx_audio.lm.sample_utils import apply_top_p as _apply_top_p_logprobs
 
 
 def _mask_logits_from_logprobs(logits: mx.array, logprobs: mx.array) -> mx.array:
@@ -23,10 +22,12 @@ def apply_top_k(logits: mx.array, top_k: int | None) -> mx.array:
 def apply_top_p(logits: mx.array, top_p: float | None) -> mx.array:
     if top_p is None or float(top_p) <= 0.0 or float(top_p) >= 1.0:
         return logits
-    logprobs = nn.log_softmax(logits, axis=-1)
-    return _mask_logits_from_logprobs(
-        logits, _apply_top_p_logprobs(logprobs, float(top_p))
-    )
+    order = mx.argsort(-logits, axis=-1)
+    sorted_logits = mx.take_along_axis(logits, order, axis=-1)
+    probs = mx.softmax(sorted_logits.astype(mx.float32), axis=-1)
+    keep = mx.cumsum(probs, axis=-1, inclusive=False) < float(top_p)
+    keep = mx.put_along_axis(mx.zeros_like(keep), order, keep, axis=-1)
+    return mx.where(keep, logits, -mx.inf)
 
 
 def apply_repetition_penalty_delay_pattern(
@@ -37,31 +38,20 @@ def apply_repetition_penalty_delay_pattern(
     if prev_tokens is None or float(penalty) == 1.0 or prev_tokens.size == 0:
         return logits
 
-    vocab_size = int(logits.shape[-1])
-    previous = prev_tokens.astype(mx.int32)
-    previous = mx.where(previous < 0, 0, previous)
-    previous = mx.where(previous >= vocab_size, 0, previous)
-
-    if logits.ndim == 2:
-        one_hot = mx.any(
-            mx.eye(vocab_size, dtype=mx.bool_)[previous.reshape(-1)], axis=0
-        )
-        penalized = mx.where(
-            logits > 0, logits / float(penalty), logits * float(penalty)
-        )
-        return mx.where(one_hot[None, :], penalized, logits)
-
-    if logits.ndim != 3:
+    if logits.ndim not in (2, 3):
         raise ValueError(f"Expected logits rank 2 or 3, got {logits.shape}")
 
-    heads = int(logits.shape[1])
-    one_hot_heads = []
-    for head_index in range(heads):
-        prev_h = previous[..., head_index].reshape(-1)
-        one_hot_heads.append(mx.any(mx.eye(vocab_size, dtype=mx.bool_)[prev_h], axis=0))
-    one_hot = mx.stack(one_hot_heads, axis=0)[None, :, :]
+    previous = prev_tokens
+    if logits.ndim == 3 and previous.ndim > 1:
+        previous = mx.swapaxes(previous, -1, -2)
+    vocab_size = logits.shape[-1]
+    sentinel = mx.array(vocab_size)
+    valid = (previous >= 0) & (previous < sentinel)
+    indices = mx.where(valid, previous, sentinel).astype(mx.int32)
+    seen = mx.zeros((*indices.shape[:-1], vocab_size + 1), dtype=mx.bool_)
+    seen = mx.put_along_axis(seen, indices, mx.array(True), axis=-1)[..., :-1]
     penalized = mx.where(logits > 0, logits / float(penalty), logits * float(penalty))
-    return mx.where(one_hot, penalized, logits)
+    return mx.where(seen, penalized, logits)
 
 
 def sample_token(

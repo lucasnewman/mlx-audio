@@ -154,7 +154,15 @@ def number_to_words(n: int):
         "eighty",
         "ninety",
     ]
-    thousands = ["", "thousand", "million", "billion", "trillion"]
+    thousands = [
+        "",
+        "thousand",
+        "million",
+        "billion",
+        "trillion",
+        "quadrillion",
+        "quintillion",
+    ]
 
     def convert_hundreds(num):
         if num == 0:
@@ -175,6 +183,8 @@ def number_to_words(n: int):
     def convert_number(num: int):
         if num == 0:
             return "zero"
+        if num >= 10**21:
+            return " ".join("zero" if d == "0" else ones[int(d)] for d in str(num))
 
         groups = []
         group_idx = 0

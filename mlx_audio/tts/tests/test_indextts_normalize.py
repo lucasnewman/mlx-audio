@@ -95,6 +95,37 @@ def test_dollar_amounts_preserve_following_commas(text, expected):
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        ("Value 1000000000000000.", "Value one quadrillion."),
+        (
+            "Value 999999999999999999999.",
+            "Value nine hundred ninety nine quintillion "
+            "nine hundred ninety nine quadrillion "
+            "nine hundred ninety nine trillion "
+            "nine hundred ninety nine billion "
+            "nine hundred ninety nine million "
+            "nine hundred ninety nine thousand "
+            "nine hundred ninety nine.",
+        ),
+        (
+            "Value 1000000000000000000000.",
+            "Value one zero zero zero zero zero zero zero zero zero zero "
+            "zero zero zero zero zero zero zero zero zero zero zero.",
+        ),
+        (
+            "I have 1000000000000000000000 coins and 7 apples.",
+            "I have one zero zero zero zero zero zero zero zero zero zero "
+            "zero zero zero zero zero zero zero zero zero zero zero coins "
+            "and seven apples.",
+        ),
+    ],
+)
+def test_large_integers_are_read_without_stopping_normalization(text, expected):
+    assert normalize(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
         ("The rate is 3.5 percent.", "The rate is three point five percent."),
         ("It weighs 0.25 kg.", "It weighs zero point two five kg."),
         ("The probability is .25.", "The probability is zero point two five."),

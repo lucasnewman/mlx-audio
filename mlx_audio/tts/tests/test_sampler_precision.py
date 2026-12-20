@@ -9,7 +9,10 @@ import pytest
 from mlx_audio.lm.sample_utils import apply_top_p, make_sampler
 from mlx_audio.tts.models.chatterbox.t3 import t3
 from mlx_audio.tts.models.dia.dia import _sample_next_token
+from mlx_audio.tts.models.higgs_audio_v3 import generation as higgs
 from mlx_audio.tts.models.indextts.indextts import Model as IndexTTS
+from mlx_audio.tts.models.moss_tts import sampling as moss
+from mlx_audio.tts.models.moss_tts_nano import sampling as nano
 from mlx_audio.tts.models.sesame.sesame import SesameModel
 from mlx_audio.tts.models.soprano import soprano
 
@@ -135,3 +138,43 @@ def test_indextts_reduced_precision_nucleus(logits):
         )
     )
     assert generated == [1]
+
+
+@pytest.mark.parametrize(
+    "filter_logits",
+    [moss.apply_top_p, nano.apply_top_p, higgs._apply_top_p],
+    ids=["moss_tts", "moss_tts_nano", "higgs_audio_v3"],
+)
+@pytest.mark.parametrize("top_p, min_logit", [(0.001, 32), (0.8, 31)])
+def test_reduced_precision_top_p(logits, filter_logits, top_p, min_logit):
+    filtered = filter_logits(logits, top_p=top_p)
+    assert filtered.dtype == logits.dtype
+    expected = mx.where(logits >= min_logit, logits, -mx.inf)
+    assert mx.array_equal(filtered, expected).item()
+
+
+@pytest.mark.parametrize(
+    "apply_penalty",
+    [moss.apply_repetition_penalty_delay_pattern, nano.apply_repetition_penalty],
+)
+def test_repetition_penalty_per_row(apply_penalty):
+    logits = mx.array([[4.0, -2.0, 6.0], [4.0, -2.0, 6.0]])
+    history = mx.array([[1, 1, -1, 3], [0, 2, 2, -1]])
+    original = logits.tolist()
+    batched = apply_penalty(logits, history, 2.0)
+    separate = mx.stack(
+        [apply_penalty(logits[i : i + 1], history[i], 2.0)[0] for i in range(2)]
+    )
+    assert logits.tolist() == original
+    assert batched.tolist() == [[4.0, -4.0, 6.0], [2.0, -2.0, 3.0]]
+    assert mx.array_equal(batched, separate).item()
+
+
+def test_moss_repetition_penalty_per_head():
+    logits = mx.full((2, 2, 3), 2.0)
+    history = mx.array([[[1, 2], [1, -1]], [[2, 0], [3, 0]]])
+    penalized = moss.apply_repetition_penalty_delay_pattern(logits, history, 2.0)
+    assert penalized.tolist() == [
+        [[2, 1, 2], [2, 2, 1]],
+        [[2, 2, 1], [1, 2, 2]],
+    ]

@@ -3,6 +3,7 @@
 import unittest
 
 import mlx.core as mx
+import numpy as np
 
 
 class TestMossFormer2SEConfig(unittest.TestCase):
@@ -383,6 +384,44 @@ class TestMetalKernelGates(unittest.TestCase):
             out = dw.depthwise_conv1d(x, weight, padding=padding, groups=channels)
 
         self.assertTrue(mx.allclose(out, expected))
+
+
+class TestSegmentedDecoding(unittest.TestCase):
+    """Window reassembly covers every sample when processing is identity."""
+
+    def setUp(self):
+        from unittest import mock
+
+        from mlx_audio.sts.models.mossformer2_se.config import MossFormer2SEConfig
+        from mlx_audio.sts.models.mossformer2_se.model import MossFormer2SEModel
+
+        with mock.patch.object(MossFormer2SEModel, "_enable_fast_layer_norm"):
+            self.model = MossFormer2SEModel(MossFormer2SEConfig(), model=object())
+        self.model._process_chunk = lambda audio, window, length: audio
+        self.sr = self.model.config.sample_rate
+
+    def signals(self, n):
+        ramp = (np.arange(n) % 2048 - 1024) / 1024.0
+        return {"constant": np.full(n, 0.5), "ramp": ramp}
+
+    def check(self, decode, lengths):
+        for n in lengths:
+            for name, x in self.signals(n).items():
+                with self.subTest(samples=n, signal=name):
+                    y = decode(x.reshape(1, -1))
+                    self.assertEqual(y.shape, (n,))
+                    self.assertEqual(np.max(np.abs(y - x)), 0.0)
+
+    def test_segmented_lengths(self):
+        sr = self.sr
+        lengths = [21 * sr, 22 * sr, 22 * sr - 1, 22 * sr + 1, 47 * sr // 2]
+        lengths += [25 * sr, 58 * sr]
+        self.check(self.model._decode_one_audio, lengths)
+
+    def test_chunked_lengths(self):
+        sr = self.sr
+        lengths = [3 * sr, 61 * sr, 61 * sr + sr // 4, 62 * sr, 121 * sr // 2]
+        self.check(self.model._decode_chunked, lengths)
 
 
 if __name__ == "__main__":

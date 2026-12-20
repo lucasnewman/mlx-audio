@@ -7,9 +7,12 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx import nn
 from mlx.utils import tree_flatten
 
 from mlx_audio import stt, vad
+from mlx_audio.convert import build_quant_predicate
+from mlx_audio.lm.convert import quantize_model
 from mlx_audio.registry import classify_model
 from mlx_audio.stt.models import fish_omni
 from mlx_audio.stt.models.fish_omni.encoder import AudioEncoder, log_mel
@@ -317,6 +320,37 @@ def test_thinker_draft_isolation_and_audio_history(thinker):
         answer.next_turn("answer")
 
 
+@pytest.mark.parametrize("gate_bits", [None, 4, 8])
+def test_thinker_gate_quantization_round_trip(thinker, tmp_path, gate_bits):
+    conversion_predicate = build_quant_predicate(thinker)
+
+    def predicate(path, module):
+        if gate_bits is not None and path.endswith(("mlp.gate", "shared_expert_gate")):
+            # Detect 4-bit gates by their scales and 8-bit gates by layer overrides.
+            if gate_bits == 4:
+                return True
+            return {"group_size": 64, "bits": gate_bits}
+        return conversion_predicate(path, module)
+
+    _, config = quantize_model(
+        thinker, tiny_config(), group_size=64, bits=4, quant_predicate=predicate
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    thinker.save_weights(str(tmp_path / "model.safetensors"))
+
+    restored = stt.load(tmp_path, strict=True)
+    for layer in restored.language_model.model.layers:
+        assert layer.mlp.switch_mlp.up_proj.bits == 4
+        for gate in (layer.mlp.gate, layer.mlp.shared_expert_gate):
+            if gate_bits is None:
+                assert isinstance(gate, nn.Linear)
+            else:
+                assert isinstance(gate, nn.QuantizedLinear)
+                assert gate.bits == gate_bits
+    ids = mx.array([[1, 3, 4]])
+    assert mx.array_equal(restored.language_model(ids), thinker.language_model(ids))
+
+
 @pytest.mark.parametrize("bits", [4, 8])
 def test_live_quantization_uses_thinker_policy(thinker, monkeypatch, bits):
     from types import SimpleNamespace
@@ -332,6 +366,9 @@ def test_live_quantization_uses_thinker_policy(thinker, monkeypatch, bits):
     speech = SimpleNamespace(model_type="fish_speech")
     model, _, _ = load_components("source", atd, speech, thinker_bits=bits)
     assert model.language_model.model.embed_tokens.bits == bits
+    for layer in model.language_model.model.layers:
+        assert isinstance(layer.mlp.gate, nn.Linear)
+        assert isinstance(layer.mlp.shared_expert_gate, nn.Linear)
     assert not hasattr(model.audio_encoder.conv2d1, "scales")
     assert (
         model.generate(

@@ -245,9 +245,11 @@ This only declares *your* input rate. The server resamples from that to whatever
 
 | Field | Default | Purpose |
 |-------|---------|---------|
-| `threshold` | `0.5` | Speech-probability threshold above which a VAD frame counts as speech |
-| `prefix_padding_ms` | `300` | Shifts the reported `audio_start_ms` earlier; does not gate transcription |
-| `silence_duration_ms` | `500` | Sub-threshold audio after speech before the turn is considered finished |
+| `threshold` | `0.5` | Minimum speech probability for a frame to count as speech, from 0 to 1 |
+| `prefix_padding_ms` | `300` | Audio retained before speech starts, in whole milliseconds from 0 to 60,000 |
+| `silence_duration_ms` | `500` | Silence required to end a turn, in whole milliseconds from 0 to 60,000 |
+
+The server accepts both endpoints of each range. An invalid `turn_detection` setting returns an `error` event and leaves the current session and turn unchanged.
 
 To use a different VAD model, launch the server with `--vad-model <id>` (or set `MLX_AUDIO_VAD_MODEL`). `semantic_vad` is not implemented yet — requesting it returns an `error` event.
 

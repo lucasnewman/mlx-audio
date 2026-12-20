@@ -129,10 +129,15 @@ def log_mel_spectrogram_frames(
 
     hop = args.hop_length
     n_fft = args.n_fft
+    total_samples = x.shape[-1]
+    if args.pad_mode == "reflect" and 0 < total_samples <= n_fft // 2:
+        # A single reflection cannot fill the window. The entire clip fits
+        # in half a window, so reuse the offline STFT and slice its frames.
+        return log_mel_spectrogram(x, args)[:, frame_start:frame_end]
+
     num_frames = frame_end - frame_start
     sample_start = frame_start * hop - n_fft // 2
     sample_end = (frame_end - 1) * hop - n_fft // 2 + n_fft
-    total_samples = x.shape[-1]
 
     raw_start = max(sample_start, 0)
     raw_end = min(sample_end, total_samples)
