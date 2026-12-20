@@ -52,6 +52,43 @@ class TestPreprocessorConfig(unittest.TestCase):
         self.assertEqual(config.hop_length, 160)
         self.assertEqual(config.win_length, 400)
 
+    def test_preprocessor_uses_symmetric_window(self):
+        """The reference preprocessor builds torch.hann_window(win_length,
+        periodic=False), unlike torch.stft's default periodic window."""
+        import mlx.core as mx
+
+        from mlx_audio.dsp import mel_filters
+        from mlx_audio.sts.models.lfm_audio.config import PreprocessorConfig
+        from mlx_audio.sts.models.lfm_audio.processor import AudioPreprocessor
+
+        config = PreprocessorConfig(
+            normalize="none", log=False, dither=0.0, preemph=0.0
+        )
+        rng = np.random.default_rng(0)
+        audio = rng.standard_normal(1600).astype(np.float32) * 0.1
+
+        actual = np.asarray(AudioPreprocessor(config)(mx.array(audio)))
+
+        n_fft, hop, win = config.n_fft, config.hop_length, config.win_length
+        pad = (n_fft - win) // 2
+        window = np.pad(np.hanning(win), (pad, n_fft - win - pad))
+        padded = np.pad(audio, n_fft // 2)
+        frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft)[::hop]
+        power = np.abs(np.fft.rfft(frames * window, axis=-1)) ** 2
+        filters = np.asarray(
+            mel_filters(
+                config.sample_rate,
+                n_fft,
+                config.features,
+                f_max=config.sample_rate // 2,
+                norm="slaney",
+                mel_scale="slaney",
+            )
+        )
+        expected = power @ filters.T
+
+        np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=1e-6)
+
 
 class TestConformerEncoderConfig(unittest.TestCase):
 
