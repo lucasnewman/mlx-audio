@@ -114,7 +114,20 @@ def test_complete_checkpoint_loads_quietly(load, caplog):
     assert unloaded_warnings(caplog) == []
 
 
-def test_parameters_filled_by_post_load_hook_count_as_loaded(load, caplog):
+@pytest.mark.parametrize("lazy", [False, True])
+def test_post_load_hook_receives_lazy_when_declared(load, lazy):
+    class HookedModel(TinyModel):
+        @classmethod
+        def post_load_hook(cls, model, path, *, lazy):
+            model.was_lazy = lazy
+            return model
+
+    model = load(full_checkpoint(), model_class=HookedModel, lazy=lazy)
+    assert model.was_lazy is lazy
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_parameters_filled_by_post_load_hook_count_as_loaded(load, caplog, lazy):
     class HookedModel(TinyModel):
         @staticmethod
         def post_load_hook(model, path):
@@ -125,7 +138,7 @@ def test_parameters_filled_by_post_load_hook_count_as_loaded(load, caplog):
     del weights["decoder.weight"], weights["decoder.bias"]
 
     with caplog.at_level(logging.WARNING, logger="mlx_audio.utils"):
-        load(weights, model_class=HookedModel)
+        load(weights, model_class=HookedModel, lazy=lazy)
 
     assert unloaded_warnings(caplog) == []
 

@@ -8,6 +8,7 @@ import dataclasses
 import glob
 import importlib
 import importlib.util
+import inspect
 import io
 import json
 import keyword
@@ -513,16 +514,24 @@ def base_load_model(
 
     model.eval()
 
-    # Call post-load hook if the model defines one
-    if hasattr(model_class.Model, "post_load_hook"):
-        model = model_class.Model.post_load_hook(model, model_path)
+    hook = getattr(model_class.Model, "post_load_hook", None)
+    if hook is not None:
+        # Only hooks that explicitly accept lazy should receive it. Preserve
+        # the two-argument call for legacy and opaque callables.
+        try:
+            param = inspect.signature(hook).parameters.get("lazy")
+        except (TypeError, ValueError):
+            param = None
+        if param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            model = hook(model, model_path, lazy=lazy)
+        else:
+            model = hook(model, model_path)
 
     if missing:
         _warn_unloaded_parameters(model, missing, source_model_path)
-
-    # Keep optional kernel preparation out of lazy loads and conversions.
-    if not lazy and hasattr(type(model), "_prepare_for_inference"):
-        model._prepare_for_inference()
 
     return model
 

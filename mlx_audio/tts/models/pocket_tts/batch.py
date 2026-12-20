@@ -268,7 +268,7 @@ def generate(
         yield from serial()
         return
     model._validate_sampling()
-    model._prepare_for_inference(eager=False)
+    model._ensure_phonon_warmup(eager=False)
     job = model._phonon_warmup
     if job is not None and job.pending:
         # A lazy loader starts paused. A batch needs the shared weights

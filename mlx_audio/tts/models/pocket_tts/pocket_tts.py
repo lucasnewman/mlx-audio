@@ -150,7 +150,13 @@ class Model(nn.Module):
             and mx.default_device() == mx.gpu
         )
 
-    def _prepare_for_inference(self, *, eager=True):
+    @staticmethod
+    def post_load_hook(model: Model, model_path: Path, *, lazy: bool = False) -> Model:
+        if not lazy:
+            model._ensure_phonon_warmup(eager=True)
+        return model
+
+    def _ensure_phonon_warmup(self, *, eager: bool) -> None:
         if self._phonon_warmup is None and self._can_accelerate():
             from .phonon import Warmup
 
@@ -503,8 +509,8 @@ class Model(nn.Module):
         warmup = None
         try:
             self._validate_sampling()
-            # Lazy loads and direct load_weights() have no eager loader hook.
-            self._prepare_for_inference(eager=False)
+            # Lazy loads and direct weight loads defer warmup to the first request.
+            self._ensure_phonon_warmup(eager=False)
             # Choose once per request, including all sentences and packets.
             pipeline = None
             if self._phonon_warmup is not None:
