@@ -328,6 +328,72 @@ def test_overrides_restore_when_prompt_loading_fails(config):
     assert (model.temp, model.lsd_decode_steps) == (0.7, 1)
 
 
+def test_interleaved_generators_keep_their_own_sampling_params(config, monkeypatch):
+    model = Model(config)
+    defaults = model._sampling_params()
+    monkeypatch.setattr(
+        model, "get_state_for_audio_prompt", lambda prompt: model.init_state()
+    )
+    seen = []
+
+    def record(*args):
+        seen.append(args[-5:-1])
+        return model.flow_lm.sample_block(*args)
+
+    model._compiled_block = record
+
+    def stream(**options):
+        return model.generate(
+            "Hello world.", stream=True, streaming_interval=0.1, **options
+        )
+
+    first = stream(
+        temperature=0.2, lsd_decode_steps=2, noise_clamp=1.5, eos_threshold=100
+    )
+    second = stream(temperature=0.9, eos_threshold=200)
+    try:
+        next(first)
+        assert model._sampling_params() == defaults
+        next(second)
+        first.close()
+        next(second)
+        assert seen == [(2, 0.2, 1.5, 100), (1, 0.9, None, 200), (1, 0.9, None, 200)]
+    finally:
+        first.close()
+        second.close()
+    assert model._sampling_params() == defaults
+    third = stream()
+    next(third)
+    third.close()
+    assert seen[-1] == (
+        defaults.lsd_decode_steps,
+        defaults.temperature,
+        defaults.noise_clamp,
+        defaults.eos_threshold,
+    )
+
+
+@pytest.mark.parametrize(
+    "interval,expected", [(0, [8, 8, 8, 0]), (0.75, [16, 8]), (2, [24])]
+)
+def test_chunk_buffer_keeps_frames_and_final_marker(
+    config, monkeypatch, interval, expected
+):
+    model = Model(config)
+    monkeypatch.setattr(model, "get_state_for_audio_prompt", lambda prompt: {})
+    frames = [mx.arange(start, start + 8) for start in range(0, 24, 8)]
+    monkeypatch.setattr(model, "generate_audio_stream", lambda **kwargs: iter(frames))
+    parts = list(model.generate("Hello", stream=True, streaming_interval=interval))
+    assert [part.samples for part in parts] == expected
+    assert [part.segment_idx for part in parts] == list(range(len(parts)))
+    assert [part.is_final_chunk for part in parts] == [False] * (len(parts) - 1) + [
+        True
+    ]
+    np.testing.assert_array_equal(
+        mx.concatenate([part.audio for part in parts]), np.arange(24)
+    )
+
+
 def test_native_weights_are_unchanged(config):
     model = Model(config)
     weights = dict(tree_flatten(model.parameters()))
@@ -1195,7 +1261,11 @@ def test_phonon_warmup_switches_only_between_requests(
         worker=ThreadPoolExecutor(max_workers=1),
         prime=lambda: None,
     )
-    monkeypatch.setattr(Model, "_can_accelerate", lambda self: self.noise_clamp is None)
+    monkeypatch.setattr(
+        Model,
+        "_can_accelerate",
+        lambda self, sampling=None: sampling is None or sampling.noise_clamp is None,
+    )
     monkeypatch.setattr(phonon, "_WARMUP_BUDGET", 0)
     monkeypatch.setattr(phonon.kernels, "compatible_keys", lambda count: True)
     monkeypatch.setattr(Model, "get_state_for_audio_prompt", lambda self, prompt: {})
@@ -1287,11 +1357,14 @@ def test_default_speaker_reuse_is_private_and_tracks_replacement(config, tmp_pat
     pipeline.prime_speaker(model)
     assert mx.random.state[0] is before
     with patch.object(model, "_load_audio_prompt", side_effect=AssertionError):
-        first = pipeline.speaker_state(model, path)
+        batch_speaker = model._prepare_speaker(path, pipeline, batched=True)
+        assert mx.random.state[0] is before
+        first = model._request_state(path, pipeline)
+        assert batch_speaker.prefix is first["_speaker_prefix"]
         np.testing.assert_array_equal(mx.random.state[0], expected_rng)
         # Growing a grouped request must not extend the next request.
         model.flow_lm.transformer(old, first["flow_cache"])
-        second = pipeline.speaker_state(model, path)
+        second = model._request_state(path, pipeline)
     assert first["flow_cache"][0].offset == 18
     assert second["flow_cache"][0].offset == 9
     for actual, ref in zip(second["flow_cache"], expected["flow_cache"]):
@@ -1301,10 +1374,10 @@ def test_default_speaker_reuse_is_private_and_tracks_replacement(config, tmp_pat
     another = tmp_path / "voice.safetensors"
     mx.save_safetensors(str(another), {"emb": old[:, :4]})
     speaker = pipeline._speaker
-    assert pipeline.speaker_state(model, another)["flow_cache"][0].offset == 4
+    assert model._request_state(another, pipeline)["flow_cache"][0].offset == 4
     assert pipeline._speaker is speaker
     another.replace(path)
-    assert pipeline.speaker_state(model, path)["flow_cache"][0].offset == 4
+    assert model._request_state(path, pipeline)["flow_cache"][0].offset == 4
     assert pipeline._speaker is not speaker
 
 
@@ -1398,14 +1471,17 @@ def test_batch_streaming_keeps_individual_tails_and_indices(
     from mlx_audio.tts.models.pocket_tts import batch
 
     model = Model(config)
-    monkeypatch.setattr(model, "_can_accelerate", lambda: True)
+    monkeypatch.setattr(model, "_can_accelerate", lambda sampling=None: True)
     monkeypatch.setattr(model, "_phonon_warmup", SimpleNamespace(wait=object))
-    monkeypatch.setattr(batch, "_speaker", lambda *args: (None, ()))
+    monkeypatch.setattr(
+        model, "_prepare_speaker", lambda *args, **kwargs: pocket_tts._Speaker(None)
+    )
     monkeypatch.setattr(
         pocket_tts, "split_into_best_sentences", lambda tok, text: text.split("|")
     )
 
-    def packets(model, pipeline, rows, temp):
+    def packets(model, pipeline, rows, sampling):
+        temp = [p.temperature for p in sampling]
         if isinstance(temperature, list):
             assert temp == temperature[-len(rows) :]
         else:

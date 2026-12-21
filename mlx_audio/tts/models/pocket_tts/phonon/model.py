@@ -5,8 +5,59 @@ import mlx.core as mx
 from . import kernels as k
 from .quantized import Packed
 
+# Shared by the configuration checks, weight validation and graph construction.
+_FLOW_LAYERS = 6
+_FLOW_DEPTH = 4
+_FLOW_DIM = 192
+_CODEC_LAYERS = 12
+_UPSAMPLE_RATIOS = (6, 5, 4)
 
-def check_layout(weights, width, ff_dim):
+
+def supported_layout(model) -> tuple[int, int] | None:
+    """Return the transformer width and feed-forward width for supported models."""
+    lm, mimi = model.config.flow_lm, model.config.mimi
+    voice = model.flow_lm.voice_name
+    transformer = lm.transformer
+    width = transformer.d_model
+    if (
+        lm.flow_type == "lsd"
+        and width == 256
+        and voice is not None
+        and len(voice.names) == 9
+    ):
+        ff_dim = 480
+    elif lm.flow_type == "drifting" and width in (256, 384) and voice is None:
+        ff_dim = 4 * width
+    else:
+        return None
+
+    if not (
+        model.flow_lm._conditioning_embedding is not None
+        and lm.ldim == 32
+        and lm.flow.dim == _FLOW_DIM
+        and lm.flow.depth == _FLOW_DEPTH
+        and transformer.hidden_scale * width == ff_dim
+        and transformer.gelu == "erf"
+        and transformer.num_heads * 64 == width
+        and transformer.num_layers == _FLOW_LAYERS
+        and transformer.max_period == 10000
+    ):
+        return None
+    if not (
+        mimi.transformer.num_heads == 2
+        and mimi.transformer.num_layers == _CODEC_LAYERS
+        and mimi.transformer.context == 250
+        and mimi.transformer.max_period == 10000
+        and mimi.gelu == "erf"
+        and mimi.sample_rate == 24000
+        and mimi.frame_rate == 12.5
+        and tuple(mimi.seanet.ratios) == _UPSAMPLE_RATIOS
+    ):
+        return None
+    return width, ff_dim
+
+
+def check_weights(weights, width, ff_dim):
     """Check all weights before preparing the specialized MLX kernels."""
 
     def check(key, *shape):
@@ -31,9 +82,9 @@ def check_layout(weights, width, ff_dim):
 
     for codec in (False, True):
         prefix, d, f, layers = (
-            ("mimi.decoder_transformer.transformer", 128, 384, 12)
+            ("mimi.decoder_transformer.transformer", 128, 384, _CODEC_LAYERS)
             if codec
-            else ("flow_lm.transformer", width, ff_dim, 6)
+            else ("flow_lm.transformer", width, ff_dim, _FLOW_LAYERS)
         )
         for i in range(layers):
             name = f"{prefix}.layers.{i}."
@@ -52,23 +103,24 @@ def check_layout(weights, width, ff_dim):
     linear("flow_lm.input_linear", width, 32)
     linear("flow_lm.out_eos", 1, width, bias=True)
     norm("flow_lm.out_norm", width)
+    dim = _FLOW_DIM
     f = "flow_lm.flow_net."
-    linear(f + "input_proj", 192, 32, bias=True)
-    linear(f + "cond_embed", 192, width, bias=True)
-    for i in range(4):
+    linear(f + "input_proj", dim, 32, bias=True)
+    linear(f + "cond_embed", dim, width, bias=True)
+    for i in range(_FLOW_DEPTH):
         b = f + f"res_blocks.{i}."
-        norm(b + "in_ln", 192)
-        linear(b + "adaLN_modulation.1", 576, 192, bias=True)
+        norm(b + "in_ln", dim)
+        linear(b + "adaLN_modulation.1", 3 * dim, dim, bias=True)
         for j in (0, 2):
-            linear(b + f"mlp.{j}", 192, 192, bias=True)
-    linear(f + "final_layer.adaLN_modulation.1", 384, 192, bias=True)
-    linear(f + "final_layer.linear", 32, 192, bias=True)
+            linear(b + f"mlp.{j}", dim, dim, bias=True)
+    linear(f + "final_layer.adaLN_modulation.1", 2 * dim, dim, bias=True)
+    linear(f + "final_layer.linear", 32, dim, bias=True)
     linear("mimi.quantizer.output_proj", 512, 1, 32)
     linear("mimi.upsample.convtr.convtr.convtr", 512, 32, 1)
     linear("mimi.decoder_transformer.input_proj", 128, 512)
     d = "mimi.decoder."
     linear(d + "init_conv1d.conv.conv", 256, 3, 128, bias=True)
-    for i, phase in enumerate((6, 5, 4)):
+    for i, phase in enumerate(_UPSAMPLE_RATIOS):
         n = 128 >> i
         block = d + f"layers.{i}."
         linear(block + "upsample.convtr.convtr", n, 2 * phase, 2 * n, bias=True)
@@ -138,7 +190,9 @@ class Flow:
         self.bos = w["flow_lm.bos_emb"]
         self.stats = mx.concatenate([w["flow_lm.emb_std"], w["flow_lm.emb_mean"]])
         self.input = linear("flow_lm.input_linear")
-        self.layers = [Layer(w, f"flow_lm.transformer.layers.{i}") for i in range(6)]
+        self.layers = [
+            Layer(w, f"flow_lm.transformer.layers.{i}") for i in range(_FLOW_LAYERS)
+        ]
         f = "flow_lm.flow_net."
         # Only the one-step LSD head conditions on the endpoints and adds
         # its prediction to the input noise. Drifting predicts the latent.
@@ -154,7 +208,7 @@ class Flow:
             norm=norm("flow_lm.out_norm"),
             activation=2,
         )
-        blocks = [f + f"res_blocks.{i}" for i in range(4)]
+        blocks = [f + f"res_blocks.{i}" for i in range(_FLOW_DEPTH)]
         mods = [b + ".adaLN_modulation.1" for b in blocks + [f + "final_layer"]]
         self.ada = k.join_linear(
             [w[m + ".weight"] for m in mods], [w[m + ".bias"] for m in mods]
@@ -168,7 +222,8 @@ class Flow:
             for b in blocks
         ]
         self.final = linear(
-            f + "final_layer.linear", norm=(mx.ones((192,)), mx.zeros((192,)))
+            f + "final_layer.linear",
+            norm=(mx.ones((_FLOW_DIM,)), mx.zeros((_FLOW_DIM,))),
         )
         mx.eval(self.stats)
 
@@ -182,9 +237,9 @@ class Flow:
         ada = self.ada(y, ctl)
         h = self.noise(noise, ctl, noise=True)
         for i, (first, last) in enumerate(self.blocks):
-            mid = first(h, ctl, mod=ada, offset=i * 576)
-            h = last(mid, ctl, skip=h, mod=ada, offset=i * 576 + 384)
-        delta = self.final(h, ctl, mod=ada, offset=4 * 576)
+            mid = first(h, ctl, mod=ada, offset=3 * i * _FLOW_DIM)
+            h = last(mid, ctl, skip=h, mod=ada, offset=(3 * i + 2) * _FLOW_DIM)
+        delta = self.final(h, ctl, mod=ada, offset=3 * _FLOW_DEPTH * _FLOW_DIM)
         raw, latent, ctl = k.emit(delta, noise, y, self.stats, ctl, direct=self.direct)
         return ctl, raw, latent, updated
 
@@ -204,7 +259,7 @@ class Codec:
         self.taps = mx.contiguous(mx.concatenate([taps[16:], taps[:16]], axis=2))
         self.layers = [
             Layer(w, f"mimi.decoder_transformer.transformer.layers.{i}", True)
-            for i in range(12)
+            for i in range(_CODEC_LAYERS)
         ]
 
         def conv(name):
@@ -214,7 +269,7 @@ class Codec:
         prefix = "mimi.decoder."
         self.initial = conv(prefix + "init_conv1d.conv.conv")
         self.stages = []
-        for i, phase in enumerate((6, 5, 4)):
+        for i, phase in enumerate(_UPSAMPLE_RATIOS):
             name = prefix + f"layers.{i}."
             key = name + "upsample.convtr.convtr"
             weight = w[key + ".weight"]
@@ -232,7 +287,7 @@ class Codec:
             )
         weight, bias = conv(prefix + "final_conv1d.conv.conv")
         self.final = mx.concatenate([weight.reshape(-1), bias])
-        self.empty = [mx.zeros((256, 256))] * 12 + [
+        self.empty = [mx.zeros((256, 256))] * _CODEC_LAYERS + [
             mx.zeros(shape)
             for shape in (
                 (2, 128),

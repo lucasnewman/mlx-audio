@@ -517,47 +517,55 @@ def matrix(x, w, skip=None, scale=None, bias=None, act=0, keep=False, history=No
         # Only transformer projections in Mimi are packed. The causal
         # convolutions continue to use their dense, overlapping tiles.
         assert not keep and history is None and bias is None and act in (0, 1)
-        n, k = w.shape
-        if (
-            x.ndim in (2, 3)
-            and x.dtype == mx.float32
-            and x.shape[-1] == k
-            and x.shape[-2] > 0
-            and x.shape[-2] % 16 == 0
-            and n % 16 == 0
-            and (scale is None or scale.shape == (n,))
-            and (skip is None or skip.shape == x.shape[:-1] + (n,))
-        ):
-            return call(
-                "packed_matrix",
-                PACKED_MATRIX,
-                (n // 16, x.shape[-2] // 16),
-                32,
-                dict(
-                    x=x,
-                    packed=w.decoder_buffer,
-                    mult=x if scale is None else scale,
-                    residual=x if skip is None else skip,
-                ),
-                dict(result=(x.shape[-2], n)),
-                batch=x.shape[:-2],
-                N=n,
-                K=k,
-                Bits=w.bits,
-                GroupSize=w.group_size,
-                Affine=w.mode == "affine",
-                Scaled=scale is not None,
-                Skip=skip is not None,
-                Act=act,
-            )
-        y = w.matmul(x)
-        if scale is not None:
-            y = y * scale
-        if act == 1:
-            y = nn.gelu(y)
-        if skip is not None:
-            y = y + skip
-        return [y]
+        return _packed_matrix(x, w, skip, scale, act)
+    return _dense_matrix(x, w, skip, scale, bias, act, keep, history)
+
+
+def _packed_matrix(x, w, skip, scale, act):
+    n, k = w.shape
+    if (
+        x.ndim in (2, 3)
+        and x.dtype == mx.float32
+        and x.shape[-1] == k
+        and x.shape[-2] > 0
+        and x.shape[-2] % 16 == 0
+        and n % 16 == 0
+        and (scale is None or scale.shape == (n,))
+        and (skip is None or skip.shape == x.shape[:-1] + (n,))
+    ):
+        return call(
+            "packed_matrix",
+            PACKED_MATRIX,
+            (n // 16, x.shape[-2] // 16),
+            32,
+            dict(
+                x=x,
+                packed=w.decoder_buffer,
+                mult=x if scale is None else scale,
+                residual=x if skip is None else skip,
+            ),
+            dict(result=(x.shape[-2], n)),
+            batch=x.shape[:-2],
+            N=n,
+            K=k,
+            Bits=w.bits,
+            GroupSize=w.group_size,
+            Affine=w.mode == "affine",
+            Scaled=scale is not None,
+            Skip=skip is not None,
+            Act=act,
+        )
+    y = w.matmul(x)
+    if scale is not None:
+        y = y * scale
+    if act == 1:
+        y = nn.gelu(y)
+    if skip is not None:
+        y = y + skip
+    return [y]
+
+
+def _dense_matrix(x, w, skip, scale, bias, act, keep, history):
     n, k = w.shape[-2:]
     phases = w.shape[0] if w.ndim == 3 else 1
     stride = x.shape[-1]

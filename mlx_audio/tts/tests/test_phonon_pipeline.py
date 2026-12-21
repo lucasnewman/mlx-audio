@@ -76,12 +76,61 @@ def test_step_matches_rotary_attention(pos, heads):
     np.testing.assert_allclose(y.reshape(heads, 64), expected, atol=5e-5)
 
 
+@pytest.mark.parametrize(
+    "flow_type,width,ff_dim",
+    [("lsd", 256, 480), ("drifting", 256, 1024), ("drifting", 384, 1536)],
+)
+def test_supported_layout_rejects_incompatible_flow_and_codec(flow_type, width, ff_dim):
+    from mlx_audio.tts.models.pocket_tts.phonon.model import supported_layout
+
+    flow = SimpleNamespace(
+        flow_type=flow_type,
+        ldim=32,
+        flow=SimpleNamespace(dim=192, depth=4),
+        transformer=SimpleNamespace(
+            d_model=width,
+            hidden_scale=ff_dim / width,
+            gelu="erf",
+            num_heads=width // 64,
+            num_layers=6,
+            max_period=10000,
+        ),
+    )
+    codec = SimpleNamespace(
+        transformer=SimpleNamespace(
+            num_heads=2, num_layers=12, context=250, max_period=10000
+        ),
+        gelu="erf",
+        sample_rate=24000,
+        frame_rate=12.5,
+        seanet=SimpleNamespace(ratios=[6, 5, 4]),
+    )
+    voice = SimpleNamespace(names=range(9)) if flow_type == "lsd" else None
+    model = SimpleNamespace(
+        config=SimpleNamespace(flow_lm=flow, mimi=codec),
+        flow_lm=SimpleNamespace(voice_name=voice, _conditioning_embedding=object()),
+    )
+    assert supported_layout(model) == (width, ff_dim)
+    for obj, attr, invalid in [
+        (flow.transformer, "hidden_scale", 3.0),
+        (flow.flow, "depth", 5),
+        (codec.transformer, "context", 128),
+        (codec.seanet, "ratios", [6, 4, 5]),
+        (model.flow_lm, "voice_name", SimpleNamespace(names=range(8))),
+    ]:
+        original = getattr(obj, attr)
+        setattr(obj, attr, invalid)
+        assert supported_layout(model) is None
+        setattr(obj, attr, original)
+
+
 def synthetic_pipeline(stop, limit):
     """Use split keys as packets so an incorrect lookahead is observable."""
     pipeline = object.__new__(Pipeline)
     pipeline._local = threading.local()
     pipeline._speaker = None
     pipeline._prompt_layers = None
+    pipeline.flow = SimpleNamespace(layers=range(6))
     pipeline.width = 256
     pipeline.count = 28
     pipeline.worker = ThreadPoolExecutor(max_workers=1)
@@ -119,9 +168,10 @@ def synthetic_stream(stop, limit, pipeline=None, *, local=False):
         conditioner=lambda x: x.tokens, _conditioning_embedding=mx.zeros(256)
     )
     mx.eval(lm._conditioning_embedding)
-    model = SimpleNamespace(flow_lm=lm, temp=0.8, eos_threshold=4.0)
+    model = SimpleNamespace(flow_lm=lm)
+    sampling = SimpleNamespace(temperature=0.8, eos_threshold=4.0)
     prepared = SimpleNamespace(tokens=mx.zeros((1, 1, 256)))
-    return pipeline.generate(model, mx.zeros(256), prepared, limit, 0)
+    return pipeline.generate(model, mx.zeros(256), prepared, limit, 0, sampling)
 
 
 @pytest.mark.parametrize("stop", [0, 1, 2, 28, 29, 30, 57, 58, 70, 100])

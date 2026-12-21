@@ -13,7 +13,7 @@ from mlx.utils import tree_flatten
 
 from ..pocket_tts import _MAX_PREFIX_FRAMES, _MAX_PROMPT_TOKENS
 from . import kernels
-from .model import Codec, Flow, check_layout
+from .model import Codec, Flow, check_weights, supported_layout
 from .quantized import Packed
 
 # Give cached shaders time to prepare, then let grouped MLX serve the request.
@@ -29,45 +29,15 @@ _TILE_FRAMES = 4
 
 def prepare(model, count):
     """Specialize only projections with a supported shape and packing."""
-    lm, mimi = model.config.flow_lm, model.config.mimi
-    voice = model.flow_lm.voice_name
-    width = lm.transformer.d_model
-    if lm.flow_type == "lsd":
-        if voice is None or len(voice.names) != 9 or width != 256:
-            return None
-        ff_dim = 480
-    elif lm.flow_type == "drifting":
-        if voice is not None or width not in (256, 384):
-            return None
-        ff_dim = 4 * width
-    else:
-        return None
-    if not (
-        model.flow_lm._conditioning_embedding is not None
-        and lm.ldim == 32
-        and lm.flow.dim == 192
-        and lm.flow.depth == 4
-        and lm.transformer.hidden_scale * width == ff_dim
-        and lm.transformer.gelu == "erf"
-        and lm.transformer.num_heads * 64 == width
-        and lm.transformer.num_layers == 6
-        and lm.transformer.max_period == 10000
-        and mimi.transformer.num_heads == 2
-        and mimi.transformer.num_layers == 12
-        and mimi.transformer.context == 250
-        and mimi.transformer.max_period == 10000
-        and mimi.gelu == "erf"
-        and mimi.sample_rate == 24000
-        and mimi.frame_rate == 12.5
-        and tuple(mimi.seanet.ratios) == (6, 5, 4)
-    ):
+    layout = supported_layout(model)
+    if layout is None:
         return None
     params = dict(tree_flatten(model.parameters()))
     try:
         for name, layer in model.named_modules():
             if isinstance(layer, nn.QuantizedLinear):
                 params[name + ".weight"] = Packed.from_layer(layer)
-        check_layout(params, width, ff_dim)
+        check_weights(params, *layout)
     except ValueError:
         return None
     # Keep BF16 transformer matrices compact for the wider drifting models.
@@ -81,7 +51,7 @@ def prepare(model, count):
             and not name.endswith((".scales", ".biases"))
         ):
             keep_bf16 = (
-                lm.flow_type == "drifting"
+                model.config.flow_lm.flow_type == "drifting"
                 and name.startswith("flow_lm.transformer.")
                 and value.ndim == 2
                 and value.dtype == mx.bfloat16
@@ -485,7 +455,7 @@ class Pipeline:
             mx.zeros((1, 32)),
             ctl,
             self.bos,
-            [mx.zeros((_MIN_CAPACITY, 2 * self.width)) for _ in range(6)],
+            [mx.zeros((_MIN_CAPACITY, 2 * self.width)) for _ in self.flow.layers],
         )
         # Warm both the rolling window and the empty-history attention tile.
         pair = [self.silence, latent]
@@ -501,7 +471,7 @@ class Pipeline:
             mx.array([0, 1, 1, 0, 4], mx.float32),
             self.bos,
             self.silence,
-            [mx.zeros((_MIN_CAPACITY, 2 * self.width)) for _ in range(6)],
+            [mx.zeros((_MIN_CAPACITY, 2 * self.width)) for _ in self.flow.layers],
             self.empty,
             mx.random.key(0),
             mx.array(1.0),
@@ -538,8 +508,10 @@ class Pipeline:
         self._local.offset = offset
         self._local.stream = stream
 
-    def _default_prefix(self, model):
-        path = self._default_voice
+    def default_prefix(self, model, path):
+        # Only the checkpoint's own sidecar may be retained by the pipeline.
+        if path != self._default_voice:
+            return None
         stat = path.stat()
         key = (
             stat.st_dev,
@@ -567,24 +539,11 @@ class Pipeline:
         # A missing or malformed optional sidecar must not break other voices.
         if self._default_voice is not None and self._default_voice.is_file():
             try:
-                self._default_prefix(model)
+                self.default_prefix(model, self._default_voice)
             except Exception:
                 logging.getLogger(__name__).debug(
                     "Unable to prepare the default voice", exc_info=True
                 )
-
-    def speaker_state(self, model, path):
-        # Only the checkpoint's own sidecar may be retained by the pipeline.
-        prefix = self._default_prefix(model) if path == self._default_voice else None
-        if prefix is None:
-            return model.get_state_for_audio_prompt(path)
-        state = model.init_state()
-        # A grouped sentence can grow its own cache without changing the
-        # speaker state. Match the regular prefill's public RNG draw.
-        for cache, pair in zip(state["flow_cache"], prefix):
-            cache.state = pair
-        mx.random.normal((1, model.flow_lm.ldim))
-        return state
 
     def _decode(self, *args):
         batch = self.block(*args)
@@ -608,7 +567,7 @@ class Pipeline:
 
         return finish
 
-    def _start(self, model, voice, prepared, limit, tail, key, prefix):
+    def _start(self, model, voice, prepared, limit, tail, sampling, key, prefix):
         lm = model.flow_lm
         prompt = lm.conditioner(prepared).astype(mx.float32)
         n = prompt.shape[1] + (prefix[0][0].shape[2] if prefix else 0)
@@ -617,7 +576,7 @@ class Pipeline:
         # past it by count-1. Both arrays use the same capacity bucket.
         required = limit + max(n, self.count - 1)
         capacity = _capacity(required)
-        ctl = mx.array([0, n, limit, tail, model.eos_threshold], mx.float32)
+        ctl = mx.array([0, n, limit, tail, sampling.eos_threshold], mx.float32)
         fast_prompt = getattr(self._local, "prompt", None)
         # Short prompts use a different attention implementation. Keep them,
         # larger caches and other speaker lengths on the exact-shape path.
@@ -634,7 +593,7 @@ class Pipeline:
         cache = [layer.squeeze(0) for layer in cache]
         # Start GPU prefill while the caller builds the first decoder graph.
         mx.async_eval(cache)
-        std = mx.array(model.temp**0.5, mx.float32)
+        std = mx.array(sampling.temperature**0.5, mx.float32)
         batch = self.first(
             cond,
             ctl,
@@ -648,12 +607,12 @@ class Pipeline:
         mx.eval(batch, cond, std)
         return batch, cond, std
 
-    def generate(self, model, voice, prepared, limit, tail, prefix=()):
+    def generate(self, model, voice, prepared, limit, tail, sampling, prefix=()):
         # Keep public RNG draws on the caller, including the text prefill draw.
         mx.random.normal((1, 32))
         rng = mx.random.state
         stream = getattr(self._local, "stream", None)
-        inputs = (model, voice, prepared, limit, tail, rng[0], prefix)
+        inputs = (model, voice, prepared, limit, tail, sampling, rng[0], prefix)
         if stream is None:
             # Resolve caller-owned lazy values before handing them off.
             mx.eval(prefix if voice is None else voice, prepared.tokens, rng[0])

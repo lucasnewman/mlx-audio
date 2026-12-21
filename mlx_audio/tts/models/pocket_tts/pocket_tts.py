@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import time
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Optional, Union
@@ -31,6 +32,58 @@ _BLOCK_FRAMES = 28
 _MAX_PREFIX_FRAMES = 1024
 _MAX_PROMPT_TOKENS = 256
 _MAX_GENERATION_FRAMES = 1024
+
+
+@dataclass(frozen=True)
+class _SamplingParams:
+    temperature: float
+    lsd_decode_steps: int
+    noise_clamp: float | None
+    eos_threshold: float
+
+    def __post_init__(self):
+        if not isinstance(self.lsd_decode_steps, int) or self.lsd_decode_steps <= 0:
+            raise ValueError("lsd_decode_steps must be a positive integer.")
+        if not math.isfinite(self.temperature) or self.temperature < 0:
+            raise ValueError("temperature must be finite and >= 0.")
+        if self.noise_clamp is not None and (
+            not math.isfinite(self.noise_clamp) or self.noise_clamp < 0
+        ):
+            raise ValueError("noise_clamp must be finite and >= 0.")
+
+
+class _AudioChunkBuffer:
+    """Collect whole frames and always allow a final, possibly empty, chunk."""
+
+    def __init__(self, sample_rate: int, interval: float | None = None):
+        self.target = None if interval is None else max(1, int(sample_rate * interval))
+        self.frames = []
+        self.samples = 0
+
+    def push(self, frame: mx.array) -> mx.array | None:
+        if not isinstance(frame, mx.array):
+            frame = mx.array(frame)
+        self.frames.append(frame)
+        self.samples += frame.size
+        if self.target is not None and self.samples >= self.target:
+            return self.flush()
+        return None
+
+    def flush(self) -> mx.array:
+        frames, self.frames = self.frames, []
+        self.samples = 0
+        if not frames:
+            return mx.zeros((0,), dtype=mx.float32)
+        return mx.concatenate(frames) if len(frames) > 1 else frames[0]
+
+
+class _Speaker(NamedTuple):
+    embedding: mx.array | None
+    prefix: tuple = ()
+
+    @property
+    def supported(self):
+        return not self.prefix or self.prefix[0][0].shape[2] <= _MAX_PREFIX_FRAMES
 
 
 class _Sentence(NamedTuple):
@@ -98,7 +151,7 @@ class Model(nn.Module):
         # Private buffers are excluded from parameters(), which the loader evals.
         # Materialize this on its owning stream before an audio worker uses it.
         mx.eval(self._empty_conditioning)
-        self._validate_sampling()
+        self._sampling_params()
         self._compiled_block = None
         self._phonon_warmup = None
 
@@ -146,24 +199,32 @@ class Model(nn.Module):
             self.mimi.encoder_cache = []
         return weights
 
-    def _validate_sampling(self):
-        if not isinstance(self.lsd_decode_steps, int) or self.lsd_decode_steps <= 0:
-            raise ValueError("lsd_decode_steps must be a positive integer.")
-        if not math.isfinite(self.temp) or self.temp < 0:
-            raise ValueError("temperature must be finite and >= 0.")
-        if self.noise_clamp is not None and (
-            not math.isfinite(self.noise_clamp) or self.noise_clamp < 0
-        ):
-            raise ValueError("noise_clamp must be finite and >= 0.")
+    def _sampling_params(
+        self,
+        temperature=None,
+        *,
+        lsd_decode_steps=None,
+        noise_clamp=None,
+        eos_threshold=None,
+        **_,
+    ) -> _SamplingParams:
+        # Keep overrides local even when generators are interleaved or closed early.
+        return _SamplingParams(
+            self.temp if temperature is None else temperature,
+            self.lsd_decode_steps if lsd_decode_steps is None else lsd_decode_steps,
+            self.noise_clamp if noise_clamp is None else noise_clamp,
+            self.eos_threshold if eos_threshold is None else eos_threshold,
+        )
 
-    def _can_accelerate(self):
+    def _can_accelerate(self, sampling: _SamplingParams | None = None):
+        sampling = sampling or self._sampling_params()
         return (
             (
                 self.flow_lm.voice_name is not None
                 or self.flow_lm.flow_type == "drifting"
             )
-            and self.lsd_decode_steps == 1
-            and self.noise_clamp is None
+            and sampling.lsd_decode_steps == 1
+            and sampling.noise_clamp is None
             and mx.metal.is_available()
             and mx.default_device() == mx.gpu
         )
@@ -248,14 +309,15 @@ class Model(nn.Module):
             # Advance the sampling RNG once per prefill without evaluating a latent.
             mx.random.normal((1, self.flow_lm.ldim))
             return None
+        sampling = model_state.get("_sampling") or self._sampling_params()
         output_embeddings, is_eos = self.flow_lm(
             sequence=backbone_input_latents,
             text_embeddings=text_embeddings,
             cache=model_state["flow_cache"],
-            lsd_decode_steps=self.lsd_decode_steps,
-            temp=self.temp,
-            noise_clamp=self.noise_clamp,
-            eos_threshold=self.eos_threshold,
+            lsd_decode_steps=sampling.lsd_decode_steps,
+            temp=sampling.temperature,
+            noise_clamp=sampling.noise_clamp,
+            eos_threshold=sampling.eos_threshold,
             voice_embedding=model_state.get("voice_embedding"),
         )
         return output_embeddings[:, None, :], is_eos
@@ -331,20 +393,14 @@ class Model(nn.Module):
         text_to_generate: str,
         frames_after_eos: int | None = None,
     ) -> mx.array:
-        if model_state is None:
-            model_state = self.get_state_for_audio_prompt(
-                self._resolve_audio_prompt(None, None, False)
-            )
-        chunks = []
+        buffer = _AudioChunkBuffer(self.sample_rate)
         for chunk in self.generate_audio_stream(
             model_state=model_state,
             text_to_generate=text_to_generate,
             frames_after_eos=frames_after_eos,
         ):
-            chunks.append(chunk)
-        if not chunks:
-            return mx.zeros((0,), dtype=mx.float32)
-        return mx.concatenate(chunks, axis=0)
+            buffer.push(chunk)
+        return buffer.flush()
 
     def generate_audio_stream(
         self,
@@ -400,6 +456,7 @@ class Model(nn.Module):
     def _decode_sentence(
         self, model_state: dict[str, Any], sentence: _Sentence
     ) -> Iterable[mx.array]:
+        sampling = model_state.get("_sampling") or self._sampling_params()
         tokens, max_gen_len, frames_after_eos = sentence
         pipeline = model_state.get("_pipeline")
         if pipeline is not None and sentence.supported:
@@ -409,6 +466,7 @@ class Model(nn.Module):
                 TokenizedText(tokens),
                 max_gen_len,
                 frames_after_eos,
+                sampling,
                 model_state.get("_speaker_prefix", ()),
             )
             return
@@ -451,10 +509,10 @@ class Model(nn.Module):
                 mx.array([offset + start], mx.int32),
                 model_state.get("voice_embedding"),
                 mx.random.state[0],
-                self.lsd_decode_steps,
-                self.temp,
-                self.noise_clamp,
-                self.eos_threshold,
+                sampling.lsd_decode_steps,
+                sampling.temperature,
+                sampling.noise_clamp,
+                sampling.eos_threshold,
                 count,
             )
             prev = latents[:, -1:]
@@ -484,29 +542,39 @@ class Model(nn.Module):
                 yield frame
             start += count
 
+    def _prepare_speaker(self, prompt, pipeline, *, batched: bool) -> _Speaker:
+        if self.flow_lm.voice_name is not None and pipeline.voices is not None:
+            index = self.flow_lm.voice_name.index_for_voice(prompt)
+            return _Speaker(pipeline.voices[index])
+        if isinstance(prompt, Path):
+            prefix = pipeline.default_prefix(self, prompt)
+            if prefix is not None:
+                # Single requests match the ordinary speaker prefill draw.
+                # Batches reuse this prefix without consuming per-row noise.
+                if not batched:
+                    mx.random.normal((1, self.flow_lm.ldim))
+                return _Speaker(None, prefix)
+        state = self.get_state_for_audio_prompt(prompt)
+        prefix = ()
+        if self._get_flow_cache_num_frames(state):
+            prefix = tuple(cache.state for cache in state["flow_cache"])
+        return _Speaker(state.get("voice_embedding"), prefix)
+
     def _request_state(self, prompt, pipeline):
         if pipeline is None:
             return self.get_state_for_audio_prompt(prompt)
-        if self.flow_lm.voice_name is not None and pipeline.voices is not None:
-            index = self.flow_lm.voice_name.index_for_voice(prompt)
-            model_state = {
-                "flow_cache": self.flow_lm.make_cache(),
-                "voice_embedding": pipeline.voices[index],
-            }
-        elif isinstance(prompt, Path):
-            model_state = pipeline.speaker_state(self, prompt)
-        else:
-            model_state = self.get_state_for_audio_prompt(prompt)
-        # Only accelerate fresh request states. Speaker keys and values
-        # stay in this state and are shared read-only across sentences.
-        frames = self._get_flow_cache_num_frames(model_state)
-        if frames <= _MAX_PREFIX_FRAMES:
-            model_state["_pipeline"] = pipeline
-            if frames:
-                model_state["_speaker_prefix"] = tuple(
-                    cache.state for cache in model_state["flow_cache"]
-                )
-        return model_state
+        speaker = self._prepare_speaker(prompt, pipeline, batched=False)
+        # A grouped sentence can grow its own cache without mutating the prefix.
+        state = {"flow_cache": self.flow_lm.make_cache()}
+        if speaker.embedding is not None:
+            state["voice_embedding"] = speaker.embedding
+        for cache, pair in zip(state["flow_cache"], speaker.prefix):
+            cache.state = pair
+        if speaker.supported:
+            state["_pipeline"] = pipeline
+            if speaker.prefix:
+                state["_speaker_prefix"] = speaker.prefix
+        return state
 
     def generate(
         self,
@@ -522,27 +590,11 @@ class Model(nn.Module):
     ) -> Iterable[GenerationResult]:
         token_count = len(text.split())
 
-        prev_temp = self.temp
-        prev_lsd = self.lsd_decode_steps
-        prev_noise = self.noise_clamp
-        prev_eos = self.eos_threshold
-        if temperature is not None:
-            self.temp = temperature
-        lsd_decode_steps = kwargs.get("lsd_decode_steps")
-        if lsd_decode_steps is not None:
-            self.lsd_decode_steps = lsd_decode_steps
-        noise_clamp = kwargs.get("noise_clamp")
-        if noise_clamp is not None:
-            self.noise_clamp = noise_clamp
-        eos_threshold = kwargs.get("eos_threshold")
-        if eos_threshold is not None:
-            self.eos_threshold = eos_threshold
-
+        sampling = self._sampling_params(temperature, **kwargs)
         warmup = None
         try:
-            self._validate_sampling()
             # Choose once for all sentences, even if warmup finishes mid-stream.
-            eligible = self._can_accelerate()
+            eligible = self._can_accelerate(sampling)
             job = self._ensure_phonon_warmup() if eligible else self._phonon_warmup
             pipeline = None
             if job is not None and job.pending:
@@ -552,6 +604,7 @@ class Model(nn.Module):
                 pipeline = job.pipeline
             prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
             model_state = self._request_state(prompt, pipeline)
+            model_state["_sampling"] = sampling
             if warmup is not None:
                 model_state["_defer_compile"] = True
             if not stream:
@@ -570,11 +623,7 @@ class Model(nn.Module):
                 )
                 return
 
-            interval_samples = int(streaming_interval * self.sample_rate)
-            if interval_samples <= 0:
-                interval_samples = 1
-            buffer = []
-            buffered_samples = 0
+            buffer = _AudioChunkBuffer(self.sample_rate, streaming_interval)
             segment_idx = 0
             start_time = time.perf_counter()
             for chunk in self.generate_audio_stream(
@@ -582,13 +631,9 @@ class Model(nn.Module):
                 text_to_generate=text,
                 frames_after_eos=frames_after_eos,
             ):
-                if not isinstance(chunk, mx.array):
-                    chunk = mx.array(chunk)
-                buffer.append(chunk)
-                buffered_samples += int(chunk.shape[0])
-                if buffered_samples < interval_samples:
+                audio = buffer.push(chunk)
+                if audio is None:
                     continue
-                audio = mx.concatenate(buffer, axis=0) if len(buffer) > 1 else buffer[0]
                 yield _build_generation_result(
                     audio=audio,
                     sample_rate=self.sample_rate,
@@ -598,17 +643,10 @@ class Model(nn.Module):
                     is_streaming_chunk=True,
                 )
                 segment_idx += 1
-                buffer = []
-                buffered_samples = 0
                 start_time = time.perf_counter()
 
-            if buffer:
-                audio = mx.concatenate(buffer, axis=0) if len(buffer) > 1 else buffer[0]
-            else:
-                # The last audio already went out as a partial chunk.
-                audio = mx.zeros((0,), dtype=mx.float32)
             yield _build_generation_result(
-                audio=audio,
+                audio=buffer.flush(),
                 sample_rate=self.sample_rate,
                 start_time=start_time,
                 segment_idx=segment_idx,
@@ -619,10 +657,6 @@ class Model(nn.Module):
         finally:
             if warmup is not None:
                 warmup.resume()
-            self.temp = prev_temp
-            self.lsd_decode_steps = prev_lsd
-            self.noise_clamp = prev_noise
-            self.eos_threshold = prev_eos
 
     def batch_generate(
         self,
