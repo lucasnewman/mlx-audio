@@ -34,10 +34,38 @@ from .tokenizer import LANGUAGES, TO_LANGUAGE_CODE
 
 _DECODING_OPTION_NAMES = frozenset(field.name for field in fields(DecodingOptions))
 _FALLBACK_PROCESSOR_REPOS = {
-    51864: "openai/whisper-tiny.en",
-    51865: "openai/whisper-tiny",
-    51866: "openai/whisper-large-v3",
+    51864: ("openai/whisper-tiny.en",),
+    51865: ("openai/whisper-tiny",),
+    51866: ("openai/whisper-large-v3", "openai/whisper-large-v3-turbo"),
 }
+
+
+def _load_processor(model_path: Path, n_vocab: int):
+    from transformers import WhisperProcessor
+
+    repos = _FALLBACK_PROCESSOR_REPOS.get(n_vocab)
+
+    def load(source, **kwargs):
+        processor = WhisperProcessor.from_pretrained(source, **kwargs)
+        # A partial cache can load without error but contain only the end token.
+        if repos and (size := len(processor.tokenizer)) != n_vocab:
+            raise ValueError(
+                f"Whisper tokenizer from {source} has {size} tokens, expected {n_vocab}"
+            )
+        return processor
+
+    try:
+        return load(str(model_path))
+    except Exception:
+        if not repos:
+            raise
+
+    for repo in repos:
+        try:
+            return load(repo, local_files_only=True)
+        except (OSError, ValueError):
+            continue
+    return load(repos[0])
 
 
 def _filter_decode_options(decode_options):
@@ -805,15 +833,7 @@ class Model(nn.Module):
             The model with processor initialized
         """
         try:
-            from transformers import WhisperProcessor
-
-            try:
-                model._processor = WhisperProcessor.from_pretrained(str(model_path))
-            except Exception:
-                repo = _FALLBACK_PROCESSOR_REPOS.get(model.dims.n_vocab)
-                if repo is None:
-                    raise
-                model._processor = WhisperProcessor.from_pretrained(repo)
+            model._processor = _load_processor(model_path, model.dims.n_vocab)
         except Exception as e:
             model._processor = None
             warnings.warn(f"Could not load WhisperProcessor: {e}.")

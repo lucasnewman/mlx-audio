@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import ANY, MagicMock, PropertyMock, patch
+from unittest.mock import ANY, MagicMock, PropertyMock, call, patch
 
 import mlx.core as mx
 import numpy as np
@@ -137,7 +137,7 @@ class TestWhisperModel(unittest.TestCase):
 
         self.assertEqual(
             [c.args[0] for c in load_processor.call_args_list],
-            ["dummy_path", "openai/whisper-tiny"],
+            ["dummy_path", "openai/whisper-tiny", "openai/whisper-tiny"],
         )
         self.assertIsNone(model_instance._processor)
 
@@ -150,6 +150,22 @@ class TestWhisperModel(unittest.TestCase):
         self.assertGreaterEqual(mock_open.call_count, 1)
         mock_mx_load.assert_called_once_with("dummy_path/weights.safetensors")
 
+    def test_post_load_hook_prefers_checkpoint_processor(self):
+        with tempfile.TemporaryDirectory() as model_path:
+            for n_vocab in (51866, 52000):
+                model = SimpleNamespace(dims=SimpleNamespace(n_vocab=n_vocab))
+                processor = SimpleNamespace(tokenizer=range(51866))
+                with (
+                    self.subTest(n_vocab=n_vocab),
+                    patch(
+                        "transformers.WhisperProcessor.from_pretrained",
+                        return_value=processor,
+                    ) as load_processor,
+                ):
+                    self.Model.post_load_hook(model, Path(model_path))
+                    load_processor.assert_called_once_with(model_path)
+                    self.assertIs(model._processor, processor)
+
     def test_post_load_hook_falls_back_to_canonical_processor(self):
         cases = {
             51864: "openai/whisper-tiny.en",
@@ -160,7 +176,7 @@ class TestWhisperModel(unittest.TestCase):
             for n_vocab, repo in cases.items():
                 with self.subTest(n_vocab=n_vocab):
                     model = SimpleNamespace(dims=SimpleNamespace(n_vocab=n_vocab))
-                    processor = MagicMock()
+                    processor = SimpleNamespace(tokenizer=range(n_vocab))
                     with patch(
                         "transformers.WhisperProcessor.from_pretrained",
                         side_effect=[OSError("missing"), processor],
@@ -171,11 +187,61 @@ class TestWhisperModel(unittest.TestCase):
                         [c.args[0] for c in load_processor.call_args_list],
                         [model_path, repo],
                     )
+                    self.assertTrue(
+                        load_processor.call_args_list[1].kwargs["local_files_only"]
+                    )
                     self.assertIs(model._processor, processor)
+
+    def test_post_load_hook_uses_cached_turbo_before_downloading(self):
+        canonical = "openai/whisper-large-v3"
+        turbo = "openai/whisper-large-v3-turbo"
+        # Transformers can return a one-token tokenizer for a config-only cache.
+        partial = SimpleNamespace(tokenizer={"<|endoftext|>": 0})
+        for cached, misses in (
+            (True, [OSError("missing"), ValueError("incomplete cache")]),
+            (False, [OSError("missing"), ValueError("incomplete cache"), OSError()]),
+            (True, [OSError("missing"), partial]),
+            (False, [partial, partial, partial]),
+        ):
+            model = SimpleNamespace(dims=SimpleNamespace(n_vocab=51866))
+            processor = SimpleNamespace(tokenizer=range(51866))
+            with (
+                self.subTest(cached=cached, misses=misses),
+                tempfile.TemporaryDirectory() as model_path,
+                patch(
+                    "transformers.WhisperProcessor.from_pretrained",
+                    side_effect=[*misses, processor],
+                ) as load_processor,
+            ):
+                self.Model.post_load_hook(model, Path(model_path))
+                expected = [
+                    call(model_path),
+                    call(canonical, local_files_only=True),
+                    call(turbo, local_files_only=True),
+                ]
+                if not cached:
+                    expected.append(call(canonical))
+                self.assertEqual(load_processor.call_args_list, expected)
+                self.assertIs(model._processor, processor)
+
+    def test_post_load_hook_rejects_wrong_final_processor_vocabulary(self):
+        model = SimpleNamespace(dims=SimpleNamespace(n_vocab=51865))
+        wrong = SimpleNamespace(tokenizer=range(51864))
+        with (
+            tempfile.TemporaryDirectory() as model_path,
+            patch(
+                "transformers.WhisperProcessor.from_pretrained",
+                side_effect=[OSError("missing"), OSError("not cached"), wrong],
+            ) as load_processor,
+            pytest.warns(UserWarning, match="51864.*51865"),
+        ):
+            self.Model.post_load_hook(model, Path(model_path))
+        self.assertEqual(load_processor.call_args, call("openai/whisper-tiny"))
+        self.assertIsNone(model._processor)
 
     def test_post_load_hook_keeps_none_when_no_processor_available(self):
         with tempfile.TemporaryDirectory() as model_path:
-            for n_vocab, calls in ((51865, 2), (52000, 1)):
+            for n_vocab, calls in ((51865, 3), (51866, 4), (52000, 1)):
                 with self.subTest(n_vocab=n_vocab):
                     model = SimpleNamespace(dims=SimpleNamespace(n_vocab=n_vocab))
                     with (
