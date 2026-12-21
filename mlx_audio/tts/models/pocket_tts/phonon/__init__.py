@@ -3,7 +3,7 @@
 import itertools
 import logging
 import threading
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
@@ -11,6 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
+from ..pocket_tts import _MAX_PREFIX_FRAMES, _MAX_PROMPT_TOKENS
 from . import kernels
 from .model import Codec, Flow, check_layout
 from .quantized import Packed
@@ -23,6 +24,7 @@ _YIELD_TIMEOUT = 0.15
 _MIN_CAPACITY = 512
 _SHORT_PROMPT_SIZE = 32
 _PROMPT_SIZE = 64
+_TILE_FRAMES = 4
 
 
 def prepare(model, count):
@@ -100,48 +102,55 @@ class Warmup:
     def __init__(self, model, count, *, eager=True):
         self._idle = threading.Event()
         self._cancelled = threading.Event()
-        if eager:
-            self._idle.set()
-        self.future = None
+        self._thread = None
+        self._pipeline = None
         try:
             # Materialize captured weights on their owning stream.
             pipeline = prepare(model, count)
-            if pipeline is not None:
-                self.future = self._start(pipeline)
-                if eager:
-                    wait([self.future], timeout=_WARMUP_BUDGET)
-                    # Only trace locally once the worker has built all shaders.
-                    # A cache miss or a lazy load stays on the worker.
-                    if self.pipeline is not None:
-                        try:
-                            if model is not None and model.flow_lm.voice_name is None:
-                                pipeline.prime_speaker(model)
-                            pipeline.prime(local=True)
-                        except Exception:
-                            logging.getLogger(__name__).warning(
-                                "Phonon will use the prepared worker", exc_info=True
-                            )
+            if pipeline is None:
+                return
+            # A regular thread can observe main-thread shutdown between
+            # shaders. Python joins executor workers before that point.
+            thread = threading.Thread(
+                target=self._run, args=(pipeline,), name="phonon-warmup", daemon=False
+            )
+            thread.start()
+            self._thread = thread
         except Exception:
-            self.cancel()
             logging.getLogger(__name__).warning(
                 "Phonon setup failed, using grouped MLX", exc_info=True
+            )
+            return
+
+        # Only trace locally when cached shaders finish within the load budget.
+        if not eager or self.wait(_WARMUP_BUDGET) is None:
+            return
+        try:
+            if model is not None and model.flow_lm.voice_name is None:
+                pipeline.prime_speaker(model)
+            pipeline.prime(local=True)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Phonon will use the prepared worker", exc_info=True
             )
 
     @property
     def pipeline(self):
-        if self.future is not None and self.future.done():
-            return self.future.result()
-        return None
+        return None if self._cancelled.is_set() else self._pipeline
 
     @property
     def pending(self):
-        return self.future is not None and not self.future.done()
+        return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, timeout=None):
+        """Let a paused worker finish when the loader or a batch can wait."""
+        if self._thread is not None:
+            self.resume()
+            self._thread.join(timeout)
+        return self.pipeline
 
     def cancel(self):
         self._cancelled.set()
-        if self.future is not None:
-            self.future.cancel()
-            self.future = None
         self.resume()
 
     def pause(self):
@@ -149,22 +158,6 @@ class Warmup:
 
     def resume(self):
         self._idle.set()
-
-    def _start(self, pipeline):
-        # Python joins executor workers before the main thread is marked
-        # stopped. A regular thread can observe that exit between shaders.
-        future = Future()
-
-        def run():
-            if not future.set_running_or_notify_cancel():
-                return
-            try:
-                future.set_result(self._run(pipeline))
-            except BaseException as exc:
-                future.set_exception(exc)
-
-        threading.Thread(target=run, name="phonon-warmup", daemon=False).start()
-        return future
 
     def _yield_to_request(self):
         self._idle.wait(timeout=_YIELD_TIMEOUT)
@@ -199,9 +192,9 @@ class Warmup:
             # shader dispatch hook outside mx.compile.
             self._yield_to_request()
             pipeline.worker.submit(pipeline.prime).result()
-            return pipeline
+            self._pipeline = pipeline
         except CancelledError:
-            return None
+            return
         except Exception:
             logging.getLogger(__name__).warning(
                 "Phonon warmup failed, using grouped MLX", exc_info=True
@@ -324,6 +317,45 @@ def _compile_for_weights(fn):
     return run
 
 
+def _compile_group(flow, codec, *, batched):
+    """Reuse the same prediction tiles and Mimi decode for one or more rows."""
+
+    def predict(cond, noise, ctl, raw, cache, steps):
+        frames = []
+        for _ in range(steps):
+            ctl, raw, latent, cache = flow.step(cond, noise, ctl, raw, cache)
+            frames.append(latent)
+        return frames, ctl, raw, cache
+
+    def decode(latents, start, state):
+        # The single-row first frame is traced separately with its sampler.
+        initial = batched and len(latents) == 2
+        pcm, state = codec.decode(latents, start, state, initial=initial)
+        if not batched:
+            pcm = [pcm[i] for i in range(len(latents) - 1)]
+        return pcm, state
+
+    flow_tile = _compile_for_weights(predict)
+    packets = _compile_for_weights(decode)
+
+    def group(cond, noise, ctl, raw, previous, cache, state, count):
+        start = ctl
+        latents = [previous]
+        # Groups use full tiles except for the first frame and short blocks.
+        tile = _TILE_FRAMES if count % _TILE_FRAMES == 0 else count
+        for i in range(count // tile):
+            chunk, ctl, raw, cache = flow_tile(cond, noise, ctl, raw, cache, tile)
+            latents.extend(chunk)
+            # Queue each batch tile immediately. Single requests queue the
+            # first tile, then pairs to amortize dispatch overhead.
+            if count > tile and (batched or i % 2 == 0):
+                mx.async_eval(chunk if batched else latents, ctl, raw, cache)
+        pcm, state = packets(latents, start, state)
+        return pcm, ctl, raw, latents[-1], cache, state
+
+    return group
+
+
 def _compile_block(flow, codec, count, *, initial=False):
     if initial:
         # The first prediction always starts at frame zero. Draw just its
@@ -340,22 +372,6 @@ def _compile_block(flow, codec, count, *, initial=False):
 
         return _compile_for_weights(first)
 
-    # Trace four steps once per stream, then reuse the trace seven times.
-    # Queue the first tile immediately and then two at a time so the GPU
-    # can work while MLX builds the rest of the group.
-    tile = 4 if count % 4 == 0 else count
-
-    def predict(cond, noise, ctl, raw, cache):
-        frames = []
-        for _ in range(tile):
-            ctl, raw, latent, cache = flow.step(cond, noise, ctl, raw, cache)
-            frames.append(latent)
-        return frames, ctl, raw, cache
-
-    def decode(latents, start, state):
-        pcm, state = codec.decode(latents, start, state)
-        return [pcm[i] for i in range(count)], state
-
     def sample_noise(key, std, ctl, capacity):
         subs, key = kernels.frame_keys(key, count)
         noise = mx.vmap(lambda sub: mx.random.normal((32,), key=sub))(subs) * std
@@ -368,22 +384,46 @@ def _compile_block(flow, codec, count, *, initial=False):
         return noise, key
 
     sample = _compile_for_weights(sample_noise)
-    flow_tile = _compile_for_weights(predict)
-    packets = _compile_for_weights(decode)
+    decode = _compile_group(flow, codec, batched=False)
 
     def group(cond, ctl, raw, previous, cache, state, key, std):
         noise, key = sample(key, std, ctl, cache[0].shape[0])
-        start = ctl
-        latents = [previous]
-        for i in range(count // tile):
-            frames, ctl, raw, cache = flow_tile(cond, noise, ctl, raw, cache)
-            latents.extend(frames)
-            if count > tile and i % 2 == 0:
-                mx.async_eval(latents, ctl, raw, cache)
-        pcm, state = packets(latents, start, state)
-        return pcm, ctl, raw, latents[-1], cache, state, key
+        return (*decode(cond, noise, ctl, raw, previous, cache, state, count), key)
 
     return group
+
+
+def _capacity(required):
+    return max(_MIN_CAPACITY, 1 << (required - 1).bit_length())
+
+
+def _condition(model, voice):
+    cond = model.flow_lm._conditioning_embedding
+    if voice is not None:
+        cond = voice.astype(mx.float32) + cond
+    return cond.astype(mx.float32).reshape(-1)
+
+
+def _emit_frames(frames, start, stop, limit):
+    """Advance the public RNG only for predictions consumed by the caller."""
+    rng = mx.random.state
+    changed = False
+    for i, frame in enumerate(frames):
+        if start + i >= stop:
+            break
+        mx.random.normal((1, 32))
+        expected = rng[0]
+        yield frame
+        changed |= rng[0] is not expected
+    if start + len(frames) >= stop:
+        # EOS consumes one additional prediction unless capped.
+        if stop < limit:
+            mx.random.normal((1, 32))
+    elif changed:
+        # A caller drew or reseeded between yields. Restart the next group
+        # with the caller's current key, including any subsequent frame draws.
+        mx.eval(rng[0])
+        return rng[0]
 
 
 class Pipeline:
@@ -400,7 +440,7 @@ class Pipeline:
         # Finish the queued projection buffers before another thread uses them.
         mx.synchronize()
         self.conditioner = lm.conditioner
-        self.angles = kernels.prompt_angles(1024 + 256)
+        self.angles = kernels.prompt_angles(_MAX_PREFIX_FRAMES + _MAX_PROMPT_TOKENS)
         mx.eval(self.angles)
         self.prefill = partial(_prefill, lm, angles=self.angles)
         self._prompt_layers = None
@@ -423,6 +463,7 @@ class Pipeline:
         )
         self.first = _compile_block(self.flow, self.codec, 1, initial=True)
         self.block = _compile_block(self.flow, self.codec, count)
+        self.batch_block = _compile_group(self.flow, self.codec, batched=True)
         # A local stream is valid only on the thread that primed it. Other
         # callers share the worker's already prepared MLX traces.
         self._local = threading.local()
@@ -512,7 +553,7 @@ class Pipeline:
             return cached[1]
 
         prompt = model._load_audio_prompt(path)
-        if not 0 < prompt.shape[1] <= 1024:
+        if not 0 < prompt.shape[1] <= _MAX_PREFIX_FRAMES:
             return None
         caches = model.flow_lm.make_cache()
         model.flow_lm.transformer(prompt.astype(mx.float32), caches)
@@ -571,14 +612,11 @@ class Pipeline:
         lm = model.flow_lm
         prompt = lm.conditioner(prepared).astype(mx.float32)
         n = prompt.shape[1] + (prefix[0][0].shape[2] if prefix else 0)
-        cond = lm._conditioning_embedding
-        if voice is not None:
-            cond = voice.astype(mx.float32) + cond
-        cond = cond.astype(mx.float32).reshape(-1)
+        cond = _condition(model, voice)
         # KV writes stop at limit, while the last noise tile can extend
         # past it by count-1. Both arrays use the same capacity bucket.
         required = limit + max(n, self.count - 1)
-        capacity = max(_MIN_CAPACITY, 1 << (required - 1).bit_length())
+        capacity = _capacity(required)
         ctl = mx.array([0, n, limit, tail, model.eos_threshold], mx.float32)
         fast_prompt = getattr(self._local, "prompt", None)
         # Short prompts use a different attention implementation. Keep them,
@@ -634,29 +672,16 @@ class Pipeline:
                 args = (cond, ctl, raw, prev, cache, state)
                 if start and end < stop:
                     pending = self._submit(stream, *args, key, std)
-                changed = False
-                for i, frame in enumerate(frames):
-                    if start + i >= stop:
-                        break
-                    mx.random.normal((1, 32))
-                    expected = rng[0]
-                    yield frame
-                    changed |= rng[0] is not expected
+                replacement = yield from _emit_frames(frames, start, stop, limit)
                 if end >= stop:
-                    # EOS consumes one additional prediction unless capped.
-                    if stop < limit:
-                        mx.random.normal((1, 32))
                     return
-                # A caller may draw or reseed between yields. The ordinary
-                # sampler reads the current public key at each group boundary.
-                if changed:
-                    key = rng[0]
-                    mx.eval(key)
                 job, pending = pending, None
-                if changed and job is not None:
-                    # Discard stale lookahead, surfacing any decoder error.
-                    job()
-                    job = None
+                if replacement is not None:
+                    key = replacement
+                    if job is not None:
+                        # Drain stale lookahead, surfacing any decoder error.
+                        job()
+                        job = None
                 if job is None:
                     job = self._submit(stream, *args, key, std)
                 batch = job()

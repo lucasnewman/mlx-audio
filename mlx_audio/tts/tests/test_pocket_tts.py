@@ -994,15 +994,13 @@ def test_short_text_conditioning(config, text, count, expected):
             assert actual is revised
 
 
-def test_short_batch_keeps_original_frame_budget(config):
-    from mlx_audio.tts.models.pocket_tts import batch
-
+def test_short_sentence_keeps_original_frame_budget(config):
     model = Model(config)
     model.flow_lm.voice_name = object()
     with patch.object(
-        batch, "split_into_best_sentences", return_value=["Hello world."]
+        pocket_tts, "split_into_best_sentences", return_value=["Hello world."]
     ):
-        (sentence,) = batch._sentences(model, "hello world", None)
+        (sentence,) = model._sentences("hello world", None)
     expected = model.flow_lm.conditioner.prepare('" Hello" world.')
     assert mx.array_equal(sentence.prompt, expected.tokens).item()
     assert sentence.limit == 4 * model.mimi.frame_rate
@@ -1022,15 +1020,15 @@ def test_frames_after_eos_is_guessed_per_chunk(config, chunks, expected):
     model = Model(config)
     seen = []
 
-    def record(*, model_state, text_to_generate, frames_after_eos):
-        seen.append(frames_after_eos)
+    def record(model_state, sentence):
+        seen.append(sentence.tail)
         yield mx.zeros((1,))
 
     with (
         patch.object(pocket_tts, "split_into_best_sentences", return_value=chunks),
         patch.object(model, "_get_flow_cache_num_frames", return_value=0),
         patch.object(model, "_slice_flow_cache"),
-        patch.object(model, "_generate_audio_stream_short_text", side_effect=record),
+        patch.object(model, "_decode_sentence", side_effect=record),
     ):
         list(model.generate_audio_stream({}, " ".join(chunks)))
         assert seen == expected
@@ -1081,9 +1079,7 @@ def test_stream_yields_correct_audio_tail(config, tail):
     model.eos_threshold = -1e9
     state = model.init_state()
     chunks = list(
-        model._generate_audio_stream_short_text(
-            state, "Hello world.", frames_after_eos=tail
-        )
+        model._decode_sentence(state, model._prepare_sentence("Hello world.", tail))
     )
     assert len(chunks) == tail
     assert all(c.size == 8 for c in chunks)
@@ -1099,8 +1095,8 @@ def test_short_stream_groups_only_when_a_full_block_fits(config, size, expected)
         patch.object(model.mimi, "decode_step", wraps=model.mimi.decode_step) as decode,
     ):
         frames = list(
-            model._generate_audio_stream_short_text(
-                model.init_state(), "Hello world.", 0
+            model._decode_sentence(
+                model.init_state(), model._prepare_sentence("Hello world.", 0)
             )
         )
     assert len(frames) == 8
@@ -1127,7 +1123,7 @@ def test_grouped_stream_keeps_rng_and_cache_at_consumer_position(config):
         ]:
             mx.random.seed(123)
             state = model.init_state()
-            stream = model._generate_audio_stream_short_text(state, text, tail)
+            stream = model._decode_sentence(state, model._prepare_sentence(text, tail))
             if cancel_at:
                 frames = [next(stream) for _ in range(cancel_at)]
                 stream.close()
@@ -1179,7 +1175,7 @@ def test_grouped_multiple_sentences_match_single_frame_sampling(config, flow_typ
 def test_phonon_warmup_switches_only_between_requests(
     config, tmp_path, monkeypatch, lazy
 ):
-    from concurrent.futures import Future
+    from threading import Event
     from types import SimpleNamespace
 
     from mlx_audio.tts.models.pocket_tts import phonon
@@ -1191,10 +1187,17 @@ def test_phonon_warmup_switches_only_between_requests(
     mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
     config["model_type"] = "pocket_tts"
     (tmp_path / "config.json").write_text(json.dumps(config))
-    pipeline = SimpleNamespace()
-    job = Future()
+    release = Event()
+    pipeline = SimpleNamespace(
+        count=28,
+        voices=None,
+        warmup=lambda: release.wait(timeout=10),
+        worker=ThreadPoolExecutor(max_workers=1),
+        prime=lambda: None,
+    )
     monkeypatch.setattr(Model, "_can_accelerate", lambda self: self.noise_clamp is None)
-    monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
+    monkeypatch.setattr(phonon, "_WARMUP_BUDGET", 0)
+    monkeypatch.setattr(phonon.kernels, "compatible_keys", lambda count: True)
     monkeypatch.setattr(Model, "get_state_for_audio_prompt", lambda self, prompt: {})
     paths = []
 
@@ -1205,11 +1208,11 @@ def test_phonon_warmup_switches_only_between_requests(
 
     monkeypatch.setattr(Model, "generate_audio_stream", packets)
     with (
-        patch.object(phonon.Warmup, "_start", return_value=job) as start,
-        patch.object(phonon, "wait") as wait,
+        pipeline.worker,
+        patch.object(phonon, "prepare", return_value=pipeline) as prepare,
     ):
         loaded = load(tmp_path, lazy=lazy, strict=True)
-        assert start.call_count == int(not lazy)
+        assert prepare.call_count == int(not lazy)
         interrupted = loaded.generate(
             "Hello world.", stream=True, streaming_interval=0.1
         )
@@ -1220,7 +1223,8 @@ def test_phonon_warmup_switches_only_between_requests(
         stream = loaded.generate("Hello world.", stream=True, streaming_interval=0.1)
         next(stream)
         assert not loaded._phonon_warmup._idle.is_set()
-        job.set_result(pipeline)
+        release.set()
+        assert loaded._phonon_warmup.wait(timeout=10) is pipeline
         list(stream)
         assert paths == [None, None]
         assert loaded._phonon_warmup._idle.is_set()
@@ -1228,11 +1232,7 @@ def test_phonon_warmup_switches_only_between_requests(
         assert paths[-2:] == [pipeline, pipeline]
         list(loaded.generate("Hello world.", noise_clamp=1.0))
         assert paths[-2:] == [None, None]
-        start.assert_called_once_with(pipeline)
-        if lazy:
-            wait.assert_not_called()
-        else:
-            wait.assert_called_once_with([job], timeout=phonon._WARMUP_BUDGET)
+        prepare.assert_called_once_with(loaded, pocket_tts._BLOCK_FRAMES)
         loaded.load_weights([], strict=False)
         assert loaded._phonon_warmup is None
 
@@ -1317,7 +1317,9 @@ def test_pending_warmup_skips_temporary_graph_and_preserves_rng(config, monkeypa
         mx.random.seed(42)
         state = model.init_state()
         state["_defer_compile"] = defer
-        frames = list(model._generate_audio_stream_short_text(state, "Hello world.", 4))
+        frames = list(
+            model._decode_sentence(state, model._prepare_sentence("Hello world.", 4))
+        )
         return np.asarray(mx.concatenate(frames)), np.asarray(mx.random.state[0])
 
     audio, key = render(True)
@@ -1353,6 +1355,24 @@ def test_batch_generate_validates_inputs_and_preserves_single_request(config):
         assert model._phonon_warmup is None
 
 
+@pytest.mark.parametrize(
+    "tokens,limit,tail,expected",
+    [
+        (256, 1024, 1024, True),
+        (1, 1, 0, True),
+        (257, 1, 0, False),
+        (0, 1, 0, False),
+        (1, 1025, 0, False),
+        (1, 1, -1, False),
+        (1, 1, 1025, False),
+        (1, 1, 0.5, False),
+    ],
+)
+def test_phonon_sentence_bounds(tokens, limit, tail, expected):
+    sentence = pocket_tts._Sentence(mx.zeros((1, tokens), mx.int32), limit, tail)
+    assert sentence.supported is expected
+
+
 def test_batch_serial_fallback_keeps_input_indices(config):
     model = Model(config)
     part = pocket_tts._build_generation_result(mx.ones(8), 16, 0, 0, 1)
@@ -1379,12 +1399,10 @@ def test_batch_streaming_keeps_individual_tails_and_indices(
 
     model = Model(config)
     monkeypatch.setattr(model, "_can_accelerate", lambda: True)
-    monkeypatch.setattr(
-        model, "_phonon_warmup", SimpleNamespace(pending=False, pipeline=object())
-    )
+    monkeypatch.setattr(model, "_phonon_warmup", SimpleNamespace(wait=object))
     monkeypatch.setattr(batch, "_speaker", lambda *args: (None, ()))
     monkeypatch.setattr(
-        batch, "split_into_best_sentences", lambda tok, text: text.split("|")
+        pocket_tts, "split_into_best_sentences", lambda tok, text: text.split("|")
     )
 
     def packets(model, pipeline, rows, temp):
@@ -1436,7 +1454,11 @@ def test_batch_prompt_bounds_padded_tokens_and_retains_row_order():
 
     pipeline = SimpleNamespace(conditioner=lambda t: t.tokens, prefill=prefill)
     rows = [
-        (batch._Sentence(mx.full((1, 32 + i % 8), i), 120, 3), None, ())
+        (
+            pocket_tts._Sentence(mx.full((1, 32 + i % 8), i), 120, 3),
+            None,
+            (),
+        )
         for i in range(32)
     ]
     (ids,) = batch._prefill(pipeline, rows, 512)

@@ -153,13 +153,21 @@ def test_close_consumes_only_delivered_packets(local):
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_reseed_invalidates_lookahead_at_group_boundary(local):
+@pytest.mark.parametrize("consumed", [1, 7, 29])
+def test_reseed_invalidates_lookahead_at_group_boundary(local, consumed):
     mx.random.seed(42)
     stream = synthetic_stream(60, 70, local=local)
-    for _ in range(29):
+    for _ in range(consumed):
         next(stream)
     mx.random.seed(11)
-    _, expected = mx.random.split(mx.random.key(11))
+    key = mx.random.key(11)
+    # The first packet has no lookahead. Later packets belong to a group
+    # already sampled through frame 29 before the caller changed the key.
+    if consumed > 1:
+        for _ in range(consumed, 29):
+            next(stream)
+            key, _ = mx.random.split(key)
+    _, expected = mx.random.split(key)
     np.testing.assert_array_equal(next(stream), expected)
     stream.close()
 
@@ -504,8 +512,8 @@ def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
     mx.random.seed(123)
     key = mx.random.state[0]
     worker = phonon.Warmup(None, 28)
-    if worker.future is not None:
-        worker.future.result(timeout=10)
+    worker.wait(timeout=10)
+    assert not worker.pending
     expected = [] if failure in ("setup", "keys") else ["compile"]
     if failure in (None, "prime"):
         expected.append("prime")
@@ -538,7 +546,7 @@ def test_decode_primes_first_packet_and_defers_groups(monkeypatch, eager):
         monkeypatch.setattr(phonon, "_WARMUP_BUDGET", 10)
         before = mx.random.state[0]
         job = phonon.Warmup(None, 28, eager=eager)
-        assert job.future.result(timeout=10) is pipeline
+        assert job.wait(timeout=10) is pipeline
         assert mx.random.state[0] is before
         worker = calls[0][1]
         loader = threading.get_ident()
@@ -745,13 +753,13 @@ def test_reload_abandons_warmup_before_priming(monkeypatch):
     monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
     with pipeline.worker:
         job = phonon.Warmup(None, 28)
-        future = job.future
         try:
             assert entered.wait(timeout=10)
             job.cancel()
         finally:
             release.set()
-        assert future.result(timeout=10) is None
+        assert job.wait(timeout=10) is None
+        assert not job.pending
         assert job.pipeline is None
 
 
@@ -779,7 +787,8 @@ def test_shutdown_stops_warmup_between_shaders(monkeypatch):
     pipeline.prime = lambda: pytest.fail("No priming during shutdown")
     with pipeline.worker:
         job = phonon.Warmup(None, 28)
-        assert job.future.result(timeout=10) is None
+        assert job.wait(timeout=10) is None
+        assert not job.pending
         assert len(submitted) == 1
         assert job.pipeline is None
 
@@ -843,6 +852,35 @@ def test_decode_group_keeps_frame_order_and_state_across_tiles(count, initial):
     for _ in range(count):
         key, _ = mx.random.split(key)
     np.testing.assert_array_equal(last, key)
+
+
+def test_batched_decode_keeps_rows_and_state_across_groups():
+    from mlx_audio.tts.models.pocket_tts.phonon import _compile_group
+
+    def step(cond, noise, ctl, raw, cache):
+        value = raw + cond
+        return ctl + 1, value, value + cache[0], [cache[0] + 1]
+
+    def decode(latents, start, state, *, initial):
+        assert initial == (len(latents) == 2)
+        return mx.stack(latents[1:], axis=1), [state[0] + len(latents) - 1]
+
+    group = _compile_group(
+        SimpleNamespace(step=step), SimpleNamespace(decode=decode), batched=True
+    )
+    cond = mx.array([[1.0], [2.0]])
+    zero = mx.zeros_like(cond)
+    ctl = raw = prev = zero
+    cache = state = [zero]
+    for offset, count in [(0, 1), (1, 8)]:
+        pcm, ctl, raw, prev, cache, state = group(
+            cond, zero, ctl, raw, prev, cache, state, count
+        )
+        n = np.arange(offset, offset + count)
+        np.testing.assert_array_equal(pcm[:, :, 0], [2 * n + 1, 3 * n + 2])
+        np.testing.assert_array_equal(prev, pcm[:, -1])
+        for x in (ctl, cache[0], state[0]):
+            np.testing.assert_array_equal(x, np.full((2, 1), offset + count))
 
 
 def test_one_kernel_signature_across_batch_and_packet_sizes():

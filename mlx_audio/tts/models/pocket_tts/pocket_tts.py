@@ -5,7 +5,7 @@ import os
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Iterable, NamedTuple, Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -28,6 +28,24 @@ from .weights import map_weights
 
 DEFAULT_AUDIO_PROMPT = "alba"
 _BLOCK_FRAMES = 28
+_MAX_PREFIX_FRAMES = 1024
+_MAX_PROMPT_TOKENS = 256
+_MAX_GENERATION_FRAMES = 1024
+
+
+class _Sentence(NamedTuple):
+    prompt: mx.array
+    limit: int
+    tail: int
+
+    @property
+    def supported(self):
+        return (
+            0 < self.prompt.shape[1] <= _MAX_PROMPT_TOKENS
+            and 0 < self.limit <= _MAX_GENERATION_FRAMES
+            and isinstance(self.tail, int)
+            and 0 <= self.tail <= _MAX_GENERATION_FRAMES
+        )
 
 
 @lru_cache(maxsize=32)
@@ -152,15 +170,16 @@ class Model(nn.Module):
 
     @staticmethod
     def post_load_hook(model: Model, model_path: Path, *, lazy: bool = False) -> Model:
-        if not lazy:
+        if not lazy and model._can_accelerate():
             model._ensure_phonon_warmup(eager=True)
         return model
 
-    def _ensure_phonon_warmup(self, *, eager: bool) -> None:
-        if self._phonon_warmup is None and self._can_accelerate():
+    def _ensure_phonon_warmup(self, *, eager: bool = False):
+        if self._phonon_warmup is None:
             from .phonon import Warmup
 
             self._phonon_warmup = Warmup(self, _BLOCK_FRAMES, eager=eager)
+        return self._phonon_warmup
 
     def load_weights(self, weights, strict: bool = True):
         self._compiled_block = None
@@ -338,25 +357,23 @@ class Model(nn.Module):
                 self._resolve_audio_prompt(None, None, False)
             )
         prompt_num_frames = self._get_flow_cache_num_frames(model_state)
-        chunks = split_into_best_sentences(
-            self.flow_lm.conditioner.tokenizer, text_to_generate
-        )
-        for chunk in chunks:
+        for sentence in self._sentences(text_to_generate, frames_after_eos):
             self._slice_flow_cache(model_state, prompt_num_frames)
-            # Guess the tail for each chunk from its own word count. Writing
-            # the guess back into ``frames_after_eos`` would reuse the first
-            # chunk's value for every later chunk.
-            _, frames_after_eos_guess = prepare_text_prompt(chunk)
-            chunk_frames_after_eos = (
-                frames_after_eos
-                if frames_after_eos is not None
-                else frames_after_eos_guess + 2
-            )
-            yield from self._generate_audio_stream_short_text(
-                model_state=model_state,
-                text_to_generate=chunk,
-                frames_after_eos=chunk_frames_after_eos,
-            )
+            yield from self._decode_sentence(model_state, sentence)
+
+    def _sentences(self, text: str, tail: int | None) -> Iterable[_Sentence]:
+        tokenizer = self.flow_lm.conditioner.tokenizer
+        for chunk in split_into_best_sentences(tokenizer, text):
+            yield self._prepare_sentence(chunk, tail)
+
+    def _prepare_sentence(self, chunk: str, tail: int | None) -> _Sentence:
+        # Each sentence needs its own tail estimate and frame budget.
+        if tail is None:
+            _, guess = prepare_text_prompt(chunk)
+            tail = guess + 2
+        limit = int((len(chunk.split()) + 2) * self.mimi.frame_rate)
+        prepared = self._prepare_text_tokens(chunk)
+        return _Sentence(prepared.tokens, limit, tail)
 
     def _prepare_text_tokens(self, text: str) -> TokenizedText:
         conditioner = self.flow_lm.conditioner
@@ -380,25 +397,16 @@ class Model(nn.Module):
             return conditioner.prepare(f'"{words[0]}"{text[-1]}')
         return conditioner.prepare(f'" {words[0]}" {words[1]}{text[-1]}')
 
-    def _generate_audio_stream_short_text(
-        self, model_state: dict[str, Any], text_to_generate: str, frames_after_eos: int
+    def _decode_sentence(
+        self, model_state: dict[str, Any], sentence: _Sentence
     ) -> Iterable[mx.array]:
-        gen_len_sec = len(text_to_generate.split()) * 1 + 2.0
-        max_gen_len = int(gen_len_sec * self.mimi.frame_rate)
-
-        prepared = self._prepare_text_tokens(text_to_generate)
+        tokens, max_gen_len, frames_after_eos = sentence
         pipeline = model_state.get("_pipeline")
-        if (
-            pipeline is not None
-            and 0 < prepared.tokens.shape[1] <= 256
-            and max_gen_len <= 1024
-            and isinstance(frames_after_eos, int)
-            and 0 <= frames_after_eos <= 1024
-        ):
+        if pipeline is not None and sentence.supported:
             yield from pipeline.generate(
                 self,
                 model_state.get("voice_embedding"),
-                prepared,
+                TokenizedText(tokens),
                 max_gen_len,
                 frames_after_eos,
                 model_state.get("_speaker_prefix", ()),
@@ -406,7 +414,7 @@ class Model(nn.Module):
             return
 
         self.mimi.reset_state()
-        self._run_flow_lm(model_state=model_state, text_tokens=prepared.tokens)
+        self._run_flow_lm(model_state=model_state, text_tokens=tokens)
 
         # The first frame always runs alone. Reuse its compiled graph if
         # the remaining budget cannot fill even one full block.
@@ -476,6 +484,30 @@ class Model(nn.Module):
                 yield frame
             start += count
 
+    def _request_state(self, prompt, pipeline):
+        if pipeline is None:
+            return self.get_state_for_audio_prompt(prompt)
+        if self.flow_lm.voice_name is not None and pipeline.voices is not None:
+            index = self.flow_lm.voice_name.index_for_voice(prompt)
+            model_state = {
+                "flow_cache": self.flow_lm.make_cache(),
+                "voice_embedding": pipeline.voices[index],
+            }
+        elif isinstance(prompt, Path):
+            model_state = pipeline.speaker_state(self, prompt)
+        else:
+            model_state = self.get_state_for_audio_prompt(prompt)
+        # Only accelerate fresh request states. Speaker keys and values
+        # stay in this state and are shared read-only across sentences.
+        frames = self._get_flow_cache_num_frames(model_state)
+        if frames <= _MAX_PREFIX_FRAMES:
+            model_state["_pipeline"] = pipeline
+            if frames:
+                model_state["_speaker_prefix"] = tuple(
+                    cache.state for cache in model_state["flow_cache"]
+                )
+        return model_state
+
     def generate(
         self,
         text: str,
@@ -509,45 +541,19 @@ class Model(nn.Module):
         warmup = None
         try:
             self._validate_sampling()
-            # Lazy loads and direct weight loads defer warmup to the first request.
-            self._ensure_phonon_warmup(eager=False)
-            # Choose once per request, including all sentences and packets.
+            # Choose once for all sentences, even if warmup finishes mid-stream.
+            eligible = self._can_accelerate()
+            job = self._ensure_phonon_warmup() if eligible else self._phonon_warmup
             pipeline = None
-            if self._phonon_warmup is not None:
-                if self._phonon_warmup.pending:
-                    warmup = self._phonon_warmup
-                    warmup.pause()
-                else:
-                    pipeline = self._phonon_warmup.pipeline
+            if job is not None and job.pending:
+                warmup = job
+                warmup.pause()
+            elif eligible:
+                pipeline = job.pipeline
             prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
-            if pipeline is not None and not self._can_accelerate():
-                pipeline = None
-            if (
-                pipeline is not None
-                and self.flow_lm.voice_name is not None
-                and getattr(pipeline, "voices", None) is not None
-            ):
-                index = self.flow_lm.voice_name.index_for_voice(prompt)
-                model_state = {
-                    "flow_cache": self.flow_lm.make_cache(),
-                    "voice_embedding": pipeline.voices[index],
-                }
-            elif pipeline is not None and isinstance(prompt, Path):
-                model_state = pipeline.speaker_state(self, prompt)
-            else:
-                model_state = self.get_state_for_audio_prompt(prompt)
-            # Only accelerate fresh request states. Speaker keys and values
-            # stay in this state and are shared read-only across sentences.
+            model_state = self._request_state(prompt, pipeline)
             if warmup is not None:
                 model_state["_defer_compile"] = True
-            elif pipeline is not None:
-                frames = self._get_flow_cache_num_frames(model_state)
-                if frames <= 1024:
-                    model_state["_pipeline"] = pipeline
-                    if frames:
-                        model_state["_speaker_prefix"] = tuple(
-                            cache.state for cache in model_state["flow_cache"]
-                        )
             if not stream:
                 start_time = time.perf_counter()
                 audio = self.generate_audio(

@@ -2,7 +2,6 @@
 
 import math
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 import mlx.core as mx
@@ -10,26 +9,7 @@ import mlx.core as mx
 from mlx_audio.tts.models.base import BatchGenerationResult
 
 from .conditioners import TokenizedText
-from .pocket_tts import _format_duration, prepare_text_prompt, split_into_best_sentences
-
-
-@dataclass
-class _Sentence:
-    prompt: mx.array
-    limit: int
-    tail: int
-
-
-def _sentences(model, text, tail):
-    conditioner = model.flow_lm.conditioner
-    for chunk in split_into_best_sentences(conditioner.tokenizer, text):
-        _, guess = prepare_text_prompt(chunk)
-        limit = int((len(chunk.split()) + 2) * model.mimi.frame_rate)
-        yield _Sentence(
-            model._prepare_text_tokens(chunk).tokens,
-            limit,
-            guess + 2 if tail is None else tail,
-        )
+from .pocket_tts import _MAX_PREFIX_FRAMES, _format_duration
 
 
 def _speaker(model, pipeline, voice, ref_audio, verbose):
@@ -48,22 +28,6 @@ def _speaker(model, pipeline, voice, ref_audio, verbose):
         else ()
     )
     return None, prefix
-
-
-def _compile(flow, codec):
-    from .phonon import _compile_for_weights
-
-    def predict(cond, noise, ctl, raw, cache, count):
-        latents = []
-        for _ in range(count):
-            ctl, raw, latent, cache = flow.step(cond, noise, ctl, raw, cache)
-            latents.append(latent)
-        return latents, ctl, raw, cache
-
-    def decode(latents, start, state):
-        return codec.decode(latents, start, state, initial=len(latents) == 2)
-
-    return _compile_for_weights(predict), _compile_for_weights(decode)
 
 
 def _prefill(pipeline, rows, capacity):
@@ -114,11 +78,8 @@ def _prefill(pipeline, rows, capacity):
 
 
 def _packets(model, pipeline, rows, temperatures):
-    from .phonon import _MIN_CAPACITY
+    from .phonon import _TILE_FRAMES, _capacity, _condition
 
-    if not hasattr(pipeline._local, "batch"):
-        pipeline._local.batch = _compile(pipeline.flow, pipeline.codec)
-    predict, decode = pipeline._local.batch
     conditions, controls, noises = [], [], []
     size = len(rows)
     limit = max(s.limit for s, _, _ in rows)
@@ -127,13 +88,10 @@ def _packets(model, pipeline, rows, temperatures):
         for s, _, prefix in rows
     ]
     required = max(length + s.limit for length, (s, _, _) in zip(lengths, rows))
-    capacity = max(_MIN_CAPACITY, 1 << (required - 1).bit_length())
+    capacity = _capacity(required)
     cache = _prefill(pipeline, rows, capacity)
     for (s, voice, _), length in zip(rows, lengths):
-        cond = model.flow_lm._conditioning_embedding
-        if voice is not None:
-            cond = voice.astype(mx.float32) + cond
-        conditions.append(cond.astype(mx.float32).reshape(-1))
+        conditions.append(_condition(model, voice))
         controls.append([0, length, s.limit, s.tail, model.eos_threshold])
         # Each row consumes one independent random draw. Padding after the
         # draw keeps the samples independent of other rows' lengths and EOS.
@@ -151,27 +109,46 @@ def _packets(model, pipeline, rows, temperatures):
     # A decoded frame needs 1,920 x 32 FP32 values before the final
     # convolution. Aim for at most 256 frames (60 MiB) per activation,
     # retaining at least one four-step tile for large batches.
-    tile = 4
+    tile = _TILE_FRAMES
     group = min(pipeline.count, max(1, 256 // (size * tile)) * tile)
     start = 0
     while start < limit:
-        first = ctl
         count = 1 if start == 0 else group
-        frames = [previous]
-        for step in range(0, count, tile):
-            chunk, ctl, raw, cache = predict(
-                cond, noise, ctl, raw, cache, min(count - step, tile)
-            )
-            frames.extend(chunk)
-            if count > tile:
-                mx.async_eval(chunk, ctl, raw, cache)
-        previous = frames[-1]
-        pcm, state = decode(frames, first, state)
+        pcm, ctl, raw, previous, cache, state = pipeline.batch_block(
+            cond, noise, ctl, raw, previous, cache, state, count
+        )
         mx.eval(pcm, state, ctl, cache, raw, previous)
         stops = [int(x) for x in ctl[:, 2].tolist()]
         yield start, pcm, stops
         start += count
         limit = max(stops)
+
+
+def _prepare_batch(model, texts, voices, ref_audios, tail, verbose, kwargs):
+    # A single row and per-request sampling overrides use generate().
+    if (
+        len(texts) == 1
+        or not model._can_accelerate()
+        or kwargs.get("noise_clamp") is not None
+        or kwargs.get("lsd_decode_steps") not in (None, 1)
+        or kwargs.get("eos_threshold") is not None
+    ):
+        return None
+    model._validate_sampling()
+    pipeline = model._ensure_phonon_warmup().wait()
+    if pipeline is None:
+        return None
+    sentences = [list(model._sentences(text, tail)) for text in texts]
+    if any(not s.supported for parts in sentences for s in parts):
+        return None
+    speakers = [
+        _speaker(model, pipeline, v, r, verbose) for v, r in zip(voices, ref_audios)
+    ]
+    if any(
+        prefix and prefix[0][0].shape[2] > _MAX_PREFIX_FRAMES for _, prefix in speakers
+    ):
+        return None
+    return pipeline, sentences, speakers
 
 
 def generate(
@@ -230,7 +207,10 @@ def generate(
             is_final_chunk=final,
         )
 
-    def serial():
+    batch = _prepare_batch(
+        model, texts, voices, ref_audios, frames_after_eos, verbose, kwargs
+    )
+    if batch is None:
         for i, text in enumerate(texts):
             for part in model.generate(
                 text,
@@ -256,48 +236,9 @@ def generate(
                     is_final_chunk=not stream or part.is_final_chunk,
                 )
 
-    # Keep one request on generate(). The specialized batch path never
-    # mutates the model's sampling settings or Mimi streaming state.
-    if (
-        n == 1
-        or not model._can_accelerate()
-        or kwargs.get("noise_clamp") is not None
-        or kwargs.get("lsd_decode_steps") not in (None, 1)
-        or kwargs.get("eos_threshold") is not None
-    ):
-        yield from serial()
         return
-    model._validate_sampling()
-    model._ensure_phonon_warmup(eager=False)
-    job = model._phonon_warmup
-    if job is not None and job.pending:
-        # A lazy loader starts paused. A batch needs the shared weights
-        # before it can trace its own two decoder programs.
-        job.resume()
-        job.future.result()
-    pipeline = job.pipeline if job is not None else None
-    if pipeline is None:
-        yield from serial()
-        return
-    sentences = [list(_sentences(model, text, frames_after_eos)) for text in texts]
-    if any(
-        not (
-            0 < s.prompt.shape[1] <= 256
-            and 0 < s.limit <= 1024
-            and isinstance(s.tail, int)
-            and 0 <= s.tail <= 1024
-        )
-        for parts in sentences
-        for s in parts
-    ):
-        yield from serial()
-        return
-    speakers = [
-        _speaker(model, pipeline, v, r, verbose) for v, r in zip(voices, ref_audios)
-    ]
-    if any(prefix and prefix[0][0].shape[2] > 1024 for _, prefix in speakers):
-        yield from serial()
-        return
+
+    pipeline, sentences, speakers = batch
     buffers = [[] for _ in texts]
     finished = set()
     interval = (
