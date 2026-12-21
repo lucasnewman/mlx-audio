@@ -155,6 +155,23 @@ class TestDeepFilterNetRuntimeHelpers(unittest.TestCase):
                     )
                     self.assertEqual(streamer.flush().size, 0)
 
+    def test_streamer_reuse_after_flush(self):
+        from mlx_audio.sts.models.deepfilternet.config import DeepFilterNet3Config
+        from mlx_audio.sts.models.deepfilternet.model import DeepFilterNetModel
+
+        cfg = DeepFilterNet3Config(conv_lookahead=2, df_lookahead=2)
+        streamer = DeepFilterNetModel(cfg).create_streamer()
+        silence = np.zeros(4 * cfg.hop_size, dtype=np.float32)
+        ramp = np.linspace(-0.5, 0.5, cfg.hop_size, dtype=np.float32)
+        with mock.patch.object(
+            streamer, "_infer_frame_v23", side_effect=lambda spec, *_: spec
+        ):
+            streamer.process_chunk(silence, is_last=True)
+            self.assertEqual(streamer.flush().size, 0)
+            for clip in (ramp, -ramp):
+                output = np.concatenate(list(streamer.process_iterable([clip])))
+                np.testing.assert_allclose(output, clip, atol=1e-6)
+
     def test_streamer_flush_with_short_padding(self):
         from mlx_audio.sts.models.deepfilternet.config import DeepFilterNet3Config
         from mlx_audio.sts.models.deepfilternet.model import DeepFilterNetModel

@@ -59,6 +59,7 @@ class DeepFilterNetStreamer:
         p = self.p
         self._sample_in = np.zeros((0,), dtype=np.float32)
         self._pending_samples = 0
+        self._finalized = False
 
         # libDF-style streaming STFT/ISTFT memories.
         self._analysis_mem = np.zeros((p.fft_size - p.hop_size,), dtype=np.float32)
@@ -103,6 +104,9 @@ class DeepFilterNetStreamer:
     def process_chunk(self, chunk: np.ndarray, is_last: bool = False) -> np.ndarray:
         x = np.asarray(chunk, dtype=np.float32).reshape(-1)
         if self.config.compensate_delay:
+            if self._finalized and x.size:
+                # Flush padding remains in the lookahead and overlap buffers.
+                self.reset()
             self._pending_samples += x.size
             if not self._pending_samples:
                 return np.zeros((0,), dtype=np.float32)
@@ -140,6 +144,7 @@ class DeepFilterNetStreamer:
                 self._delay_dropped += drop
             y = y[: self._pending_samples]
             self._pending_samples -= y.size
+            self._finalized = is_last
         return y
 
     def flush(self) -> np.ndarray:
