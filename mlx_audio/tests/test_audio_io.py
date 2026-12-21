@@ -221,6 +221,35 @@ class TestAudioIOFormats:
         assert actual.shape == expected.shape
         np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-6)
 
+    @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
+    @pytest.mark.parametrize("use_buffer", [False, True])
+    @pytest.mark.parametrize("target_rate", [8000, 44100])
+    def test_resample_flac_without_frame_count(self, tmp_path, use_buffer, target_rate):
+        import miniaudio
+
+        from mlx_audio.resample import resample_audio_array
+
+        source_rate = 16000
+        t = np.arange(2 * source_rate + 137) / source_rate
+        tone = (16000 * np.sin(2 * np.pi * 440 * t)).astype("<i2")
+        source = io.BytesIO()
+        write(source, np.column_stack((tone, -tone)), source_rate, format="flac")
+        assert miniaudio.flac_get_info(source.getvalue()).num_frames == 0
+        if not use_buffer:
+            path = tmp_path / "stream.flac"
+            path.write_bytes(source.getvalue())
+            source = path
+        native, rate = read(source, dtype="float32")
+        assert len(native) == len(tone)
+        expected = resample_audio_array(native, rate, target_rate, axis=0)
+        actual, rate = read(source, sample_rate=target_rate, dtype="float32")
+        assert rate == target_rate
+        np.testing.assert_array_equal(actual, expected)
+        prefix, _ = read(
+            source, sample_rate=target_rate, duration=0.25, dtype="float32"
+        )
+        np.testing.assert_array_equal(prefix, expected[: target_rate // 4])
+
     def test_miniaudio_same_rate_keeps_native_samples(self, tmp_path, monkeypatch):
         """Requesting the source rate does not introduce a FIR conversion."""
         import mlx_audio.resample as resample
