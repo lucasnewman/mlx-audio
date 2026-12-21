@@ -498,6 +498,24 @@ def test_stft_named_window_is_periodic(name):
     np.testing.assert_allclose(actual, expected, atol=1e-4)
 
 
+@pytest.mark.parametrize("name", ["hann", "hanning", "hamming", "blackman", "bartlett"])
+def test_single_sample_window_has_unit_gain(name):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import STR_TO_WINDOW_FN, istft, stft
+
+    for periodic in (False, True):
+        window = STR_TO_WINDOW_FN[name](1, periodic=periodic)
+        np.testing.assert_array_equal(np.asarray(window), [1.0])
+
+    x = mx.ones(8)
+    spec = stft(x, n_fft=8, hop_length=1, win_length=1, window=name)
+    np.testing.assert_allclose(np.abs(np.asarray(spec)), 1.0, atol=1e-6)
+
+    recon = istft(spec.T, hop_length=1, win_length=1, window=name, normalized=True)
+    np.testing.assert_allclose(np.asarray(recon), np.asarray(x), atol=1e-6)
+
+
 def test_log_mel_spectrogram_uses_periodic_hann_window():
     """log_mel_spectrogram must build its Hann window with periodic=True (the
     DFT-even window), matching openai-whisper's torch.hann_window(N_FFT) and

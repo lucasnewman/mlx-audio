@@ -45,6 +45,8 @@ def hanning(size, periodic=False):
         size: Window length
         periodic: If True, use periodic window (for spectral analysis)
     """
+    if size == 1:
+        return mx.array([1.0])
     denom = size if periodic else size - 1
     return mx.array(
         [0.5 * (1 - math.cos(2 * math.pi * n / denom)) for n in range(size)]
@@ -59,6 +61,8 @@ def hamming(size, periodic=False):
         size: Window length
         periodic: If True, use periodic window (for spectral analysis)
     """
+    if size == 1:
+        return mx.array([1.0])
     denom = size if periodic else size - 1
     return mx.array(
         [0.54 - 0.46 * math.cos(2 * math.pi * n / denom) for n in range(size)]
@@ -68,6 +72,8 @@ def hamming(size, periodic=False):
 @lru_cache(maxsize=None)
 def blackman(size, periodic=False):
     """Blackman window."""
+    if size == 1:
+        return mx.array([1.0])
     denom = size if periodic else size - 1
     return mx.array(
         [
@@ -82,6 +88,8 @@ def blackman(size, periodic=False):
 @lru_cache(maxsize=None)
 def bartlett(size, periodic=False):
     """Bartlett (triangular) window."""
+    if size == 1:
+        return mx.array([1.0])
     denom = size if periodic else size - 1
     return mx.array([1 - 2 * abs(n - denom / 2) / denom for n in range(size)])
 
@@ -494,7 +502,7 @@ def istft(
         window_fn = STR_TO_WINDOW_FN.get(window.lower())
         if window_fn is None:
             raise ValueError(f"Unknown window function: {window}")
-        w = window_fn(win_length + 1)[:-1]
+        w = window_fn(win_length, periodic=True)
     else:
         w = window
 

@@ -54,7 +54,7 @@ class TestPreprocessorConfig(unittest.TestCase):
 
     def test_preprocessor_uses_symmetric_window(self):
         """The reference preprocessor builds torch.hann_window(win_length,
-        periodic=False), unlike torch.stft's default periodic window."""
+        periodic=False), unlike the periodic window used by name in dsp.stft."""
         import mlx.core as mx
 
         from mlx_audio.dsp import mel_filters
@@ -67,7 +67,9 @@ class TestPreprocessorConfig(unittest.TestCase):
         rng = np.random.default_rng(0)
         audio = rng.standard_normal(1600).astype(np.float32) * 0.1
 
-        actual = np.asarray(AudioPreprocessor(config)(mx.array(audio)))
+        # Avoid TF32 rounding in the mel projection when comparing with NumPy.
+        with mx.stream(mx.cpu):
+            actual = np.asarray(AudioPreprocessor(config)(mx.array(audio)))
 
         n_fft, hop, win = config.n_fft, config.hop_length, config.win_length
         pad = (n_fft - win) // 2
