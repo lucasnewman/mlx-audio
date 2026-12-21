@@ -1906,7 +1906,8 @@ class Model(nn.Module):
                     end_time = min(end_time, audio_duration)
                 duration = end_time - start_time
 
-                if duration > 0 and duration >= min_duration:
+                # Allow 1 ns for roundoff when subtracting timestamps.
+                if duration > 0 and duration + 1e-9 >= min_duration:
                     spk_segments.append(
                         DiarizationSegment(
                             start=start_time,

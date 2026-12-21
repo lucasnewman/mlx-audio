@@ -237,6 +237,19 @@ class TestSortformerModel(unittest.TestCase):
         for s in segs:
             self.assertGreater(s.end, s.start)
 
+    def test_clipped_segment_at_minimum_duration(self):
+        preds = mx.array([[0.0], [1.0], [1.0]])
+        for samples in (2879, 2880, 2881):
+            with self.subTest(samples=samples):
+                end = samples / 16000
+                segments = Model._preds_to_segments(
+                    preds, frame_duration=0.08, min_duration=0.1, audio_duration=end
+                )
+                if samples < 2880:
+                    self.assertEqual(segments, [])
+                else:
+                    self.assertEqual(segments, [DiarizationSegment(0.08, end, 0)])
+
     def test_empty_preds_no_segments(self):
         preds = mx.zeros((10, 4))
         mx.eval(preds)
