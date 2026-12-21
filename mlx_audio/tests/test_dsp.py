@@ -775,3 +775,33 @@ def test_compute_fbank_kaldi_uses_exact_sample_counts():
         mx.array(x), sample_rate=44100, win_len=1536, win_inc=384, dither=0.0
     )
     assert fbank.shape == (1 + (num_samples - 1536) // 384, 60)
+
+
+@pytest.mark.parametrize("win_length,expected_odd", [(4, 3), (6, 5), (8, 7)])
+@pytest.mark.parametrize("mode", ["edge", "constant"])
+def test_compute_deltas_kaldi_even_win_length(win_length, expected_odd, mode):
+    """Even win_length uses n = (win_length - 1) // 2 and kernel width 2 * n + 1."""
+    import mlx.core as mx
+
+    from mlx_audio.dsp import compute_deltas_kaldi
+
+    rng = np.random.default_rng(11)
+    specgram = mx.array(rng.standard_normal((2, 6, 12)).astype(np.float32))
+    actual = compute_deltas_kaldi(specgram, win_length=win_length, mode=mode)
+    expected = compute_deltas_kaldi(specgram, win_length=expected_odd, mode=mode)
+    assert actual.shape == specgram.shape
+    np.testing.assert_allclose(np.array(actual), np.array(expected), atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("shape", [(4, 0), (0, 8), (2, 4, 0)])
+@pytest.mark.parametrize("mode", ["edge", "constant"])
+def test_compute_deltas_kaldi_empty_input(shape, mode):
+    """Empty spectrograms preserve shape and dtype instead of raising on reshape."""
+    import mlx.core as mx
+
+    from mlx_audio.dsp import compute_deltas_kaldi
+
+    specgram = mx.zeros(shape, dtype=mx.float32)
+    actual = compute_deltas_kaldi(specgram, win_length=5, mode=mode)
+    assert actual.shape == shape
+    assert actual.dtype == specgram.dtype

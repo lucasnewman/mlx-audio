@@ -191,3 +191,33 @@ def test_istft_cache_stays_bounded_and_keeps_recent_entries():
     for num_frames in range(2, 100):
         default.get_norm_buffer(16, 4, 16, window, num_frames)
     assert default.cache_info()["total_cached_items"] <= 2 * default.max_size
+
+
+@pytest.mark.parametrize("center", [False, True])
+@pytest.mark.parametrize("audio_length", [None, 31, 64, 105])
+def test_istft_cache_matches_reference_trimming_and_padding(center, audio_length):
+    """ISTFTCache.istft should match istft/reference_istft center trimming and length padding."""
+    n_fft, hop, num_frames = 32, 4, 17
+    rng = np.random.default_rng(7)
+    spectrum = (
+        rng.normal(size=(n_fft // 2 + 1, num_frames))
+        + 1j * rng.normal(size=(n_fft // 2 + 1, num_frames))
+    ).astype(np.complex64)
+    window = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+
+    cache = ISTFTCache()
+    actual = cache.istft(
+        mx.array(spectrum.real)[None],
+        mx.array(spectrum.imag)[None],
+        n_fft=n_fft,
+        hop_length=hop,
+        win_length=n_fft,
+        window=mx.array(window),
+        center=center,
+        audio_length=audio_length,
+    )[0]
+    expected = reference_istft(
+        spectrum, hop, window, center=center, length=audio_length, normalized=True
+    )
+    assert actual.shape == expected.shape
+    np.testing.assert_allclose(np.array(actual), expected, atol=2e-5, rtol=2e-5)
