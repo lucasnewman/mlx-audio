@@ -73,8 +73,9 @@ for result in results:
 ```
 
 Inputs are processed independently and serially. ``batch_size`` only batches
-chunks within one input. A single language is applied to every input. Streaming
-accepts only one audio input at a time.
+chunks within one input. A single language applies to all inputs; a list with one
+language per input sets them individually. Streaming accepts only one audio input
+at a time.
 
 ### Streaming Transcription
 
