@@ -57,6 +57,12 @@ class AudioPreprocessor(nn.Module):
     def win_length(self) -> int:
         return int(self.config.sample_rate * self.config.window_size)
 
+    def _symmetric_window(self) -> mx.array:
+        window_fn = STR_TO_WINDOW_FN.get(self.config.window.lower())
+        if window_fn is None:
+            raise ValueError(f"Unknown window function: {self.config.window}")
+        return window_fn(self.win_length)
+
     def __call__(self, audio: mx.array) -> mx.array:
         """
         Convert audio waveform to mel spectrogram features.
@@ -94,7 +100,9 @@ class AudioPreprocessor(nn.Module):
                 n_fft=self.config.n_fft,
                 hop_length=self.hop_length,
                 win_length=self.win_length,
-                window=self.config.window,
+                # The reference preprocessor builds its window with
+                # periodic=False, so pass the symmetric window explicitly.
+                window=self._symmetric_window(),
                 center=True,
                 pad_mode="constant",
             )

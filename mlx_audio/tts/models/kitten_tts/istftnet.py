@@ -472,10 +472,10 @@ class MLXSTFT:
         self.win_length = win_length
 
         # torch reference uses hann_window(win_length, periodic=True) for BOTH
-        # analysis and synthesis. Materialize it once: the string path in
-        # dsp.stft resolves "hann" to a SYMMETRIC window, while dsp.istft
-        # builds a periodic one — the mismatch breaks exact COLA inversion
-        # (~3% ripple) and skews the harmonic-source STFT features.
+        # analysis and synthesis. Materialize it once so dsp.stft and
+        # dsp.istft use the same periodic window; a symmetric analysis window
+        # breaks exact COLA inversion (~3% ripple) and skews the
+        # harmonic-source STFT features.
         if isinstance(window, str):
             if window.lower() not in ("hann", "hanning"):
                 raise ValueError(f"Unsupported window: {window}")

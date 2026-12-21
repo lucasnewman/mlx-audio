@@ -230,9 +230,10 @@ class TestMelSpectrogram(unittest.TestCase):
             "Values > 1.0 indicate norm=None is being used.",
         )
 
-        # Reference values from official Qwen3-TTS (slaney norm + slaney scale)
+        # Reference values from official Qwen3-TTS (slaney norm + slaney scale,
+        # periodic torch.hann_window)
         expected_frame0 = np.array(
-            [-0.21803714, 0.06630915, -0.31858957, -0.02480409, -0.4512914, -0.5911693]
+            [-0.21836136, 0.06623207, -0.3198999, -0.02228719, -0.45021504, -0.5894891]
         )
         actual_frame0 = mel_np[0, [0, 1, 2, 63, 126, 127]]
         np.testing.assert_allclose(
