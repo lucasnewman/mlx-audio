@@ -8,11 +8,13 @@ import dataclasses
 import glob
 import importlib
 import importlib.util
+import inspect
 import io
 import json
 import keyword
 import logging
 import re
+from contextlib import suppress
 from pathlib import Path
 from typing import (
     List,
@@ -513,9 +515,17 @@ def base_load_model(
 
     model.eval()
 
-    # Call post-load hook if the model defines one
-    if hasattr(model_class.Model, "post_load_hook"):
-        model = model_class.Model.post_load_hook(model, model_path)
+    hook = getattr(model_class.Model, "post_load_hook", None)
+    if hook is not None:
+        hook_kwargs = {}
+        with suppress(TypeError, ValueError):
+            param = inspect.signature(hook).parameters.get("lazy")
+            if param is not None and param.kind in (
+                param.POSITIONAL_OR_KEYWORD,
+                param.KEYWORD_ONLY,
+            ):
+                hook_kwargs["lazy"] = lazy
+        model = hook(model, model_path, **hook_kwargs)
 
     if missing:
         _warn_unloaded_parameters(model, missing, source_model_path)

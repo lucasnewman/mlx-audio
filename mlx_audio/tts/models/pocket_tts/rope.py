@@ -44,5 +44,19 @@ class RotaryEmbedding(nn.Module):
         super().__init__()
         self.max_period = max_period
 
-    def __call__(self, q: mx.array, k: mx.array, offset: int):
-        return apply_rope(q, k, offset, self.max_period)
+    def __call__(self, q: mx.array, k: mx.array, offset: int | mx.array):
+        if q.shape[1] != 1:
+            return apply_rope(q, k, offset, self.max_period)
+
+        def rotate(x):
+            y = mx.fast.rope(
+                x.swapaxes(1, 2),
+                x.shape[-1],
+                traditional=True,
+                base=self.max_period,
+                scale=1.0,
+                offset=offset,
+            )
+            return y.swapaxes(1, 2)
+
+        return rotate(q), rotate(k)

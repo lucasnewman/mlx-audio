@@ -4,7 +4,6 @@ from typing import ClassVar, NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
-import sentencepiece
 
 from .utils import download_if_necessary
 
@@ -55,14 +54,17 @@ class VoiceNameConditioner(CategoricalConditioner):
             for key in (value, voice_id, name):
                 self._indices[key.lower()] = index
 
-    def for_voice(self, voice: str | None) -> mx.array:
+    def index_for_voice(self, voice: str | None) -> int:
         if voice is None:
             voice = "default"
         if not isinstance(voice, str) or voice.lower() not in self._indices:
             raise ValueError(
                 f"Choose one of the built-in voices: {', '.join(self.names)}"
             )
-        return self(mx.array([self._indices[voice.lower()]], dtype=mx.int32))
+        return self._indices[voice.lower()]
+
+    def for_voice(self, voice: str | None) -> mx.array:
+        return self(mx.array([self.index_for_voice(voice)], dtype=mx.int32))
 
 
 class ContinuousConditioner(nn.Module):
@@ -90,13 +92,18 @@ class ContinuousConditioner(nn.Module):
         phase = values[..., None] * self.scale_factor * self._freqs
         embedding = mx.concatenate([mx.cos(phase), mx.sin(phase)], axis=-1)
         if self.output_proj is not None:
-            embedding = embedding.astype(self.output_proj.weight.dtype)
+            # Quantized linears store packed words. Activations stay floating.
+            dtype = self.output_proj.weight.dtype
+            if mx.issubdtype(dtype, mx.floating):
+                embedding = embedding.astype(dtype)
             embedding = self.output_proj(embedding)
         return embedding
 
 
 class SentencePieceTokenizer:
     def __init__(self, n_bins: int, tokenizer_path: str) -> None:
+        import sentencepiece
+
         logger.info("Loading sentencepiece tokenizer from %s", tokenizer_path)
         tokenizer_path = download_if_necessary(tokenizer_path)
         self.sp = sentencepiece.SentencePieceProcessor(str(tokenizer_path))
@@ -106,9 +113,12 @@ class SentencePieceTokenizer:
                 f"but n_bins={n_bins} was specified"
             )
 
+    def encode_ids(self, text: str) -> list[int]:
+        return self.sp.encode(text, out_type=int)
+
     def __call__(self, text: str) -> TokenizedText:
-        tokens = self.sp.encode(text, out_type=int)
-        return TokenizedText(mx.array(tokens, dtype=mx.int32)[None, :])
+        tokens = self.encode_ids(text)
+        return TokenizedText(mx.array([tokens], dtype=mx.int32))
 
     def decode(self, tokens: list[int]) -> str:
         return self.sp.decode(tokens)
@@ -122,9 +132,12 @@ class HuggingFaceTokenizer:
         if self.tokenizer.get_vocab_size() != n_bins:
             raise ValueError("Tokenizer vocabulary does not match n_bins.")
 
+    def encode_ids(self, text: str) -> list[int]:
+        return self.tokenizer.encode(text, add_special_tokens=False).ids
+
     def __call__(self, text: str) -> TokenizedText:
-        tokens = self.tokenizer.encode(text, add_special_tokens=False).ids
-        return TokenizedText(mx.array(tokens, dtype=mx.int32)[None, :])
+        tokens = self.encode_ids(text)
+        return TokenizedText(mx.array([tokens], dtype=mx.int32))
 
     def decode(self, tokens: list[int]) -> str:
         return self.tokenizer.decode(tokens, skip_special_tokens=False)
