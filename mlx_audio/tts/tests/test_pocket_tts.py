@@ -292,6 +292,37 @@ def test_speaker_condition_is_cached_after_load_and_refreshed_on_reload(config):
         ).item()
 
 
+@pytest.mark.parametrize("quantize", [False, True])
+def test_live_updates_discard_phonon_weights_and_refresh_conditioning(config, quantize):
+    config["conditioners"] = [
+        {"name": "num_speakers", "type": "lut", "lut": {"n_bins": 2, "dim": 32}}
+    ]
+    model = Model(config)
+    model.load_weights(tree_flatten(model.parameters()))
+    old = model._ensure_phonon_warmup()
+    model._compiled_block = object()
+    speaker = model.flow_lm.num_speakers
+    if quantize:
+        nn.quantize(
+            model,
+            bits=4,
+            group_size=32,
+            class_predicate=lambda name, _: name == "flow_lm.num_speakers.output_proj",
+        )
+        assert isinstance(speaker.output_proj, nn.QuantizedLinear)
+    else:
+        projection = {"weight": mx.zeros_like(speaker.output_proj.weight)}
+        model.update({"flow_lm": {"num_speakers": {"output_proj": projection}}})
+
+    assert model._compiled_block is None
+    assert model._phonon_warmup is None
+    assert old._cancelled.is_set()
+    assert model._ensure_phonon_warmup() is not old
+    np.testing.assert_array_equal(
+        model.flow_lm._conditioning_embedding, speaker(mx.array([1]))
+    )
+
+
 def test_lsd_matches_reference_update():
     x = mx.array([[1.0, 2.0]])
     calls = []
@@ -337,7 +368,15 @@ def test_interleaved_generators_keep_their_own_sampling_params(config, monkeypat
     seen = []
 
     def record(*args):
-        seen.append(args[-5:-1])
+        steps, std, clamp, threshold = args[-5:-1]
+        seen.append(
+            (
+                steps,
+                std.item(),
+                None if clamp is None else clamp.item(),
+                threshold.item(),
+            )
+        )
         return model.flow_lm.sample_block(*args)
 
     model._compiled_block = record
@@ -357,7 +396,11 @@ def test_interleaved_generators_keep_their_own_sampling_params(config, monkeypat
         next(second)
         first.close()
         next(second)
-        assert seen == [(2, 0.2, 1.5, 100), (1, 0.9, None, 200), (1, 0.9, None, 200)]
+        assert seen == [
+            (2, pytest.approx(math.sqrt(0.2)), 1.5, 100),
+            (1, pytest.approx(math.sqrt(0.9)), None, 200),
+            (1, pytest.approx(math.sqrt(0.9)), None, 200),
+        ]
     finally:
         first.close()
         second.close()
@@ -367,7 +410,7 @@ def test_interleaved_generators_keep_their_own_sampling_params(config, monkeypat
     third.close()
     assert seen[-1] == (
         defaults.lsd_decode_steps,
-        defaults.temperature,
+        pytest.approx(math.sqrt(defaults.temperature)),
         defaults.noise_clamp,
         defaults.eos_threshold,
     )
@@ -851,6 +894,13 @@ def test_bundled_voice_default_and_unknown_voice(config, tmp_path):
     assert model._resolve_audio_prompt("freya", None, False).name == "Freya.safetensors"
     with pytest.raises(ValueError, match="Available voices"):
         model._resolve_audio_prompt("af_heart", None, False)
+    model.validate_tts_request(input="Hello", voice="freya")
+    assert model.supports_tts_batch(voice="freya")
+    assert not model.supports_tts_batch(voice=str(voices / "Freya.safetensors"))
+    assert not model.supports_tts_batch(voice="hf://example/voices/broken.safetensors")
+    assert not model.supports_tts_batch(ref_audio="reference.wav")
+    with pytest.raises(ValueError, match="Available voices"):
+        model.validate_tts_request(input="Hello", voice="af_heart")
 
 
 @pytest.mark.parametrize(
@@ -1379,6 +1429,38 @@ def test_default_speaker_reuse_is_private_and_tracks_replacement(config, tmp_pat
     another.replace(path)
     assert model._request_state(path, pipeline)["flow_cache"][0].offset == 4
     assert pipeline._speaker is not speaker
+
+
+def test_grouped_sampling_reuses_traces_across_request_values(config, monkeypatch):
+    monkeypatch.setattr(pocket_tts, "_BLOCK_FRAMES", 3)
+    model = Model(config)
+    sample = model.flow_lm.sample_block
+    traces = []
+
+    def trace(*args):
+        traces.append(args[-1])
+        return sample(*args)
+
+    monkeypatch.setattr(model.flow_lm, "sample_block", trace)
+    sentence = model._prepare_sentence("Hello world.", 2)
+
+    def render(temp, clamp, threshold):
+        mx.random.seed(42)
+        state = model.init_state()
+        state["_sampling"] = model._sampling_params(
+            temp, noise_clamp=clamp, eos_threshold=threshold
+        )
+        return list(model._decode_sentence(state, sentence))
+
+    silent_noise = render(0, 1.0, 100)
+    noisy = render(0.8, 2.0, 200)
+    assert len(silent_noise) == len(noisy) == sentence.limit
+    assert not mx.array_equal(
+        mx.concatenate(silent_noise), mx.concatenate(noisy)
+    ).item()
+    assert len(render(0.5, 1.5, -100)) == 2
+    # One trace each for the first frame and subsequent blocks.
+    assert traces == [1, 3]
 
 
 def test_pending_warmup_skips_temporary_graph_and_preserves_rng(config, monkeypatch):

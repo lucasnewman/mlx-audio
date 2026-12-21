@@ -154,6 +154,7 @@ class Model(nn.Module):
         self._sampling_params()
         self._compiled_block = None
         self._phonon_warmup = None
+        self._needs_weight_refresh = True
 
         if (
             config.fuser.get("cross")
@@ -239,25 +240,48 @@ class Model(nn.Module):
         if self._phonon_warmup is None:
             from .phonon import Warmup
 
+            self._refresh_generation_weights()
             self._phonon_warmup = Warmup(self, _BLOCK_FRAMES, eager=eager)
         return self._phonon_warmup
 
-    def load_weights(self, weights, strict: bool = True):
+    def _invalidate_generation_cache(self):
         self._compiled_block = None
-        # A running worker owns its old weights. Discard its result on reload.
+        self._needs_weight_refresh = True
+        self.flow_lm._conditioning_embedding = None
+        # A running worker owns its old weights. Discard its result on any update.
         if self._phonon_warmup is not None:
             self._phonon_warmup.cancel()
             self._phonon_warmup = None
-        m = super().load_weights(weights, strict=strict)
+
+    def update(self, parameters, strict: bool = True):
+        # Conversion also calls update() to donate weights. Only materialize
+        # derived values when loading a checkpoint or starting inference.
+        self._invalidate_generation_cache()
+        return super().update(parameters, strict=strict)
+
+    def update_modules(self, modules, strict: bool = True):
+        # nn.quantize replaces modules without going through load_weights().
+        self._invalidate_generation_cache()
+        return super().update_modules(modules, strict=strict)
+
+    def load_weights(self, weights, strict: bool = True):
+        self._invalidate_generation_cache()
+        super().load_weights(weights, strict=strict)
+        self._refresh_generation_weights()
+        return self
+
+    def _refresh_generation_weights(self):
+        if not self._needs_weight_refresh:
+            return
 
         def _filter_fn(module, name, _):
             if isinstance(module, ConvTranspose1d) and name == "weight":
                 module.update_in_place()
             return True
 
-        m.filter_and_map(_filter_fn)
+        self.filter_and_map(_filter_fn)
         self.flow_lm.cache_conditioning()
-        return m
+        self._needs_weight_refresh = False
 
     def load_from_config(self, strict: bool = True):
         from dataclasses import asdict
@@ -471,6 +495,7 @@ class Model(nn.Module):
             )
             return
 
+        self._refresh_generation_weights()
         self.mimi.reset_state()
         self._run_flow_lm(model_state=model_state, text_tokens=tokens)
 
@@ -497,6 +522,15 @@ class Model(nn.Module):
                 block = mx.compile(block, inputs=self.flow_lm)
                 self._compiled_block = block
 
+        # MLX specializes on Python scalars. Keep only loop counts static and
+        # take the square root before rounding to FP32, as in single-step sampling.
+        std = mx.array(sampling.temperature**0.5, mx.float32)
+        clamp = (
+            None
+            if sampling.noise_clamp is None
+            else mx.array(sampling.noise_clamp, mx.float32)
+        )
+        threshold = mx.array(sampling.eos_threshold, mx.float32)
         start = 0
         stop = max_gen_len
         while start < max_gen_len:
@@ -510,9 +544,9 @@ class Model(nn.Module):
                 model_state.get("voice_embedding"),
                 mx.random.state[0],
                 sampling.lsd_decode_steps,
-                sampling.temperature,
-                sampling.noise_clamp,
-                sampling.eos_threshold,
+                std,
+                clamp,
+                threshold,
                 count,
             )
             prev = latents[:, -1:]
@@ -657,6 +691,32 @@ class Model(nn.Module):
         finally:
             if warmup is not None:
                 warmup.resume()
+
+    def validate_tts_request(
+        self, *, input: str, voice=None, ref_audio=None, temperature=None, **kwargs
+    ) -> None:
+        """Reject invalid server requests before they join another user's batch."""
+        if not input.strip():
+            raise ValueError("Text prompt cannot be empty")
+        self._sampling_params(temperature, **kwargs)
+        # Leave reference decoding to the server. Built-in voices reject
+        # references before attempting any file or network access.
+        if self.flow_lm.voice_name is not None:
+            prompt = self._resolve_audio_prompt(voice, ref_audio, False)
+            self.flow_lm.voice_name.index_for_voice(prompt)
+        elif ref_audio is None and voice:
+            self._resolve_audio_prompt(voice, None, False)
+
+    def supports_tts_batch(
+        self, *, voice=None, ref_audio=None, ref_text=None, stream=False, **kwargs
+    ) -> bool:
+        if stream or ref_audio is not None or ref_text is not None:
+            return False
+        # A caller-supplied path or URL can still fail at read time. Only
+        # auto-batch built-in voices and files bundled with the checkpoint.
+        if voice and self.flow_lm.voice_name is None:
+            return isinstance(self._resolve_audio_prompt(voice, None, False), Path)
+        return True
 
     def batch_generate(
         self,

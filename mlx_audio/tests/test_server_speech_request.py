@@ -67,6 +67,37 @@ def test_speech_request_ref_fields_default_to_none():
     assert request.ref_text is None
 
 
+@pytest.mark.parametrize(
+    "invalid,detail",
+    [
+        ({"input": "   "}, "empty"),
+        ({"voice": "Typo"}, "built-in voices"),
+        ({"temperature": -1}, "temperature"),
+    ],
+)
+def test_phonon_rejects_invalid_requests_before_batching(
+    client, model, invalid, detail
+):
+    from mlx_audio.tts.models.pocket_tts import Model
+    from mlx_audio.tts.models.pocket_tts.conditioners import VoiceNameConditioner
+
+    phonon = Model.__new__(Model)
+    phonon.temp, phonon.lsd_decode_steps = 0.8, 1
+    phonon.noise_clamp, phonon.eos_threshold = None, 4
+    phonon.flow_lm = SimpleNamespace(
+        voice_name=VoiceNameConditioner(
+            {"n_bins": 1, "dim": 4, "possible_values": ["Tilly"]}, 4
+        )
+    )
+    phonon.generate = model.generate
+    model_provider.load_model.return_value = phonon
+    response = _speak(client, **invalid)
+    assert response.status_code == 400
+    assert detail in response.json()["detail"]
+    model.generate.assert_not_called()
+    assert _speak(client, voice="tilly").content.startswith(b"RIFF")
+
+
 @pytest.mark.parametrize("prefix", ["", "data:audio/wav;base64,"])
 @pytest.mark.parametrize("stream", [False, True])
 def test_inline_reference_matches_file_for_qwen(

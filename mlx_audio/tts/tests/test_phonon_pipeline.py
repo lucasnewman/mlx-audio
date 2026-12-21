@@ -103,7 +103,9 @@ def test_supported_layout_rejects_incompatible_flow_and_codec(flow_type, width, 
         gelu="erf",
         sample_rate=24000,
         frame_rate=12.5,
-        seanet=SimpleNamespace(ratios=[6, 5, 4]),
+        seanet=SimpleNamespace(
+            ratios=[6, 5, 4], n_residual_layers=1, pad_mode="constant"
+        ),
     )
     voice = SimpleNamespace(names=range(9)) if flow_type == "lsd" else None
     model = SimpleNamespace(
@@ -116,6 +118,8 @@ def test_supported_layout_rejects_incompatible_flow_and_codec(flow_type, width, 
         (flow.flow, "depth", 5),
         (codec.transformer, "context", 128),
         (codec.seanet, "ratios", [6, 4, 5]),
+        (codec.seanet, "n_residual_layers", 2),
+        (codec.seanet, "pad_mode", "edge"),
         (model.flow_lm, "voice_name", SimpleNamespace(names=range(8))),
     ]:
         original = getattr(obj, attr)

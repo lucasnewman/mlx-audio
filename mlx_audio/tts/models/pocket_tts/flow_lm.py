@@ -100,6 +100,30 @@ class FlowLMModel(nn.Module):
         voice_embedding: mx.array | None = None,
         noise_key: mx.array | None = None,
     ) -> tuple[mx.array, mx.array]:
+        return self._sample(
+            sequence,
+            text_embeddings,
+            cache,
+            lsd_decode_steps,
+            temp**0.5,
+            noise_clamp,
+            eos_threshold,
+            voice_embedding,
+            noise_key,
+        )
+
+    def _sample(
+        self,
+        sequence: mx.array,
+        text_embeddings: mx.array,
+        cache,
+        lsd_decode_steps: int,
+        std: float | mx.array,
+        noise_clamp: float | mx.array | None,
+        eos_threshold: float | mx.array,
+        voice_embedding: mx.array | None,
+        noise_key: mx.array | None,
+    ) -> tuple[mx.array, mx.array]:
         bos = self.bos_emb[None, None, :]
         sequence = mx.where(mx.isnan(sequence), bos, sequence)
         input_ = self.input_linear(sequence)
@@ -114,7 +138,6 @@ class FlowLMModel(nn.Module):
         out_eos = self.out_eos(transformer_out) > eos_threshold
 
         noise_shape = transformer_out.shape[:-1] + (self.ldim,)
-        std = temp**0.5
         noise = (
             mx.random.normal(
                 shape=noise_shape, dtype=transformer_out.dtype, key=noise_key
@@ -137,9 +160,9 @@ class FlowLMModel(nn.Module):
         voice: mx.array | None,
         key: mx.array,
         steps: int,
-        temp: float,
-        clamp: float | None,
-        threshold: float,
+        std: mx.array,
+        clamp: mx.array | None,
+        threshold: mx.array,
         count: int,
     ) -> tuple[mx.array, mx.array, list[tuple[mx.array, mx.array]]]:
         """Run dependent flow steps without a host read between predictions."""
@@ -155,12 +178,12 @@ class FlowLMModel(nn.Module):
             # Match MLX's per-call split so batching preserves the noise
             # sequence used by the one-frame sampler.
             key, subkey = mx.random.split(key)
-            x, stop = self(
+            x, stop = self._sample(
                 sequence=prev,
                 text_embeddings=empty,
                 cache=caches,
                 lsd_decode_steps=steps,
-                temp=temp,
+                std=std,
                 noise_clamp=clamp,
                 eos_threshold=threshold,
                 voice_embedding=voice,

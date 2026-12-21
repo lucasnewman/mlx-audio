@@ -52,6 +52,8 @@ def supported_layout(model) -> tuple[int, int] | None:
         and mimi.sample_rate == 24000
         and mimi.frame_rate == 12.5
         and tuple(mimi.seanet.ratios) == _UPSAMPLE_RATIOS
+        and mimi.seanet.n_residual_layers == 1
+        and mimi.seanet.pad_mode == "constant"
     ):
         return None
     return width, ff_dim
