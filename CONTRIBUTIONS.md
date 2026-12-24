@@ -78,3 +78,9 @@ This file acknowledges the original authors and contributors of models ported to
 - **Copyright**: Fermion Research; NVIDIA
 - **License**: Apache-2.0 (adapted code); CC-BY-4.0 (weights)
 - **MLX Port**: [@atesahmet0](https://github.com/atesahmet0)
+
+## Libra-TTS (Text-to-Speech)
+
+- **Original**: [Ekam/Libra-TTS](https://huggingface.co/Ekam/Libra-TTS) · [ekambrar100/Libra-TTS](https://github.com/ekambrar100/Libra-TTS)
+- **License**: Apache-2.0 (code and weights)
+- **Base Architecture**: Distilled from Qwen3-TTS-12Hz-1.7B with bundled 12 Hz causal codec decoder

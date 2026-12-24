@@ -27,6 +27,8 @@ MODEL_REMAPPING = {
     "breeze": "breeze_tts",
     "breeze-tts": "breeze_tts",
     "breeze_tts": "breeze_tts",
+    "libra-tts": "libra_tts",
+    "libra_tts": "libra_tts",
     "qwen3_tts": "qwen3_tts",
     "outetts": "outetts",
     "spark": "spark",
@@ -314,6 +316,7 @@ def convert(
         "*.safetensors",
         "*.yaml",
         "*.txt",
+        "*.tsv",
         "*.jinja",
     ]:
         files = glob.glob(str(model_path / pattern))
