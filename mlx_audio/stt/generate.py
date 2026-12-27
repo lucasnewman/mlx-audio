@@ -12,7 +12,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_audio.stt.models.base import STTOutput
-from mlx_audio.stt.utils import load_model, wired_limit
+from mlx_audio.stt.utils import _filter_generate_kwargs, load_model, wired_limit
 
 
 def parse_args(argv: Optional[List[str]] = None):
@@ -327,19 +327,10 @@ def _transcribe(
         kwargs["text"] = text
 
     parameters = inspect.signature(model.generate).parameters
-    accepts_kwargs = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
-    )
     for key, value in (_cli_defaults or {}).items():
         if key in parameters:
             kwargs.setdefault(key, value)
-    if verbose or "verbose" in parameters:
-        kwargs.setdefault("verbose", verbose)
-    kwargs = {
-        k: v
-        for k, v in kwargs.items()
-        if k in parameters or (accepts_kwargs and v is not None)
-    }
+    kwargs = _filter_generate_kwargs(parameters, kwargs, verbose)
 
     stream = kwargs.get("stream", False)
     if not stream and "generation_stream" in parameters:

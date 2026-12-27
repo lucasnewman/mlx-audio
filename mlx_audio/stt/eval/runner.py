@@ -11,7 +11,7 @@ from typing import Any, Iterable, Optional, TypeVar, Union
 import mlx.nn as nn
 from tqdm import tqdm
 
-from mlx_audio.stt.utils import load_model
+from mlx_audio.stt.utils import _filter_generate_kwargs, load_model
 
 from .normalize import normalize_for_wer
 from .schema import STTEvalSample
@@ -242,19 +242,10 @@ def _transcribe_sample(
     verbose: bool,
 ) -> str:
     parameters = inspect.signature(model_obj.generate).parameters
-    accepts_kwargs = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
-    )
     call_kwargs = dict(gen_kwargs)
     if language is not None:
         call_kwargs.setdefault("language", language)
-    if verbose or "verbose" in parameters:
-        call_kwargs.setdefault("verbose", verbose)
-    call_kwargs = {
-        k: v
-        for k, v in call_kwargs.items()
-        if k in parameters or (accepts_kwargs and v is not None)
-    }
+    call_kwargs = _filter_generate_kwargs(parameters, call_kwargs, verbose)
 
     result = model_obj.generate(str(audio_path), **call_kwargs)
     return _extract_text(result)

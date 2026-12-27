@@ -1,4 +1,5 @@
 import contextlib
+import inspect
 from pathlib import Path
 from typing import Any, List, Optional, Union
 
@@ -15,6 +16,20 @@ from mlx_audio.utils import (
 )
 
 SAMPLE_RATE = 16000
+
+
+def _filter_generate_kwargs(parameters, kwargs, verbose):
+    """Keep explicit options for **kwargs models without forwarding unset defaults."""
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+    )
+    if verbose or "verbose" in parameters:
+        kwargs.setdefault("verbose", verbose)
+    return {
+        k: v
+        for k, v in kwargs.items()
+        if k in parameters or (accepts_kwargs and v is not None)
+    }
 
 
 def merge_hotwords(base: Optional[str], hotwords: Optional[List[str]]) -> Optional[str]:
