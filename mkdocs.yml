@@ -97,6 +97,7 @@ nav:
       - MOSS-TTS: models/tts/moss-tts.md
       - Voxtral TTS: models/tts/voxtral-tts.md
       - VoxCPM2: models/tts/voxcpm2.md
+      - Orpheus: models/tts/orpheus.md
       - Svara TTS: models/tts/svara.md
       - rumik-oss 1: models/tts/rumik-oss.md
       - KugelAudio: models/tts/kugelaudio.md
