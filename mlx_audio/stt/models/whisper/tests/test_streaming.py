@@ -4,6 +4,13 @@ import numpy as np
 import pytest
 
 
+@pytest.fixture
+def whisper_model():
+    from mlx_audio.stt.utils import load_model
+
+    return load_model("mlx-community/whisper-tiny-asr-fp16")
+
+
 class TestStreamingConfig:
     """Test StreamingConfig dataclass."""
 
@@ -184,14 +191,6 @@ class TestShouldEmit:
 class TestStreamingDecoder:
     """Test StreamingDecoder class."""
 
-    @pytest.fixture
-    def whisper_model(self):
-        """Load a small Whisper model for integration tests."""
-        from mlx_audio.stt.utils import load_model
-
-        # Use tiny model for fast tests
-        return load_model("mlx-community/whisper-tiny-asr-fp16")
-
     def test_initialization(self, whisper_model):
         """StreamingDecoder initializes with model and config."""
         from mlx_audio.stt.models.whisper.streaming import (
@@ -257,13 +256,6 @@ class TestDecodeChunk:
     """Test streaming decode_chunk method."""
 
     @pytest.fixture
-    def whisper_model(self):
-        """Load a small Whisper model."""
-        from mlx_audio.stt.utils import load_model
-
-        return load_model("mlx-community/whisper-tiny-asr-fp16")
-
-    @pytest.fixture
     def sample_audio(self):
         """Create sample audio for testing."""
         # 1 second of silence at 16kHz
@@ -314,13 +306,6 @@ class TestGenerateStreaming:
     """Test Model.generate_streaming() method."""
 
     @pytest.fixture
-    def whisper_model(self):
-        """Load Whisper model."""
-        from mlx_audio.stt.utils import load_model
-
-        return load_model("mlx-community/whisper-tiny-asr-fp16")
-
-    @pytest.fixture
     def sample_audio_file(self, tmp_path):
         """Create a sample audio file."""
         from mlx_audio.audio_io import write as audio_write
@@ -363,13 +348,6 @@ class TestGenerateStreaming:
 @pytest.mark.requires_weights
 class TestStreamingIntegration:
     """Integration tests with real audio."""
-
-    @pytest.fixture
-    def whisper_model(self):
-        """Load Whisper model."""
-        from mlx_audio.stt.utils import load_model
-
-        return load_model("mlx-community/whisper-tiny-asr-fp16")
 
     @pytest.fixture
     def speech_audio(self, tmp_path):
@@ -441,12 +419,6 @@ class TestModuleExports:
 
 class TestSharedHelpers:
     """Test shared helper methods."""
-
-    @pytest.fixture
-    def whisper_model(self):
-        from mlx_audio.stt.utils import load_model
-
-        return load_model("mlx-community/whisper-tiny-asr-fp16")
 
     @pytest.mark.requires_weights
     def test_prepare_audio_from_path(self, whisper_model, tmp_path):
