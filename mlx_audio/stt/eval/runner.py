@@ -68,7 +68,7 @@ def run_stt_wer_eval(
         predictions_file = open(predictions_path, "a", encoding="utf-8")
 
     try:
-        sample_iterable = _limit_iterable(samples, limit)
+        sample_iterable = itertools.islice(samples, limit)
         total = expected_count
         if total is None:
             total = limit
@@ -219,10 +219,6 @@ def _validate_metrics(metrics: Optional[Iterable[str]]) -> list[str]:
         raise ValueError(f"Unsupported metric(s): {requested}. Supported: {supported}.")
 
     return list(dict.fromkeys(normalized))
-
-
-def _limit_iterable(iterable: Iterable[T], limit: Optional[int]) -> Iterator[T]:
-    return itertools.islice(iterable, limit)
 
 
 def _batched(iterable: Iterable[T], batch_size: int) -> Iterator[list[T]]:
