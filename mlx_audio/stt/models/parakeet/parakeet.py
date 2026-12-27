@@ -347,6 +347,7 @@ class Model(nn.Module):
 
         all_tokens = []
         previous_text = ""
+        emitted_tokens = 0
 
         for start in tqdm(
             range(0, total_samples, step_samples),
@@ -409,9 +410,11 @@ class Model(nn.Module):
             progress = end / total_samples
             audio_position = end / sample_rate
 
-            # Get start and end times from tokens
-            start_time = all_tokens[0].start if all_tokens else 0.0
-            end_time = all_tokens[-1].end if all_tokens else audio_position
+            # Time only the tokens whose text is sent here
+            new_tokens = settled_tokens[emitted_tokens:]
+            emitted_tokens = len(settled_tokens)
+            end_time = settled_tokens[-1].end if settled_tokens else 0.0
+            start_time = new_tokens[0].start if new_tokens else end_time
 
             # Get token IDs
             token_ids = [t.id for t in all_tokens]

@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import mlx.core as mx
+import pytest
 
 from mlx_audio.stt.models.nemo.alignment import (
     AlignedToken,
@@ -49,3 +50,22 @@ def test_deltas_join_to_the_final_text_when_a_merge_rewrites_the_tail():
 
     assert "".join(result.text for result in results) == "The bell rang seven times"
     assert results[0].text == "The"
+
+
+def test_times_cover_only_the_text_in_each_result():
+    model = ScriptedWindows(
+        [
+            [(1, "The", 0.2, 0.5), (2, " bell", 3.6, 0.4)],
+            [(3, " rang", 0.7, 0.4)],
+        ]
+    )
+    audio = mx.ones((7 * SAMPLE_RATE,), dtype=mx.float32)
+
+    results = list(
+        model.generate(audio, chunk_duration=5.0, overlap_duration=1.0, stream=True)
+    )
+
+    assert [result.text for result in results] == ["The", " bell rang"]
+    times = [(result.start_time, result.end_time) for result in results]
+    assert times[0] == pytest.approx((0.2, 0.7))
+    assert times[1] == pytest.approx((3.6, 5.1))
