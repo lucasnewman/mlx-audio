@@ -16,6 +16,7 @@ import subprocess
 import time
 import uuid
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
@@ -1212,6 +1213,22 @@ async def tts_voices(model: Optional[str] = None):
     }
 
 
+# Keep upload decoding separate from the default executor used for inference results.
+_upload_executor = ThreadPoolExecutor(max_workers=2)
+
+
+def _decode_upload(data: bytes):
+    with io.BytesIO(data) as buffer:
+        return audio_read(buffer, always_2d=False)
+
+
+async def _read_upload(file: UploadFile):
+    data = await file.read()
+    return await asyncio.get_running_loop().run_in_executor(
+        _upload_executor, _decode_upload, data
+    )
+
+
 @app.post("/v1/audio/transcriptions")
 async def stt_transcriptions(
     request: Request,
@@ -1267,10 +1284,7 @@ async def stt_transcriptions(
         word_timestamps=word_timestamps,
         timestamp_granularities=timestamp_granularities,
     )
-    data = await file.read()
-    tmp = io.BytesIO(data)
-    audio, sr = audio_read(tmp, always_2d=False)
-    tmp.close()
+    audio, sr = await _read_upload(file)
 
     await _preflight_model_load(payload.model)
 
@@ -1353,10 +1367,7 @@ async def audio_separations(
     Returns:
         JSON with base64-encoded target and residual audio, plus sample rate
     """
-    data = await file.read()
-    tmp = io.BytesIO(data)
-    audio, sr = audio_read(tmp, always_2d=False)
-    tmp.close()
+    audio, sr = await _read_upload(file)
 
     handle = get_inference_broker().submit(
         endpoint_kind="separation",
