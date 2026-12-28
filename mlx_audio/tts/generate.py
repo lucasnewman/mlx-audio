@@ -152,16 +152,35 @@ def _model_preserves_ref_audio_paths(model: nn.Module) -> bool:
 
 # Whitespace lets us check the preceding word for an ASCII sentence end.
 # CJK punctuation ends a sentence without requiring whitespace.
-_SENTENCE_END = re.compile(r"\s+|[。！？]+[”’」』）]*")
+_CJK_SUFFIX = re.compile(r"[。！？”’」』）]*")
+_SENTENCE_END = re.compile(r"\s+|[。！？]" + _CJK_SUFFIX.pattern)
 
 
 def iter_sentences(chunks: Iterable[str]) -> Iterator[str]:
     """Buffer streamed text chunks and yield each sentence once it is complete."""
     sentence = []
     word = []
+    pending_cjk = False
+
+    def flush() -> Iterator[str]:
+        text = "".join(sentence).strip()
+        sentence.clear()
+        if re.search(r"\w", text):
+            yield text
+
     for chunk in chunks:
         start = 0
-        for match in _SENTENCE_END.finditer(chunk):
+        if pending_cjk:
+            # A chunk can split a run of punctuation or its closing quotes.
+            start = _CJK_SUFFIX.match(chunk).end()
+            if start:
+                sentence.append(chunk[:start])
+            if start == len(chunk):
+                continue
+            yield from flush()
+            pending_cjk = False
+
+        for match in _SENTENCE_END.finditer(chunk, start):
             # Keep the last word across chunks so "3." + "5" stays together.
             word.append(chunk[start : match.start()])
             last_word = "".join(word)
@@ -169,22 +188,20 @@ def iter_sentences(chunks: Iterable[str]) -> Iterator[str]:
             separator = match.group()
             sentence.extend((last_word, separator))
             start = match.end()
+            if start == len(chunk) and not separator.isspace():
+                pending_cjk = True
+                break
             if (
                 separator.isspace()
                 and "\n" not in separator
                 and not last_word.rstrip("\"'”’»)]").endswith((".", "!", "?"))
             ):
                 continue
-            text = "".join(sentence).strip()
-            sentence.clear()
-            if re.search(r"\w", text):
-                yield text
+            yield from flush()
         if start < len(chunk):
             word.append(chunk[start:])
     sentence.extend(word)
-    text = "".join(sentence).strip()
-    if re.search(r"\w", text):
-        yield text
+    yield from flush()
 
 
 def _generate_from_text_stream(
@@ -600,6 +617,7 @@ def parse_args():
     )
     parser.add_argument(
         "--instruct",
+        "--instruction",
         type=str,
         default=None,
         help="Instruction for CustomVoice (emotion/style) or VoiceDesign (voice description)",
@@ -612,6 +630,7 @@ def parse_args():
     )
     parser.add_argument(
         "--cfg_scale",
+        "--cfg-scale",
         type=float,
         default=None,
         help="Classifier-free guidance scale. Defaults to the model configuration.",
@@ -681,6 +700,7 @@ def parse_args():
     )
     parser.add_argument(
         "--ref_audio",
+        "--ref-audio",
         type=str,
         action="append",
         default=None,
@@ -688,6 +708,7 @@ def parse_args():
     )
     parser.add_argument(
         "--ref_text",
+        "--ref-text",
         type=str,
         action="append",
         default=None,

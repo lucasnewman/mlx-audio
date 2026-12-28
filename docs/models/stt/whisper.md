@@ -66,6 +66,7 @@ result = model.generate("audio.wav", return_timestamps=False)
     mlx_audio.stt.generate \
       --model mlx-community/whisper-large-v3-turbo-asr-fp16 \
       --audio audio.wav \
+      --output-path transcript \
       --verbose
     ```
 
@@ -75,6 +76,7 @@ result = model.generate("audio.wav", return_timestamps=False)
     mlx_audio.stt.generate \
       --model mlx-community/whisper-large-v3-turbo-asr-fp16 \
       --audio audio.wav \
+      --output-path transcript \
       --verbose \
       --gen-kwargs '{"word_timestamps": true}'
     ```

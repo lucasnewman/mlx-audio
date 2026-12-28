@@ -96,6 +96,7 @@ nav:
       - Fish Audio Drama 3: models/tts/fish-drama3.md
       - MOSS-TTS: models/tts/moss-tts.md
       - Voxtral TTS: models/tts/voxtral-tts.md
+      - Caramel-2: models/tts/caramel.md
       - VoxCPM2: models/tts/voxcpm2.md
       - Svara TTS: models/tts/svara.md
       - rumik-oss 1: models/tts/rumik-oss.md

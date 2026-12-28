@@ -1,3 +1,4 @@
+import weakref
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -31,6 +32,16 @@ def unloaded_model(model_path=None):
     model.repo_id = None
     model._pipelines = {}
     return model
+
+
+def test_cached_pipeline_does_not_keep_evicted_model_alive():
+    model = unloaded_model()
+    pipeline = model._get_pipeline("p")
+    assert pipeline.model.config is model.config
+
+    model_ref = weakref.ref(model)
+    del model
+    assert model_ref() is None
 
 
 def test_named_voice_uses_the_loaded_snapshot_without_hub_access(tmp_path, monkeypatch):

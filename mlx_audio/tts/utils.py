@@ -35,6 +35,8 @@ MODEL_REMAPPING = {
     "voxcpm": "voxcpm",
     "voxcpm1.5": "voxcpm",
     "voxcpm2": "voxcpm2",
+    "caramel": "caramel",
+    "caramel-2": "caramel",
     "vibevoice_streaming": "vibevoice",
     "chatterbox_turbo": "chatterbox_turbo",
     "soprano": "soprano",

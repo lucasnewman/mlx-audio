@@ -193,5 +193,91 @@ class ChatterboxT3InferenceParityTest(unittest.TestCase):
                 self.assertEqual(mx.isfinite(filtered).tolist(), [expected])
 
 
+class ChatterboxPerthWatermarkTest(unittest.TestCase):
+    @staticmethod
+    def _stubs():
+        from mlx_audio.tts.models.chatterbox.chatterbox import Conditionals, Model
+        from mlx_audio.tts.models.chatterbox.t3.cond_enc import T3Cond
+        from mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo import (
+            ChatterboxTurboTTS,
+        )
+
+        cb_t3 = SimpleNamespace(
+            hp=SimpleNamespace(start_text_token=1, stop_text_token=2),
+            inference=lambda **_: mx.array([[10, 11, 12]], dtype=mx.int32),
+        )
+        cb_conds = Conditionals(
+            T3Cond(
+                speaker_emb=mx.zeros((1, 4)),
+                cond_prompt_speech_tokens=mx.zeros((1, 2), dtype=mx.int32),
+                emotion_adv=mx.ones((1, 1, 1)) * 0.1,
+            ),
+            {},
+        )
+        cb = Model(
+            config_or_t3=cb_t3,
+            s3gen=lambda **_: mx.array([[0.1, 0.2, 0.3, 0.4]], dtype=mx.float32),
+            ve=SimpleNamespace(),
+            conds=cb_conds,
+        )
+        cb.tokenizer = SimpleNamespace(
+            text_to_tokens=lambda _: mx.array([[3, 4]], dtype=mx.int32)
+        )
+
+        tb_t3 = SimpleNamespace(
+            hp=SimpleNamespace(stop_speech_token=6562),
+            inference_turbo=lambda **_: mx.array([[10, 11]], dtype=mx.int32),
+        )
+        tb_s3 = SimpleNamespace(
+            inference=lambda **_: (
+                mx.array([[0.25, -0.25, 0.5]], dtype=mx.float32),
+                None,
+            )
+        )
+        tb = ChatterboxTurboTTS(
+            tb_t3, tb_s3, SimpleNamespace(), s3tokenizer=SimpleNamespace()
+        )
+        tb.tokenizer = lambda text, **_: SimpleNamespace(
+            input_ids=np.array([[1, 2]], dtype=np.int32)
+        )
+        tb._conds = SimpleNamespace(t3=None, gen={})
+        return ("chatterbox", cb), ("chatterbox_turbo", tb)
+
+    def test_perth_watermark_applied_when_installed_and_optional(self):
+        import sys
+
+        for name, model in self._stubs():
+            with self.subTest(model=name):
+                calls = []
+                fake_perth = SimpleNamespace(
+                    PerthImplicitWatermarker=MagicMock(
+                        side_effect=lambda: SimpleNamespace(
+                            apply_watermark=lambda wav, sample_rate: (
+                                calls.append(sample_rate) or (wav + 0.125)
+                            )
+                        )
+                    )
+                )
+                with patch.dict(sys.modules, {"perth": fake_perth}):
+                    marked = list(model.generate("Hello."))[0].audio
+                    marked2 = list(model.generate("Hello."))[0].audio
+                    raw = list(model.generate("Hello.", watermark=False))[0].audio
+                self.assertEqual(fake_perth.PerthImplicitWatermarker.call_count, 1)
+                self.assertEqual(calls, [model.sample_rate, model.sample_rate])
+                np.testing.assert_allclose(
+                    np.asarray(marked), np.asarray(raw) + 0.125, atol=1e-6
+                )
+                np.testing.assert_allclose(
+                    np.asarray(marked2), np.asarray(marked), atol=1e-6
+                )
+
+        for name, model in self._stubs():
+            with self.subTest(model=f"{name}_missing"):
+                with patch.dict(sys.modules, {"perth": None}):
+                    out = list(model.generate("Hello."))[0].audio
+                self.assertIs(model._watermarker, False)
+                self.assertGreater(out.size, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
