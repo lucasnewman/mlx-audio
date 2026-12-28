@@ -5,6 +5,7 @@ A comprehensive text preprocessing library for NLP pipelines.
 
 import re
 import unicodedata
+from decimal import Decimal
 from typing import Optional
 
 # ─────────────────────────────────────────────
@@ -166,7 +167,8 @@ def float_to_words(value, decimal_sep: str = "point") -> str:
         "3.10" → "three point one zero"
         1.007  → "one point zero zero seven"
     """
-    text = value if isinstance(value, str) else f"{value}"
+    # Decimal keeps small floats out of exponent form (0.00001, not 1e-05).
+    text = value if isinstance(value, str) else f"{Decimal(str(value)):f}"
     negative = text.startswith("-")
     if negative:
         text = text[1:]
@@ -182,6 +184,11 @@ def float_to_words(value, decimal_sep: str = "point") -> str:
         result = number_to_words(int(text))
 
     return f"negative {result}" if negative else result
+
+
+def _parse_int(text: str) -> int:
+    """Parse an integer that may use comma grouping ("1,200" → 1200)."""
+    return int(text.replace(",", ""))
 
 
 def roman_to_int(s: str) -> int:
@@ -207,18 +214,25 @@ _RE_MENTION = re.compile(r"@\w+")
 _RE_HTML = re.compile(r"<[^>]+>")
 _RE_SPACES = re.compile(r"\s+")
 
+# Whole number, optionally grouped with commas: 1200, 1,200, 1,00,000.
+# A comma only counts between digit groups, so "$, €" holds no number and
+# "1,2,3" stays three numbers. Never starts in the middle of a digit run.
+_INT = r"(?<!\d)(?:\d{1,3}(?:,\d{2,3})*,\d{3}(?!\d)|\d+)"
+_NUM = rf"{_INT}(?:\.\d+)?"
+
 # Number: do NOT match a leading minus if it is immediately preceded by a letter
-# (handles "gpt-3", "gpl-3", "v-2" etc.)
-_RE_NUMBER = re.compile(r"(?<![a-zA-Z])-?[\d,]+(?:\.\d+)?")
+# (handles "gpt-3", "gpl-3", "v-2" etc.). Digits attached to a letter are left
+# whole ("x86", "v2.0").
+_RE_NUMBER = re.compile(rf"(?<![a-zA-Z])(?<!\d\.)-?{_NUM}")
 
 # Ordinals: 1st, 2nd, 3rd, 4th … 21st, 101st …
-_RE_ORDINAL = re.compile(r"\b(\d+)(st|nd|rd|th)\b", re.IGNORECASE)
+_RE_ORDINAL = re.compile(rf"\b({_INT})(st|nd|rd|th)\b", re.IGNORECASE)
 
 # Percentages: 50%, 3.5%
-_RE_PERCENT = re.compile(r"(-?[\d,]+(?:\.\d+)?)\s*%")
+_RE_PERCENT = re.compile(rf"(-?{_NUM})\s*%")
 
 # Currency: $100, €1,200.50, £50, $85K, $2.5M (optional scale suffix)
-_RE_CURRENCY = re.compile(r"([$€£¥₹₩₿])\s*([\d,]+(?:\.\d+)?)\s*([KMBT])?(?![a-zA-Z\d])")
+_RE_CURRENCY = re.compile(rf"([$€£¥₹₩₿])\s*({_NUM})\s*([KMBT])?(?![a-zA-Z\d])")
 
 # Time: 3:30pm, 14:00, 3:30 AM — requires 2-digit minutes so "3:0" (score) doesn't match.
 # Whitespace before am/pm is only consumed when am/pm is present, so a bare time
@@ -228,7 +242,7 @@ _RE_TIME = re.compile(
 )
 
 # Ranges: 10-20, 100-200 (both sides numeric, hyphen between them)
-_RE_RANGE = re.compile(r"(?<!\w)(\d+)-(\d+)(?!\w)")
+_RE_RANGE = re.compile(rf"(?<!\w)({_INT})-({_INT})(?!\w)")
 
 # Version/model names: gpt-3, gpt-3.5, v2.0, Python-3.10, GPL-3
 # Letter(s) + hyphen + digit(s) [+ more version parts]
@@ -236,19 +250,19 @@ _RE_MODEL_VER = re.compile(r"\b([a-zA-Z][a-zA-Z0-9]*)-(\d[\d.]*)(?=[^\d.]|$)")
 
 # Measurement units glued to numbers: 100km, 50kg, 25°C, 5GB
 _RE_UNIT = re.compile(
-    r"((?:(?<![\w.])-)?\d+(?:\.\d+)?)\s*(km|kg|mg|ml|gb|mb|kb|tb|hz|khz|mhz|ghz|mph|kph|°[cCfF]|[cCfF]°|ms|ns|µs)\b",
+    rf"((?:(?<![\w.])-)?{_NUM})\s*(km|kg|mg|ml|gb|mb|kb|tb|hz|khz|mhz|ghz|mph|kph|°[cCfF]|[cCfF]°|ms|ns|µs)\b",
     re.IGNORECASE,
 )
 
 # Scale suffixes (uppercase only to avoid ambiguity): 7B, 340M, 1.5K, 2T
 # Must NOT be preceded by a letter (so 'MB' is handled by unit regex first)
-_RE_SCALE = re.compile(r"(?<![a-zA-Z])(\d+(?:\.\d+)?)\s*([KMBT])(?![a-zA-Z\d])")
+_RE_SCALE = re.compile(rf"(?<![a-zA-Z])({_NUM})\s*([KMBT])(?![a-zA-Z\d])")
 
 # Scientific notation: 1e-4, 2.5e10, 6.022E23
-_RE_SCI = re.compile(r"(?<![a-zA-Z\d])(-?\d+(?:\.\d+)?)[eE]([+-]?\d+)(?![a-zA-Z\d])")
+_RE_SCI = re.compile(rf"(?<![a-zA-Z\d])(-?{_NUM})[eE]([+-]?\d+)(?![a-zA-Z\d])")
 
 # Fractions: 1/2, 3/4, 2/3
-_RE_FRACTION = re.compile(r"\b(\d+)\s*/\s*(\d+)\b")
+_RE_FRACTION = re.compile(rf"\b({_INT})\s*/\s*({_INT})\b")
 
 # Decades: 80s, 90s, 1980s, 2020s (number ending in 0 followed by 's')
 _RE_DECADE = re.compile(r"\b(\d{1,3})0s\b")
@@ -308,7 +322,7 @@ def expand_ordinals(text: str) -> str:
     """
 
     def _replace(m: re.Match) -> str:
-        return _ordinal_suffix(int(m.group(1)))
+        return _ordinal_suffix(_parse_int(m.group(1)))
 
     return _RE_ORDINAL.sub(_replace, text)
 
@@ -420,8 +434,8 @@ def expand_ranges(text: str) -> str:
     """
 
     def _replace(m: re.Match) -> str:
-        lo = number_to_words(int(m.group(1)))
-        hi = number_to_words(int(m.group(2)))
+        lo = number_to_words(_parse_int(m.group(1)))
+        hi = number_to_words(_parse_int(m.group(2)))
         return f"{lo} to {hi}"
 
     return _RE_RANGE.sub(_replace, text)
@@ -478,7 +492,7 @@ def expand_units(text: str) -> str:
     }
 
     def _replace(m: re.Match) -> str:
-        raw = m.group(1)
+        raw = m.group(1).replace(",", "")
         unit = m.group(2).lower()
         expanded = _unit_map.get(unit, m.group(2))
         num = float_to_words(float(raw)) if "." in raw else number_to_words(int(raw))
@@ -551,7 +565,7 @@ def expand_scientific_notation(text: str) -> str:
     """
 
     def _replace(m: re.Match) -> str:
-        coeff_raw = m.group(1)
+        coeff_raw = m.group(1).replace(",", "")
         exp = int(m.group(2))
         coeff_words = (
             float_to_words(coeff_raw)
@@ -578,7 +592,7 @@ def expand_scale_suffixes(text: str) -> str:
     _map = {"K": "thousand", "M": "million", "B": "billion", "T": "trillion"}
 
     def _replace(m: re.Match) -> str:
-        raw = m.group(1)
+        raw = m.group(1).replace(",", "")
         suffix = m.group(2)
         scale_word = _map.get(suffix, suffix)
         num = float_to_words(raw) if "." in raw else number_to_words(int(raw))
@@ -599,8 +613,8 @@ def expand_fractions(text: str) -> str:
     """
 
     def _replace(m: re.Match) -> str:
-        num = int(m.group(1))
-        den = int(m.group(2))
+        num = _parse_int(m.group(1))
+        den = _parse_int(m.group(2))
         if den == 0:
             return m.group()
         num_words = number_to_words(num)
