@@ -816,7 +816,6 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         audio_chunks = []
         sample_rate = None
         generate_kwargs = {
-            "voice": speech_request.voice,
             "speed": speech_request.speed,
             "gender": speech_request.gender,
             "pitch": speech_request.pitch,
@@ -830,6 +829,9 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             **_resolve_max_tokens(model, speech_request),
             "verbose": speech_request.verbose,
         }
+
+        if speech_request.voice is not None:
+            generate_kwargs["voice"] = speech_request.voice
 
         generate = model.generate
         seed = speech_request.seed
