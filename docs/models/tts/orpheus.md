@@ -2,16 +2,12 @@
 
 ## Read multiple paragraphs aloud
 
-Put a newline between paragraphs. By default, Orpheus skips blank lines and
-splits longer paragraphs into segments of up to 300 characters or eight
-sentences, whichever comes first. It prefers sentence boundaries, then clause
-breaks and spaces.
+Put a newline between paragraphs. Orpheus splits long text into segments and
+can return multiple audio results for one passage.
 
-Each segment gets its own generation budget. By default, Orpheus allows
-`max(1200, 80 * text_tokens)` output tokens, where `text_tokens` is the number
-of input tokens in that segment. Passing `max_tokens=2000` gives **each**
-segment a limit of 2,000 tokens. If you hear a cut-off sentence and see a
-`reached max_tokens` warning, raise the limit or split the paragraph earlier.
+The `max_tokens` argument limits generation per segment. If you hear a cut-off
+sentence and see a `reached max_tokens` warning, raise the limit or split the
+paragraph earlier.
 
 ## Play the whole passage
 
