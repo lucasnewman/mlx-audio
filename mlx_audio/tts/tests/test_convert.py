@@ -213,6 +213,26 @@ class TestConvertCustomCheckpointNames(unittest.TestCase):
         model = load_model(self.output, strict=True)
         self.assertIsInstance(model.bert_encoder, nn.QuantizedLinear)
 
+    def test_kokoro_with_root_voice_only_copies_the_voice(self):
+        self.save_kokoro()
+        voice = self.source / "af_heart.safetensors"
+        mx.save_safetensors(str(voice), {"voice": mx.ones((8, 1, 256))})
+
+        convert(str(self.source), str(self.output), dtype="bfloat16")
+
+        self.assertEqual(
+            {p.name for p in self.output.glob("*.safetensors")},
+            {"model.safetensors", voice.name},
+        )
+        self.assertEqual((self.output / voice.name).read_bytes(), voice.read_bytes())
+        model = load_model(self.output, strict=True)
+        self.assertEqual(model.bert_encoder.weight.dtype, mx.bfloat16)
+
+        # The preserved voice must not be mistaken for a stale checkpoint.
+        convert(str(self.source), str(self.output), quantize=True, q_bits=4)
+        model = load_model(self.output, strict=True)
+        self.assertIsInstance(model.bert_encoder, nn.QuantizedLinear)
+
     def test_consolidated_checkpoint_is_not_copied(self):
         # Mistral repos hold the same weights in both files, under other names.
         weights = {"linear.weight": mx.ones((64, 64))}

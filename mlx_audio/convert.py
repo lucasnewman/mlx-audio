@@ -8,6 +8,7 @@ import importlib
 import json
 import logging
 import shutil
+from collections.abc import KeysView
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from functools import partial
@@ -550,17 +551,27 @@ def build_quant_predicate(
     return lambda p, m: base_requirements(p, m) and mixed_predicate(p, m)
 
 
-def _custom_checkpoint_files(source: Path) -> set[str]:
-    """Name root checkpoint files that do not follow the model*.safetensors naming.
-
-    These are Mistral's consolidated files, or the only weight file at the root,
-    such as kokoro-v1_0.safetensors.
-    """
+def _custom_checkpoint_files(source: Path, model_keys: KeysView[str]) -> set[str]:
+    """Find root checkpoints outside the standard model*.safetensors naming."""
     names = {p.name for p in source.glob("*.safetensors") if "tokenizer" not in p.name}
     consolidated = {name for name in names if name.startswith("consolidated")}
-    if len(names) == 1:
-        return {name for name in names if not name.startswith("model")}
-    return consolidated
+    if consolidated:
+        return consolidated
+
+    candidates = {name for name in names if not name.startswith("model")}
+    if not candidates or len(names) == 1:
+        return candidates
+
+    # A checkpoint can sit alongside voice packs or other supporting tensors.
+    # Read only the headers to find files that would overwrite model parameters.
+    from safetensors import safe_open
+
+    checkpoints = set()
+    for name in candidates:
+        with safe_open(source / name, framework="numpy") as tensors:
+            if not model_keys.isdisjoint(tensors.keys()):
+                checkpoints.add(name)
+    return checkpoints
 
 
 def copy_model_files(source: Path, dest: Path, skip: Optional[set[str]] = None):
@@ -726,7 +737,7 @@ def convert(
     mlx_path = Path(mlx_path)
     supporting_file_copier = getattr(model_class, "copy_supporting_files", None)
     if supporting_file_copier is None:
-        skip = _custom_checkpoint_files(model_path)
+        skip = _custom_checkpoint_files(model_path, weights.keys())
         # Earlier conversions copied the source checkpoint alongside the output.
         # The loader merges both, so reject a conflict before changing any files.
         for name in skip:
