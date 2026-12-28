@@ -1559,9 +1559,10 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
                 # Handle remaining samples that don't form a complete frame
                 # These will be processed in the next chunk
 
-                # Only accumulate audio if it contains speech
+                # WebRTC VAD can stay active briefly after speech ends. Don't
+                # start a new buffer with a packet of pure silence.
                 current_time = time.time()
-                if has_speech:
+                if has_speech and (audio_buffer or audio_chunk_int16.any()):
                     # Convert to float32 for buffer
                     audio_chunk_float = audio_chunk_int16.astype(np.float32) / 32768.0
                     audio_buffer.extend(audio_chunk_float)

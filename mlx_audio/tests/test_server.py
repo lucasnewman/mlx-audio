@@ -844,6 +844,23 @@ def test_realtime_ws_stop_without_buffered_speech(client, mock_model_provider):
     assert calls == []
 
 
+@pytest.mark.parametrize("tail_is_speech", [False, True])
+def test_realtime_ws_stop_after_final(client, mock_model_provider, tail_is_speech):
+    # VAD can still flag silence as speech just after the 5.1s final.
+    tail = make_speech_audio(0.3) if tail_is_speech else make_silence_audio(0.3)
+    audio = np.concatenate([make_speech_audio(5.1), tail])
+    messages, calls = _ws_send_and_stop(
+        client, mock_model_provider, _make_streaming_generate(["ok"]), audio
+    )
+
+    expected_sizes = [24000, 81600, 4800] if tail_is_speech else [24000, 81600]
+    assert [len(args[0]) for args, _ in calls] == expected_sizes
+    completes = [m for m in messages if m["type"] == "complete"]
+    assert [m["is_partial"] for m in completes] == (
+        [True, False, False] if tail_is_speech else [True, False]
+    )
+
+
 def test_realtime_ws_stop_reports_transcription_error(client, mock_model_provider):
     def generate(audio, *, stream=False, language=None, verbose=False):
         raise RuntimeError("inference failed")
