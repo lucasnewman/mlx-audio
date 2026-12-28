@@ -2506,7 +2506,7 @@ class TestSoprano(unittest.TestCase):
             "$1.05M": "one point zero five million dollars",
             "$0.01B": "zero point zero one billion dollars",
             "$1.005 million": "one point zero zero five million dollars",
-            "$1.25 billion": "one point twenty five billion dollars",
+            "$1.25 billion": "one point two five billion dollars",
             "They raised $2 billion today.": "They raised two billion dollars today.",
             "$2.5M": "two point five million dollars",
             "$5M": "five million dollars",
@@ -2567,12 +2567,25 @@ class TestSoprano(unittest.TestCase):
         from mlx_audio.tts.models.soprano.text import clean_text, normalize_numbers
 
         # Decimals must be spoken, not left as a literal "word.word" token.
-        self.assertEqual(normalize_numbers("3.14"), "three point fourteen")
+        self.assertEqual(normalize_numbers("3.14"), "three point one four")
         self.assertEqual(normalize_numbers("2.5"), "two point five")
         self.assertEqual(normalize_numbers("version 2.0"), "version two point zero")
         self.assertEqual(
             clean_text("I have 2.5 liters"), "i have two point five liters"
         )
+        # The digits after the point are read one by one, zeros included.
+        digits = {
+            "3.05": "three point zero five",
+            "0.001": "zero point zero zero one",
+            "10.10": "ten point one zero",
+            "3.14159": "three point one four one five nine",
+            "1.2024": "one point two zero two four",
+            "3.05 million": "three point zero five million",
+            "97.50th": "ninety seven point five zeroth",
+        }
+        for value, expected in digits.items():
+            with self.subTest(value=value):
+                self.assertEqual(normalize_numbers(value), expected)
         # Dollar amounts still route through the currency handler.
         self.assertIn("dollar", normalize_numbers("$3.50"))
         # Bare integers are unaffected.
@@ -2734,6 +2747,7 @@ class TestSoprano(unittest.TestCase):
         """Test ordinal to words conversion."""
         from mlx_audio.tts.models.soprano.text import _ordinal_to_words
 
+        self.assertEqual(_ordinal_to_words(0), "zeroth")
         self.assertEqual(_ordinal_to_words(1), "first")
         self.assertEqual(_ordinal_to_words(2), "second")
         self.assertEqual(_ordinal_to_words(3), "third")
