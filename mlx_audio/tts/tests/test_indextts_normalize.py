@@ -157,3 +157,24 @@ def test_decimal_numbers_are_read_with_point(text, expected):
 )
 def test_dotted_runs_keep_their_integer_readings(text, expected):
     assert normalize(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("It costs $1.5 billion.", "It costs one point five billion dollars."),
+        ("A $1.25 million grant", "A one point two five million dollars grant"),
+        ("Only $1.05 billion", "Only one point zero five billion dollars"),
+        ("They raised $2 million.", "They raised two million dollars."),
+        ("About $.5 million", "About zero point five million dollars"),
+        ("$1,500 thousand", "one thousand five hundred thousand dollars"),
+        ("A $2.5M budget", "A two point five million dollars budget"),
+        ("Sales hit $4bn.", "Sales hit four billion dollars."),
+        ("Save $5K now", "Save five thousand dollars now"),
+        ("a $3 million-dollar home", "a three million-dollar home"),
+        ("$2 million dollars", "two million dollars"),
+        ("Pay $5 more.", "Pay five dollars more."),
+    ],
+)
+def test_scaled_dollar_amounts_keep_the_scale(text, expected):
+    assert normalize(text) == expected
