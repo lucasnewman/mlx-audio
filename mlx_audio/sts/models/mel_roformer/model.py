@@ -354,15 +354,9 @@ class BandSplit(nn.Module):
         # Initialize output
         output = mx.zeros((B, freq_bins_times_two, T, 2))
 
-        for i, (indices, mask) in enumerate(
-            zip(self.filterbank.freq_indices, band_masks)
-        ):
-            n_freqs = len(indices)
-            # Reshape mask: [B, T, n_freqs*2] → [B, T, n_freqs, 2] → [B, n_freqs, T, 2]
-            mask_reshaped = mask.reshape(B, T, n_freqs, 2).transpose(0, 2, 1, 3)
-            # Scatter-add to output at the band's frequency indices
-            for j, idx in enumerate(indices):
-                output = output.at[:, idx, :, :].add(mask_reshaped[:, j, :, :])
+        for indices, mask in zip(self.filterbank.freq_indices, band_masks):
+            mask = mask.reshape(B, T, len(indices), 2).transpose(0, 2, 1, 3)
+            output = output.at[:, mx.array(indices)].add(mask)
 
         # Average by overlap count
         num_bands = mx.array(self.filterbank.num_bands_per_freq).reshape(1, -1, 1, 1)
