@@ -12,6 +12,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from mlx_audio.tts.tests.snac_backend import snac_backend
+
 
 # Create a patch for the deprecated open_text function
 def patched_open_text(package, resource):
@@ -796,6 +798,10 @@ class TestBarkPipeline(unittest.TestCase):
 
 
 class TestLlamaModel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.enterClassContext(snac_backend("llama"))
+
     @property
     def _default_config(self):
         return {
@@ -955,6 +961,10 @@ class TestLlamaModel(unittest.TestCase):
 
 
 class TestQwen3Model(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.enterClassContext(snac_backend("qwen3"))
+
     @property
     def _default_config(self):
         return {
