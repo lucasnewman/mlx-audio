@@ -2279,8 +2279,12 @@ class TestChatterboxTurboPerCallVoice(unittest.TestCase):
         model.ve.embeds_from_wavs.return_value = np.ones((1, 256), dtype=np.float32)
         model._extract_conditionals = MagicMock(return_value=({}, mx.zeros((1, 4))))
 
-        list(model.generate("Hello there.", ref_audio=ref_audio, sample_rate=24000))
-        list(model.generate("Hello there."))
+        list(
+            model.generate(
+                "Hello there.", ref_audio=ref_audio, sample_rate=24000, watermark=False
+            )
+        )
+        list(model.generate("Hello there.", watermark=False))
 
         speaker_embs = [
             call.kwargs["t3_cond"].speaker_emb.sum().item()
