@@ -632,6 +632,39 @@ class TestPerChunkLanguage(unittest.TestCase):
             [("", None), ("hello", "English"), ("", "English")],
         )
 
+    def test_streaming_language_header_ends_at_marker(self):
+        for pieces, language in [
+            (["language", " Canton", "ese", "<asr_text>"], "Cantonese"),
+            (["language", " Maced", "onian", "<asr_text>"], "Macedonian"),
+            (["language English", "<asr_text>"], "English"),
+            ([], None),
+        ]:
+            with self.subTest(language=language):
+                model = _make_minimal_model()
+                tokens = pieces + ["hello", " world"]
+                model._tokenizer.decode = lambda ids: "".join(tokens[i] for i in ids)
+                model.stream_generate = Mock(
+                    return_value=iter((i, None) for i in range(len(tokens)))
+                )
+
+                results = list(model.stream_transcribe(np.zeros(16000)))
+
+                self.assertEqual([r.text for r in results], ["hello", " world", ""])
+                self.assertEqual([r.language for r in results], [language] * 3)
+                self.assertEqual(results[-1].generation_tokens, 2)
+
+    def test_streaming_cut_off_in_language_header(self):
+        model = _make_minimal_model()
+        pieces = ["language", " Canton", "ese"]
+        model._tokenizer.decode = lambda ids: "".join(pieces[i] for i in ids)
+        model.stream_generate = Mock(return_value=iter((i, None) for i in range(3)))
+
+        results = list(model.stream_transcribe(np.zeros(16000)))
+
+        self.assertEqual([r.text for r in results], [""])
+        self.assertTrue(results[0].is_final)
+        self.assertEqual(results[0].generation_tokens, 0)
+
     def test_streaming_finalized_text_keeps_chunk_language(self):
         for language, tokens, expected_language in (
             (None, [1, 2, 3, 4], "English"),

@@ -1727,7 +1727,7 @@ class Qwen3ASRModel(nn.Module):
             is_last_chunk = chunk_idx == len(chunks) - 1
             token_count = 0
             chunk_language = language
-            language_tokens = []
+            reading_header = language is None
             detokenizer = StreamingDetokenizer(self._tokenizer)
 
             # Get prompt tokens for this chunk
@@ -1736,30 +1736,34 @@ class Qwen3ASRModel(nn.Module):
             chunk_prompt_tokens = input_ids.shape[1]
             total_prompt_tokens += chunk_prompt_tokens
 
-            for i, (token, _) in enumerate(
-                self.stream_generate(
-                    chunk_audio,
-                    max_tokens=max_tokens,
-                    sampler=sampler,
-                    logits_processors=logits_processors,
-                    language=language,
-                    prefill_step_size=prefill_step_size,
-                    verbose=verbose and len(chunks) == 1,
-                    system_prompt=system_prompt,
-                )
+            for token, _ in self.stream_generate(
+                chunk_audio,
+                max_tokens=max_tokens,
+                sampler=sampler,
+                logits_processors=logits_processors,
+                language=language,
+                prefill_step_size=prefill_step_size,
+                verbose=verbose and len(chunks) == 1,
+                system_prompt=system_prompt,
             ):
-                token = int(token)
-
-                if language is None and i <= 2:
-                    language_tokens.append(token)
-                    language_accumulator = self._tokenizer.decode(language_tokens)
-                    if "<asr_text>" in language_accumulator:
-                        chunk_language, _ = self.extract_language(language_accumulator)
-                    continue
-
                 token_count += 1
-                detokenizer.add_token(token)
-                text = detokenizer.last_segment
+                detokenizer.add_token(int(token))
+                if reading_header:
+                    prefix = detokenizer.text
+                    if "language ".startswith(prefix):
+                        continue
+                    if prefix.startswith("language ") and "<asr_text>" in prefix:
+                        chunk_language, text = self.extract_language(
+                            detokenizer.last_segment
+                        )
+                        token_count = 1 if text else 0
+                    elif prefix.startswith("language ") and prefix.count(" ") == 1:
+                        continue
+                    else:
+                        text = detokenizer.last_segment
+                    reading_header = False
+                else:
+                    text = detokenizer.last_segment
                 if not text:
                     continue
 
@@ -1772,7 +1776,9 @@ class Qwen3ASRModel(nn.Module):
                 )
 
             detokenizer.finalize()
-            if text := detokenizer.last_segment:
+            if reading_header and detokenizer.text.startswith("language "):
+                token_count = 0
+            elif text := detokenizer.last_segment:
                 yield StreamingResult(
                     text=text,
                     is_final=False,
