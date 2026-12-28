@@ -5,7 +5,6 @@ of the call is final; without it neither flag is set. Token streams and codecs
 are scripted, so no checkpoints are needed.
 """
 
-import importlib
 import tempfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -16,6 +15,8 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from tokenizers import Tokenizer, models, pre_tokenizers
+
+from mlx_audio.tts.tests.snac_backend import snac_backend
 
 TINY_LM = dict(
     model_type="llama",
@@ -53,8 +54,7 @@ def fake_snac_decode(code_list):
 
 
 @contextmanager
-def snac_lm(module_path, start_of_speech, end_of_speech, audio_offset):
-    module = importlib.import_module(module_path)
+def snac_lm(module, start_of_speech, end_of_speech, audio_offset):
     with patch(
         "transformers.AutoTokenizer.from_pretrained",
         return_value=lambda text: SimpleNamespace(input_ids=text.split()),
@@ -84,19 +84,27 @@ def snac_lm(module_path, start_of_speech, end_of_speech, audio_offset):
         yield model.generate
 
 
+@contextmanager
 def llama():
-    return snac_lm("mlx_audio.tts.models.llama.llama", 128257, 128258, 128266)
+    with (
+        snac_backend("llama") as module,
+        snac_lm(module, 128257, 128258, 128266) as generate,
+    ):
+        yield generate
 
 
+@contextmanager
 def qwen3():
-    from mlx_audio.tts.models.qwen3 import qwen3
-
-    return snac_lm(
-        "mlx_audio.tts.models.qwen3.qwen3",
-        qwen3.START_OF_SPEECH,
-        qwen3.END_OF_SPEECH,
-        qwen3.AUDIO_TOKENS_START,
-    )
+    with (
+        snac_backend("qwen3") as module,
+        snac_lm(
+            module,
+            module.START_OF_SPEECH,
+            module.END_OF_SPEECH,
+            module.AUDIO_TOKENS_START,
+        ) as generate,
+    ):
+        yield generate
 
 
 @contextmanager
