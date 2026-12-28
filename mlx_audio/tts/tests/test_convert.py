@@ -184,6 +184,35 @@ class TestConvertCustomCheckpointNames(unittest.TestCase):
         model = load_model(self.output, strict=True)
         self.assertIsInstance(model.bert_encoder, nn.QuantizedLinear)
 
+    def test_retry_rejects_stale_source_before_writing(self):
+        self.save_kokoro()
+        self.output.mkdir()
+        stale = self.output / "kokoro-v1_0.safetensors"
+        original = (self.source / stale.name).read_bytes()
+        stale.write_bytes(original)
+        config = self.output / "config.json"
+        config.write_text("{}")
+
+        with self.assertRaisesRegex(
+            FileExistsError, r"kokoro-v1_0\.safetensors.*clean output directory"
+        ):
+            convert(str(self.source), str(self.output), quantize=True, q_bits=4)
+
+        self.assertEqual(stale.read_bytes(), original)
+        self.assertEqual(config.read_text(), "{}")
+        self.assertFalse((self.output / "model.safetensors").exists())
+
+    def test_retry_can_replace_standard_model_file(self):
+        self.save_kokoro()
+        (self.source / "kokoro-v1_0.safetensors").rename(
+            self.source / "model.safetensors"
+        )
+        convert(str(self.source), str(self.output), dtype="bfloat16")
+        convert(str(self.source), str(self.output), quantize=True, q_bits=4)
+
+        model = load_model(self.output, strict=True)
+        self.assertIsInstance(model.bert_encoder, nn.QuantizedLinear)
+
     def test_consolidated_checkpoint_is_not_copied(self):
         # Mistral repos hold the same weights in both files, under other names.
         weights = {"linear.weight": mx.ones((64, 64))}

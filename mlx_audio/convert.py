@@ -10,6 +10,7 @@ import logging
 import shutil
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from textwrap import dedent
 from typing import Callable, Optional
@@ -557,7 +558,9 @@ def _custom_checkpoint_files(source: Path) -> set[str]:
     """
     names = {p.name for p in source.glob("*.safetensors") if "tokenizer" not in p.name}
     consolidated = {name for name in names if name.startswith("consolidated")}
-    return consolidated or (names if len(names) == 1 else set())
+    if len(names) == 1:
+        return {name for name in names if not name.startswith("model")}
+    return consolidated
 
 
 def copy_model_files(source: Path, dest: Path, skip: Optional[set[str]] = None):
@@ -720,6 +723,20 @@ def convert(
     model.load_weights(list(weights.items()))
     weights = dict(tree_flatten(model.parameters()))
 
+    mlx_path = Path(mlx_path)
+    supporting_file_copier = getattr(model_class, "copy_supporting_files", None)
+    if supporting_file_copier is None:
+        skip = _custom_checkpoint_files(model_path)
+        # Earlier conversions copied the source checkpoint alongside the output.
+        # The loader merges both, so reject a conflict before changing any files.
+        for name in skip:
+            if (mlx_path / name).exists():
+                raise FileExistsError(
+                    f"{mlx_path / name} would conflict with the converted weights. "
+                    "Choose a clean output directory with --mlx-path."
+                )
+        supporting_file_copier = partial(copy_model_files, skip=skip)
+
     # Convert dtype
     target_dtype = dtype or config.get("torch_dtype")
     if target_dtype and target_dtype in MODEL_CONVERSION_DTYPES:
@@ -761,17 +778,8 @@ def convert(
         config.pop("quantization_config", None)
 
     # Create output directory and copy files
-    mlx_path = Path(mlx_path)
     mlx_path.mkdir(parents=True, exist_ok=True)
-    supporting_file_copier = getattr(model_class, "copy_supporting_files", None)
-    if supporting_file_copier is not None:
-        supporting_file_copier(model_path, mlx_path)
-    else:
-        # The loader merges every root safetensors file, so a copy of the source
-        # checkpoint would override the converted weights.
-        copy_model_files(
-            model_path, mlx_path, skip=_custom_checkpoint_files(model_path)
-        )
+    supporting_file_copier(model_path, mlx_path)
 
     # Save model weights and config
     save_model(mlx_path, model, donate_model=True)
