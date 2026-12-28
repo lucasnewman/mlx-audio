@@ -364,6 +364,7 @@ class Model(nn.Module):
                     ref_tokens_list[i] = create_voice_clone_prompt(
                         str(ref_audio_list[i]),
                         tokenizer=tokenizer,
+                        ref_text=ref_text_list[i] or None,
                         max_duration_s=ref_audio_max_duration_s,
                     )
                 else:
@@ -529,6 +530,7 @@ class Model(nn.Module):
                 ref_tokens = create_voice_clone_prompt(
                     str(ref_audio),
                     tokenizer=tokenizer,
+                    ref_text=ref_text or None,
                     max_duration_s=ref_audio_max_duration_s,
                 )
             else:

@@ -8795,6 +8795,35 @@ class TestOmniVoiceGenerateBatch(unittest.TestCase):
 
 
 class TestOmniVoiceBatchEdgeCases(TestOmniVoiceGenerateBatch):
+    def test_long_reference_is_trimmed_only_without_a_transcript(self):
+        from mlx_audio.audio_io import write
+
+        model = self._make_model()
+        sr = model.sample_rate
+        tokenizer = MagicMock()
+        tokenizer.encode.return_value = mx.zeros((1, 2, 8), dtype=mx.int32)
+        tokenizer.decode.return_value = mx.zeros((960,))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "reference.wav"
+            write(str(path), np.full(21 * sr, 0.25, dtype=np.float32), sr)
+            options = dict(
+                ref_audio=path, tokenizer=tokenizer, duration_s=0.04, num_steps=2
+            )
+
+            with self.subTest(mode="single"):
+                next(model.generate("Hello", ref_text="Full transcript", **options))
+                self.assertEqual(tokenizer.encode.call_args.args[0].shape[1], 21 * sr)
+
+            with self.subTest(mode="batch"):
+                tokenizer.encode.reset_mock()
+                model.generate_batch(
+                    ["Hello", "Goodbye"], ref_text=["", "Full transcript"], **options
+                )
+                self.assertEqual(
+                    [call.args[0].shape[1] for call in tokenizer.encode.call_args_list],
+                    [10 * sr, 21 * sr],
+                )
+
     def test_mismatched_list_lengths_raises(self):
         from mlx_audio.tts.models.omnivoice.omnivoice import _ensure_list
 
