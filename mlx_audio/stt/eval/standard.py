@@ -30,7 +30,7 @@ def sample_from_standard_row(
     if isinstance(audio_value, Mapping):
         audio_value = audio_value.get("path")
 
-    if not utt_id:
+    if utt_id is None or utt_id == "":
         raise ValueError(f"Standard eval row is missing an ID column: {ID_COLUMNS}")
     if not audio_value:
         raise ValueError(
