@@ -1,11 +1,16 @@
 """Tests for AlignAtt streaming transcription."""
 
+import os
+
 import numpy as np
 import pytest
 
 
 @pytest.fixture
 def whisper_model():
+    if os.environ.get("WHISPER_RUN_HF_TESTS") != "1":
+        pytest.skip("set WHISPER_RUN_HF_TESTS=1 to run Whisper weight tests")
+
     from mlx_audio.stt.utils import load_model
 
     return load_model("mlx-community/whisper-tiny-asr-fp16")
