@@ -1540,6 +1540,7 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
 
         # Buffer for accumulating audio chunks with speech
         audio_buffer = []
+        has_pending_speech = False
         min_chunk_size = int(sample_rate * 0.5)  # Minimum 0.5 seconds before processing
         initial_chunk_size = int(
             sample_rate * 1.5
@@ -1556,6 +1557,7 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
         await websocket.send_json({"status": "ready", "message": "Ready to transcribe"})
         print("Ready to transcribe")
 
+        stop_requested = False
         while True:
             # Receive message
             try:
@@ -1596,12 +1598,14 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
                 # Handle remaining samples that don't form a complete frame
                 # These will be processed in the next chunk
 
-                # Only accumulate audio if it contains speech
+                # WebRTC VAD can stay active briefly after speech ends. Pure
+                # silence doesn't count as new speech after a final attempt.
                 current_time = time.time()
-                if has_speech:
+                if has_speech and (has_pending_speech or audio_chunk_int16.any()):
                     # Convert to float32 for buffer
                     audio_chunk_float = audio_chunk_int16.astype(np.float32) / 32768.0
                     audio_buffer.extend(audio_chunk_float)
+                    has_pending_speech = True
                     speech_chunk_count += 1
                     silence_skip_count = 0
                     last_speech_time = current_time
@@ -1625,7 +1629,7 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
                 should_process_initial = False
                 should_process_final = False
 
-                if len(audio_buffer) > 0:
+                if has_pending_speech:
                     # Process initial chunk for real-time feedback (only once per speech segment)
                     if (
                         not initial_chunk_processed
@@ -1684,6 +1688,9 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
                     process_size = len(audio_buffer)
                     audio_array = np.array(audio_buffer)
 
+                    # Keep the audio on failure, but don't replay its deltas
+                    # on silence or stop unless more speech arrives.
+                    has_pending_speech = False
                     try:
                         await _stream_transcription(
                             websocket,
@@ -1717,9 +1724,22 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
                 try:
                     data = json.loads(message["text"])
                     if data.get("action") == "stop":
+                        stop_requested = True
                         break
                 except Exception:
                     pass
+
+        # Transcribe speech that was still waiting for a pause when the client stopped
+        if stop_requested and has_pending_speech:
+            await _stream_transcription(
+                websocket,
+                stt_model,
+                np.array(audio_buffer),
+                sample_rate,
+                language,
+                is_partial=False,
+                streaming=streaming,
+            )
 
     except WebSocketDisconnect:
         pass

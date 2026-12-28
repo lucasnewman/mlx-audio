@@ -1029,7 +1029,8 @@ def test_realtime_ws_declared_48k_reaches_model_at_16k(client, mock_model_provid
 
     First commit carries the 1.5 s initial buffer (72000 -> 24000 samples);
     the second flushes after the 5 s cap crossing on a 300 ms boundary
-    (244800 -> 81600).
+    (244800 -> 81600); the third carries the 0.9 s left at stop
+    (43200 -> 14400).
     """
     gen_fn = _make_streaming_generate(["ok"])
     _, mock_stt_model = _ws_send_audio_and_collect(
@@ -1037,12 +1038,146 @@ def test_realtime_ws_declared_48k_reaches_model_at_16k(client, mock_model_provid
     )
 
     tracked = mock_stt_model.generate
-    assert len(tracked.call_args_list) == 2
+    assert len(tracked.call_args_list) == 3
     first_audio = tracked.call_args_list[0][0][0]
     second_audio = tracked.call_args_list[1][0][0]
+    third_audio = tracked.call_args_list[2][0][0]
     assert isinstance(first_audio, mx.array)
     assert len(first_audio) == 24000
     assert len(second_audio) == 81600
+    assert len(third_audio) == 14400
+
+
+def _ws_send_and_stop(client, mock_model_provider, generate_fn, audio):
+    """Connect WS, send audio in 300 ms chunks, stop, and return all messages."""
+    mock_stt_model = MagicMock()
+    mock_stt_model.generate = _trackable(generate_fn)
+    mock_stt_model.sample_rate = 16000
+    mock_model_provider.load_model = MagicMock(return_value=mock_stt_model)
+
+    messages = []
+    with client.websocket_connect("/v1/audio/transcriptions/realtime") as ws:
+        ws.send_json({"model": "test-model", "sample_rate": 16000})
+        assert ws.receive_json()["status"] == "ready"
+        for i in range(0, len(audio), 4800):
+            ws.send_bytes(audio[i : i + 4800].tobytes())
+        ws.send_json({"action": "stop"})
+        while True:
+            try:
+                messages.append(ws.receive_json())
+            except Exception:
+                break
+    return messages, mock_stt_model.generate.call_args_list
+
+
+def test_realtime_ws_stop_transcribes_buffered_speech(client, mock_model_provider):
+    """Speech with no pause after it is transcribed when the client stops."""
+    messages, calls = _ws_send_and_stop(
+        client,
+        mock_model_provider,
+        _make_streaming_generate(["Hello", " world"]),
+        make_speech_audio(1.2),
+    )
+
+    assert [m.get("delta") for m in messages[:-1]] == ["Hello", " world"]
+    assert messages[-1]["type"] == "complete"
+    assert messages[-1]["text"] == "Hello world"
+    assert messages[-1]["is_partial"] is False
+    assert len(calls) == 1
+    assert len(calls[0][0][0]) == 19200
+
+
+def test_realtime_ws_stop_transcribes_with_non_streaming_model(
+    client, mock_model_provider
+):
+    messages, calls = _ws_send_and_stop(
+        client,
+        mock_model_provider,
+        _make_non_streaming_generate("Hello world"),
+        make_speech_audio(1.2),
+    )
+
+    assert len(calls) == 1
+    assert [(m["text"], m["is_partial"]) for m in messages] == [("Hello world", False)]
+
+
+def test_realtime_ws_stop_without_buffered_speech(client, mock_model_provider):
+    messages, calls = _ws_send_and_stop(
+        client,
+        mock_model_provider,
+        _make_streaming_generate(["Hello"]),
+        make_silence_audio(1.2),
+    )
+
+    assert messages == []
+    assert calls == []
+
+
+@pytest.mark.parametrize("tail_is_speech", [False, True])
+def test_realtime_ws_stop_after_final(client, mock_model_provider, tail_is_speech):
+    # VAD can still flag silence as speech just after the 5.1s final.
+    tail = make_speech_audio(0.3) if tail_is_speech else make_silence_audio(0.3)
+    audio = np.concatenate([make_speech_audio(5.1), tail])
+    messages, calls = _ws_send_and_stop(
+        client, mock_model_provider, _make_streaming_generate(["ok"]), audio
+    )
+
+    expected_sizes = [24000, 81600, 4800] if tail_is_speech else [24000, 81600]
+    assert [len(args[0]) for args, _ in calls] == expected_sizes
+    completes = [m for m in messages if m["type"] == "complete"]
+    assert [m["is_partial"] for m in completes] == (
+        [True, False, False] if tail_is_speech else [True, False]
+    )
+
+
+def test_realtime_ws_stop_reports_transcription_error(client, mock_model_provider):
+    def generate(audio, *, stream=False, language=None, verbose=False):
+        raise RuntimeError("inference failed")
+
+    messages, _ = _ws_send_and_stop(
+        client, mock_model_provider, generate, make_speech_audio(1.2)
+    )
+
+    assert messages == [{"error": "inference failed", "status": "error"}]
+
+
+@pytest.mark.parametrize("trailing_silence", [0.0, 0.3])
+def test_realtime_ws_stop_does_not_retry_failed_final(
+    client, mock_model_provider, trailing_silence
+):
+    def generate(audio, *, stream=False, language=None, verbose=False):
+        if len(audio) == 24000:
+            yield "partial"
+            return
+        yield "prefix"
+        raise RuntimeError("decode failed")
+
+    audio = np.concatenate(
+        [make_speech_audio(5.1), make_silence_audio(trailing_silence)]
+    )
+    messages, calls = _ws_send_and_stop(client, mock_model_provider, generate, audio)
+
+    assert [len(args[0]) for args, _ in calls] == [24000, 81600]
+    assert messages[2:] == [
+        {"type": "delta", "delta": "prefix"},
+        {"error": "decode failed", "status": "error"},
+    ]
+
+
+def test_realtime_ws_new_speech_after_failed_final(client, mock_model_provider):
+    def generate(audio, *, stream=False, language=None, verbose=False):
+        if len(audio) == 81600:
+            raise RuntimeError("decode failed")
+        yield "ok"
+
+    messages, calls = _ws_send_and_stop(
+        client, mock_model_provider, generate, make_speech_audio(5.4)
+    )
+
+    assert [len(args[0]) for args, _ in calls] == [24000, 81600, 86400]
+    assert messages[2] == {"error": "decode failed", "status": "error"}
+    assert messages[-1]["type"] == "complete"
+    assert messages[-1]["is_partial"] is False
 
 
 class _RecordingWebSocket:
