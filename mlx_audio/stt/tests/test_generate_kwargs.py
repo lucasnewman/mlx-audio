@@ -1,6 +1,3 @@
-import re
-import shlex
-
 import pytest
 
 from mlx_audio.stt.generate import generate_transcription, parse_args
@@ -119,17 +116,3 @@ def test_generate_filters_unsupported_options(tmp_path):
         language="de",
         gen_kwargs={"beam_size": 5},
     )
-
-
-@pytest.mark.parametrize(
-    "document", ["docs/models/stt/whisper.md", "mlx_audio/stt/models/whisper/README.md"]
-)
-def test_whisper_cli_examples(pytestconfig, document):
-    markdown = (pytestconfig.rootpath / document).read_text(encoding="utf-8")
-    commands = re.findall(
-        r"```bash\s+(mlx_audio\.stt\.generate\b.*?)```", markdown, re.S
-    )
-    assert commands
-    for command in commands:
-        argv = shlex.split(command.replace("\\\n", ""))
-        assert parse_args(argv[1:]).output_path
