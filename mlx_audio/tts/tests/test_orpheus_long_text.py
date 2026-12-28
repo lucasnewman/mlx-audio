@@ -5,9 +5,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from mlx_audio.codec.models.snac import SNAC, get_snac_24khz
 from mlx_audio.tts.models.llama import llama
-from mlx_audio.tts.models.qwen3 import qwen3
 
 
 def frame_codes(num_frames):
@@ -26,33 +24,10 @@ def decode_to_frame_index(codes):
     return mx.where(aligned, frames, -1)[..., None].astype(mx.float32)
 
 
-class FrameIndexSNAC:
-    vq_strides = [4, 2, 1]
-    hop_length = 512
-    decode_range = SNAC.decode_range
-    decode = staticmethod(decode_to_frame_index)
-
-
-def test_snac_loaded_once_for_encode_and_decode(request):
-    get_snac_24khz.cache_clear()
-    request.addfinalizer(get_snac_24khz.cache_clear)
-    with patch.object(SNAC, "from_pretrained") as load:
-        codec = load.return_value.eval.return_value
-        codec.encode.return_value = llama.codes_to_layers(frame_codes(1))
-        codec.decode_range.return_value = mx.zeros((1, 2048, 1))
-        codec.decode.return_value = mx.zeros((1, 2048, 1))
-
-        for module in (llama, qwen3):
-            codes = module.encode_audio_to_codes(mx.zeros(2048))
-            load.assert_called_once_with("mlx-community/snac_24khz")
-            module.decode_audio_from_codes(codes[0].tolist())
-            assert load.call_count == 1
-
-
 def test_chunked_decode_returns_each_frame_once():
     num_frames = 70
     codes = frame_codes(num_frames)
-    with patch.object(llama, "get_snac_24khz", return_value=FrameIndexSNAC()):
+    with patch.object(llama.snac_model, "decode", decode_to_frame_index):
         audio = mx.concatenate(
             [
                 llama.decode_audio_stream(codes, 0, 39),
@@ -102,7 +77,7 @@ def run_generate(text, tokens, **kwargs):
     model.tokenizer = lambda text: SimpleNamespace(input_ids=text.split())
     with (
         patch.object(llama, "stream_generate", stream_generate),
-        patch.object(llama, "get_snac_24khz", return_value=FrameIndexSNAC()),
+        patch.object(llama.snac_model, "decode", decode_to_frame_index),
     ):
         list(model.generate(text, **kwargs))
     return segments, budgets, voices

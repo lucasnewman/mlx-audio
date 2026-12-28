@@ -6,7 +6,7 @@ from typing import List, Optional, Union
 import mlx.core as mx
 from tqdm import tqdm
 
-from mlx_audio.codec.models.snac import get_snac_24khz
+from mlx_audio.codec.models.snac import SNAC
 from mlx_audio.lm.generate import stream_generate
 from mlx_audio.lm.models.qwen3 import Model as Qwen3Model
 from mlx_audio.lm.models.qwen3 import ModelArgs as Qwen3ModelConfig
@@ -35,6 +35,9 @@ class ModelConfig(Qwen3ModelConfig):
     sample_rate: int = 24000
 
 
+snac_model = SNAC.from_pretrained("mlx-community/snac_24khz").eval()
+
+
 def decode_audio_from_codes(code_list):
     layer_1 = []
     layer_2 = []
@@ -52,14 +55,14 @@ def decode_audio_from_codes(code_list):
         mx.expand_dims(mx.array(layer_2), 0),
         mx.expand_dims(mx.array(layer_3), 0),
     ]
-    audio_hat = get_snac_24khz().decode(codes).squeeze(-1)
+    audio_hat = snac_model.decode(codes).squeeze(-1)
     return audio_hat
 
 
 def encode_audio_to_codes(audio):
     audio = audio[None, None, :]
 
-    codes = get_snac_24khz().encode(audio)
+    codes = snac_model.encode(audio)
 
     layer_1 = codes[0].squeeze(0).tolist()
     layer_2 = codes[1].squeeze(0).tolist()

@@ -7,7 +7,7 @@ import mlx.core as mx
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
-from mlx_audio.codec.models.snac import get_snac_24khz
+from mlx_audio.codec.models.snac import SNAC
 from mlx_audio.lm.generate import stream_generate
 from mlx_audio.lm.models.llama import Model as LlamaModel
 from mlx_audio.lm.models.llama import ModelArgs as LlamaModelConfig
@@ -29,6 +29,8 @@ class ModelConfig(LlamaModelConfig):
         if self.num_key_value_heads is None:
             self.num_key_value_heads = self.num_attention_heads
 
+
+snac_model = SNAC.from_pretrained("mlx-community/snac_24khz").eval()
 
 CODES_PER_FRAME = 7  # SNAC layers give 1 + 2 + 4 codes per frame
 DECODE_WINDOW_FRAMES = 32
@@ -97,7 +99,6 @@ def codes_to_layers(code_list):
 def decode_audio_stream(code_list, start_frame, end_frame):
     """Decode frames [start_frame, end_frame) a window at a time."""
     layers = codes_to_layers(code_list)
-    snac_model = get_snac_24khz()
     chunks = []
     for start in range(start_frame, end_frame, DECODE_WINDOW_FRAMES):
         audio = snac_model.decode_range(
@@ -121,7 +122,7 @@ def decode_audio_from_codes(code_list):
 def encode_audio_to_codes(audio):
     audio = audio[None, None, :]
 
-    codes = get_snac_24khz().encode(audio)
+    codes = snac_model.encode(audio)
 
     layer_1 = codes[0].squeeze(0).tolist()
     layer_2 = codes[1].squeeze(0).tolist()
