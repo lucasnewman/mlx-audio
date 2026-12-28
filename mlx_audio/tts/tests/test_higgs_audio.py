@@ -1,6 +1,7 @@
 # Copyright (c) 2025, Prince Canuma and contributors (https://github.com/Blaizzy/mlx-audio)
 
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
 import numpy as np
@@ -529,7 +530,7 @@ class _FakeDecodingCodec:
 class TestStreamingIntegration(unittest.TestCase):
     """End-to-end exercise of ``iter_overlap_add_pcm`` with tiny weights and a
     fake codec. Verifies the streaming loop terminates with ``is_final=True``,
-    yields at least one chunk, and produces float32 1-D PCM."""
+    yields multiple chunks, and produces float32 1-D PCM."""
 
     def _tiny_setup(self):
         from mlx_audio.tts.models.higgs_audio.higgs_audio import HiggsAudioModel
@@ -545,10 +546,19 @@ class TestStreamingIntegration(unittest.TestCase):
         audio_out_mask = mx.zeros((1, T_prompt), dtype=mx.bool_)
         return cfg, model, codec, full_embeds, audio_out_mask
 
-    def test_streaming_terminates_with_final_chunk(self):
+    @patch("mlx_audio.tts.models.higgs_audio.higgs_audio.greedy_sample_audio")
+    def test_streaming_terminates_with_final_chunk(self, mock_greedy):
         from mlx_audio.tts.models.higgs_audio.serve import iter_overlap_add_pcm
 
         cfg, model, codec, full_embeds, audio_out_mask = self._tiny_setup()
+        # Random weights can predict EOS before any audio survives delay trimming.
+        # Allow several streaming emissions before ending all codebooks together.
+        eos_step = 16
+        shape = (1, 1, cfg.audio_num_codebooks)
+        audio = mx.ones(shape, dtype=mx.int32)
+        eos = mx.full(shape, cfg.audio_stream_eos_id, dtype=mx.int32)
+        mock_greedy.side_effect = [audio] * (eos_step - 1) + [eos]
+
         chunks = list(
             iter_overlap_add_pcm(
                 model=model,
@@ -562,7 +572,7 @@ class TestStreamingIntegration(unittest.TestCase):
                 top_k=None,
                 ras_win_len=None,
                 ras_max_repeat=2,
-                sampling_warmup_frames=20,  # full greedy → deterministic
+                sampling_warmup_frames=20,
                 emit_every_frames=4,
                 overlap_ms=4.0,
                 fade_in_ms=1.0,
@@ -571,7 +581,7 @@ class TestStreamingIntegration(unittest.TestCase):
             )
         )
 
-        self.assertGreater(len(chunks), 0, "streaming must yield at least one chunk")
+        self.assertGreater(len(chunks), 1, "expected audio before the final chunk")
         # Exactly one chunk should be marked final, and it must be the last.
         finals = [i for i, (_, meta) in enumerate(chunks) if meta["is_final"]]
         self.assertEqual(finals, [len(chunks) - 1])
@@ -586,6 +596,7 @@ class TestStreamingIntegration(unittest.TestCase):
         # cumulative generation progress).
         totals = [m["frames_total"] for _, m in chunks]
         self.assertEqual(totals, sorted(totals))
+        self.assertEqual(totals[-1], eos_step + 1)  # Includes the initial BOS frame.
 
 
 if __name__ == "__main__":
