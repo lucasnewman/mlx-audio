@@ -180,8 +180,11 @@ class Model(nn.Module):
 
     def sanitize(self, weights):
         sanitized_weights = {}
-        has_packed_quantized_weights = any(
-            key.endswith(".scales") or key.endswith(".biases") for key in weights
+        # Converted weights already use MLX layouts. They have quantized layers, or
+        # LSTM weights under their MLX names only.
+        suffixes = {key.rsplit(".", 1)[-1] for key in weights}
+        is_mlx_layout = bool(suffixes & {"scales", "biases"}) or (
+            "Wx_forward" in suffixes and "weight_ih_l0" not in suffixes
         )
         for key, state_dict in weights.items():
             if key.startswith("bert"):
@@ -205,7 +208,7 @@ class Model(nn.Module):
 
                     sanitized_weights[new_key] = state_dict
                 elif "weight_v" in key:
-                    if has_packed_quantized_weights:
+                    if is_mlx_layout:
                         sanitized_weights[key] = state_dict
                     elif check_array_shape(state_dict):
                         sanitized_weights[key] = state_dict
@@ -232,20 +235,16 @@ class Model(nn.Module):
             if key.startswith("predictor"):
                 if "F0_proj.weight" in key:
                     sanitized_weights[key] = (
-                        state_dict
-                        if has_packed_quantized_weights
-                        else state_dict.transpose(0, 2, 1)
+                        state_dict if is_mlx_layout else state_dict.transpose(0, 2, 1)
                     )
 
                 elif "N_proj.weight" in key:
                     sanitized_weights[key] = (
-                        state_dict
-                        if has_packed_quantized_weights
-                        else state_dict.transpose(0, 2, 1)
+                        state_dict if is_mlx_layout else state_dict.transpose(0, 2, 1)
                     )
 
                 elif "weight_v" in key:
-                    if has_packed_quantized_weights:
+                    if is_mlx_layout:
                         sanitized_weights[key] = state_dict
                     elif check_array_shape(state_dict):
                         sanitized_weights[key] = state_dict
@@ -273,7 +272,7 @@ class Model(nn.Module):
                 sanitized_weights[key] = self.decoder.sanitize(
                     key,
                     state_dict,
-                    has_packed_quantized_weights=has_packed_quantized_weights,
+                    has_packed_quantized_weights=is_mlx_layout,
                 )
         return sanitized_weights
 
