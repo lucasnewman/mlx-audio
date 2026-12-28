@@ -11,6 +11,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_audio.tts.models.chatterbox_turbo import chatterbox_turbo
 from mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo import ChatterboxTurboTTS
 from mlx_audio.tts.models.chatterbox_turbo.models.s3gen import S3GEN_SIL
 from mlx_audio.tts.models.chatterbox_turbo.models.t3 import T3, T3Config
@@ -153,6 +154,32 @@ def test_stream_without_perth_keeps_original_audio(monkeypatch):
     results = stream(model)
 
     assert [r.is_final_chunk for r in results] == [False, True]
+    np.testing.assert_array_equal(joined_audio(results), expected_audio(speech))
+
+
+@pytest.mark.parametrize("watermark", [False, True], ids=["disabled", "perth_missing"])
+def test_stream_recovers_from_result_construction_error(monkeypatch, caplog, watermark):
+    monkeypatch.setitem(sys.modules, "perth", None)
+    speech = list(range(1, 2 * CHUNK_SIZE + 1))
+    model, _, _ = build([*speech, EOS])
+    result_type = chatterbox_turbo.GenerationResult
+    attempts = 0
+
+    def build_result(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ValueError("failed to build first result")
+        return result_type(**kwargs)
+
+    monkeypatch.setattr(chatterbox_turbo, "GenerationResult", build_result)
+    results = stream(model, watermark=watermark)
+
+    assert "Error generating audio chunk: failed to build first result" in caplog.text
+    assert [(r.segment_idx, r.is_final_chunk) for r in results] == [
+        (0, False),
+        (1, True),
+    ]
     np.testing.assert_array_equal(joined_audio(results), expected_audio(speech))
 
 

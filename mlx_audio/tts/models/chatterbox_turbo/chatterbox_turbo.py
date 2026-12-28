@@ -1317,20 +1317,21 @@ class ChatterboxTurboTTS(nn.Module):
                         # Evaluate and copy to numpy to free MLX memory
                         mx.eval(new_audio)
                         mx.clear_cache()
+
+                    if new_audio.size == 0:
+                        continue
+                    wav = new_audio.squeeze(0) if new_audio.ndim == 2 else new_audio
+                    wav = self._apply_watermark(wav, enabled=watermark, streaming=True)
+                    global_total_samples += wav.size
+                    is_final_chunk = is_final and is_last_text_chunk
+                    yield make_result(wav, is_final_chunk)
+                    final_yielded = is_final_chunk
+                    segment_idx += 1
+                    prev_audio_samples = total_samples
+
                 except Exception as e:
                     logger.warning(f"Error generating audio chunk: {e}")
                     continue
-
-                if new_audio.size == 0:
-                    continue
-                wav = new_audio.squeeze(0) if new_audio.ndim == 2 else new_audio
-                wav = self._apply_watermark(wav, enabled=watermark, streaming=True)
-                global_total_samples += wav.size
-                is_final_chunk = is_final and is_last_text_chunk
-                yield make_result(wav, is_final_chunk)
-                final_yielded = is_final_chunk
-                segment_idx += 1
-                prev_audio_samples = total_samples
 
             # Clear cache between text chunks
             mx.clear_cache()
