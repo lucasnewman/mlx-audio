@@ -14,6 +14,7 @@ from mlx.utils import tree_flatten
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
+from mlx_audio.convert import convert
 from mlx_audio.registry import classify_model, model_type_from_config
 from mlx_audio.tts.models.base import GenerationResult
 from mlx_audio.tts.utils import load
@@ -146,6 +147,22 @@ class TestCaramel(unittest.TestCase):
         self.assertEqual(
             model.estimator.decoder.layers[0].mlp.gate_up_proj.weight.shape, (64, 16)
         )
+
+    def test_conversion_keeps_voices_and_vocoder_separate(self):
+        source = self._checkpoint()
+        with tempfile.TemporaryDirectory() as output:
+            convert(str(source), output, model_domain="tts")
+            for name in ("voices.safetensors", "vocoder.safetensors", "tokenizer.json"):
+                self.assertEqual(
+                    (Path(output) / name).read_bytes(), (source / name).read_bytes()
+                )
+
+            original = load(source)
+            converted = load(output)
+            options = {"text": "test", "best_of": 1, "steps": 3, "max_tokens": 2}
+            expected = next(original.generate(**options))
+            actual = next(converted.generate(**options))
+            self.assertTrue(mx.array_equal(actual.audio, expected.audio).item())
 
     def test_stream_matches_one_take_and_flushes_tail(self):
         model = load(self._checkpoint())
