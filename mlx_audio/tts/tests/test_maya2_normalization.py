@@ -182,6 +182,22 @@ def test_hh_mm_ss_is_read_as_a_duration(text, lang, expected):
 
 
 @pytest.mark.parametrize(
+    "text, lang, expected",
+    [
+        ("$2 million", "en", "two million dollars"),
+        ("It cost $1.5 billion.", "en", "It cost one point five billion dollars."),
+        ("₹3 million", "en", "three million rupees"),
+        ("$1 million", "en", "one million dollars"),
+        ("$2 million", "hi", "दो million डॉलर"),
+        ("₹1.5 billion", "ta", "ஒன்று புள்ளி ஐந்து billion ரூபாய்"),
+        ("₹2 lakh", "en", "two lakh rupees"),
+    ],
+)
+def test_international_scales_precede_the_currency(text, lang, expected):
+    assert normalise_text(text, lang) == expected
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "31/02/2025",

@@ -9,6 +9,8 @@ from pathlib import Path
 
 _NUMBER = r"\d+(?:,\d+)*(?:\.\d+)?"
 _SYMBOLS = {"₹": "rupee", "$": "dollar", "€": "euro", "£": "pound"}
+# International scales the reference keeps as written in every language.
+_EN_SCALES = {"million", "billion", "trillion", "mn", "bn", "millions", "billions"}
 _CURRENCIES = {
     "rs": "rupee",
     "rs.": "rupee",
@@ -159,14 +161,16 @@ class _Language:
                 subunit = self.symbols["paisa" if key == "rupee" else "cent"]
                 words += " " + self.amount(self.cardinal(int(fraction)), subunit)
         elif scale:
-            index = {"thousand": 0, "lakh": 1, "crore": 2}[
-                self.data["scale_words"][scale.lower()]
-            ]
-            scale_word = (
-                self.data["scale_one"][index][0]
-                if self.code == "te" and value == "1"
-                else self.data["scales"][index][0]
-            )
+            canonical = self.data["scale_words"].get(scale.lower())
+            if canonical is None:
+                scale_word = scale
+            else:
+                index = {"thousand": 0, "lakh": 1, "crore": 2}[canonical]
+                scale_word = (
+                    self.data["scale_one"][index][0]
+                    if self.code == "te" and value == "1"
+                    else self.data["scales"][index][0]
+                )
             words = self.amount(self.amount(self.number(value), scale_word), noun)
         else:
             words = self.amount(self.number(value), noun)
@@ -255,7 +259,8 @@ def _normalizer(code):
     currencies = _alternatives(
         set(data["currency_words"]) | set(_SYMBOLS) | {"Rs", "Rs.", "INR"}
     )
-    scales, month_names = _alternatives(data["scale_words"]), _alternatives(months)
+    scales = _alternatives(set(data["scale_words"]) | _EN_SCALES)
+    month_names = _alternatives(months)
     markers = _alternatives(data["time_markers"])
     periods = _alternatives(data["period_words"])
     patterns = {
