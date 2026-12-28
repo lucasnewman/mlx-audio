@@ -546,6 +546,57 @@ def test_stt_transcriptions_bad_model_returns_404(client, mock_model_provider):
     assert "does-not-exist-on-hf" in body["detail"]
 
 
+@pytest.mark.parametrize("kind", ["tts", "stt"])
+def test_inference_uses_preflight_model_after_eviction(monkeypatch, model_cache, kind):
+    provider, loader, _ = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "1")
+    monkeypatch.setattr(server, "model_provider", provider)
+    if kind == "tts":
+        model = SimpleNamespace(generate=sync_mock_audio_stream_generator)
+    else:
+        model = SimpleNamespace(generate=lambda audio: {"text": "hello"})
+    loader.side_effect = [model, object(), RuntimeError("unexpected reload")]
+
+    # Force another model into the cache between preflight and inference.
+    broker = server.get_inference_broker()
+    submit = broker.submit
+
+    def submit_with_eviction(**kwargs):
+        if kwargs["endpoint_kind"] == kind:
+            provider.load_model("B")
+        return submit(**kwargs)
+
+    monkeypatch.setattr(broker, "submit", submit_with_eviction)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        if kind == "tts":
+            response = client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "A",
+                    "input": "hi",
+                    "stream": True,
+                    "response_format": "wav",
+                },
+            )
+            assert response.content.startswith(b"RIFF")
+        else:
+            response = client.post(
+                "/v1/audio/transcriptions",
+                files={
+                    "file": (
+                        "test.mp3",
+                        _make_transcription_audio_buffer(),
+                        "audio/mp3",
+                    )
+                },
+                data={"model": "A", "stream": True},
+            )
+            assert response.json() == {"text": "hello"}
+    assert response.status_code == 200
+    assert loader.call_count == 2
+    assert list(provider.models) == ["B"]
+
+
 def test_stt_transcriptions(client, mock_model_provider):
     # Test that the stt_transcriptions endpoint returns a 200 status code
     mock_stt_model = MagicMock()
@@ -1829,18 +1880,17 @@ def test_tts_speech_without_generate_config_keeps_server_defaults(
 
 
 def _tts_inference_request(model, **fields):
-    from mlx_audio.server import SpeechRequest, SpeechTaskPayload, TTSExecutionAdapter
+    from mlx_audio.server import SpeechRequest, SpeechTaskPayload
     from mlx_audio.server_inference import InferenceRequest
 
-    request = InferenceRequest(
+    return InferenceRequest(
         endpoint_kind="tts",
         model_name="qwen3_tts",
         payload=SpeechTaskPayload(
-            request=SpeechRequest(model="qwen3_tts", input="Hello", **fields)
+            request=SpeechRequest(model="qwen3_tts", input="Hello", **fields),
+            loaded_model=model,
         ),
     )
-    setattr(request, TTSExecutionAdapter._REQUEST_MODEL_ATTR, model)
-    return request
 
 
 @pytest.mark.parametrize("preserve_path", [True, False])
@@ -2225,6 +2275,15 @@ def test_tts_run_batch_max_tokens():
     adapter.run_batch([_tts_inference_request(model, max_tokens=300) for _ in range(2)])
 
     assert [call["max_tokens"] for call in model.batch_calls] == [512, 300]
+
+
+def test_tts_batch_key_separates_reloaded_instances_of_the_same_model():
+    adapter = server.TTSExecutionAdapter()
+    first = _tts_inference_request(_BatchTTSModel(None))
+    reloaded = _tts_inference_request(_BatchTTSModel(None))
+
+    for key in (adapter.batch_key, adapter.continuous_batch_key):
+        assert key(first) != key(reloaded)
 
 
 def test_tts_batch_key_separates_omitted_from_sent_sampling():
