@@ -31,7 +31,7 @@ def tiny_config():
         patch_size=4,
         feat_dim=4,
         max_length=64,
-        fsq_dim=8,
+        fsq_dim=64,  # Make fsq_layer.out_proj eligible for 64-wide quantization.
         fsq_scale=9,
         vocoder_rates=[2],
         backbone=dict(
@@ -163,6 +163,22 @@ class TestCaramel(unittest.TestCase):
             expected = next(original.generate(**options))
             actual = next(converted.generate(**options))
             self.assertTrue(mx.array_equal(actual.audio, expected.audio).item())
+
+    def test_4bit_conversion_preserves_packed_weights_on_reload(self):
+        source = self._checkpoint()
+        with tempfile.TemporaryDirectory() as output:
+            convert(str(source), output, model_domain="tts", quantize=True, q_bits=4)
+            saved = mx.load(str(Path(output) / "model.safetensors"))
+            packed = saved["fsq_layer.out_proj.weight"]
+            self.assertEqual(packed.dtype, mx.uint32)
+
+            model = load(output)
+            weight = model.fsq_layer.out_proj.weight
+            self.assertEqual(weight.dtype, mx.uint32)
+            self.assertTrue(mx.array_equal(weight, packed).item())
+            result = next(model.generate("test", best_of=1, steps=3, max_tokens=2))
+            self.assertEqual(result.samples, 16)
+            self.assertTrue(mx.all(mx.isfinite(result.audio)).item())
 
     def test_stream_matches_one_take_and_flushes_tail(self):
         model = load(self._checkpoint())

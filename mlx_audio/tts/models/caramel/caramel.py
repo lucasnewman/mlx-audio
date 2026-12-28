@@ -121,14 +121,14 @@ class Model(CaramelAcousticModel):
 
     def sanitize(self, weights: dict) -> dict:
         """Map the publisher's split attention and SwiGLU projections to fused layers."""
-        out = {
-            (
-                k.removeprefix("feat_decoder.")
-                if k.startswith("feat_decoder.estimator.")
-                else k
-            ): v.astype(mx.bfloat16)
-            for k, v in weights.items()
-        }
+        out = {}
+        for name, value in weights.items():
+            if name.startswith("feat_decoder.estimator."):
+                name = name.removeprefix("feat_decoder.")
+            # Keep packed weights and integer quantization scales intact.
+            if mx.issubdtype(value.dtype, mx.floating):
+                value = value.astype(mx.bfloat16)
+            out[name] = value
         for name in list(out):
             if name.endswith(".self_attn.q_proj.weight"):
                 prefix = name.removesuffix("q_proj.weight")
