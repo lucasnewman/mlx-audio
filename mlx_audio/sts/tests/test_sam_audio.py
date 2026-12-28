@@ -289,6 +289,47 @@ class TestSAMAudioModel(unittest.TestCase):
         resanitized = self.model.sanitize(sanitized)
         self.assertEqual(set(resanitized.keys()), set(sanitized.keys()))
 
+    def test_load_warns_about_incompatible_shapes(self):
+        """A config that doesn't fit the checkpoint is reported, however many weights are skipped."""
+        import json
+        import tempfile
+        import warnings
+        from dataclasses import asdict
+        from pathlib import Path
+
+        from mlx.utils import tree_flatten
+
+        from mlx_audio.sts.models.sam_audio.model import SAMAudio
+
+        config = _tiny_sam_audio_config()
+        config.transformer.n_layers = 6
+        dim = config.transformer.dim
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "config.json").write_text(json.dumps(asdict(config)))
+            weights = dict(tree_flatten(SAMAudio(config).parameters()))
+            checkpoint = str(path / "model.safetensors")
+            mx.save_safetensors(checkpoint, weights)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                SAMAudio.from_pretrained(path)
+
+            config.transformer.dim = 2 * dim
+            weights = dict(tree_flatten(SAMAudio(config).parameters()))
+            del weights["transformer.norm.weight"]
+            mx.save_safetensors(checkpoint, weights)
+            with self.assertWarns(UserWarning) as caught:
+                model = SAMAudio.from_pretrained(path)
+
+            message = str(caught.warning)
+            count = int(message.split()[1])
+            self.assertGreaterEqual(count, 50)
+            self.assertIn(f"({count - 1} with incompatible shapes)", message)
+            self.assertIn(f"proj.bias (expected ({dim},), got ({2 * dim},))", message)
+
+            with self.assertRaisesRegex(ValueError, "with incompatible shapes"):
+                model.load_weights(list(weights.items()), strict=True)
+
     def test_get_audio_features_shape(self):
         """Test _get_audio_features output shape."""
         batch_size = 1
