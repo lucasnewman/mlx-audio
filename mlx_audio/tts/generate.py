@@ -600,6 +600,7 @@ def parse_args():
     )
     parser.add_argument(
         "--instruct",
+        "--instruction",
         type=str,
         default=None,
         help="Instruction for CustomVoice (emotion/style) or VoiceDesign (voice description)",
@@ -612,6 +613,7 @@ def parse_args():
     )
     parser.add_argument(
         "--cfg_scale",
+        "--cfg-scale",
         type=float,
         default=None,
         help="Classifier-free guidance scale. Defaults to the model configuration.",
@@ -681,6 +683,7 @@ def parse_args():
     )
     parser.add_argument(
         "--ref_audio",
+        "--ref-audio",
         type=str,
         action="append",
         default=None,
@@ -688,6 +691,7 @@ def parse_args():
     )
     parser.add_argument(
         "--ref_text",
+        "--ref-text",
         type=str,
         action="append",
         default=None,
