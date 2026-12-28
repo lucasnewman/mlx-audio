@@ -50,6 +50,7 @@ Basic transcription with segment timestamps:
 mlx_audio.stt.generate \
   --model mlx-community/whisper-large-v3-turbo-asr-fp16 \
   --audio audio.wav \
+  --output-path transcript \
   --verbose
 ```
 
@@ -59,6 +60,7 @@ Word-level timestamps:
 mlx_audio.stt.generate \
   --model mlx-community/whisper-large-v3-turbo-asr-fp16 \
   --audio audio.wav \
+  --output-path transcript \
   --verbose \
   --gen-kwargs '{"word_timestamps": true}'
 ```
