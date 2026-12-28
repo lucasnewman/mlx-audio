@@ -132,8 +132,18 @@ def test_subtitles_preserve_timed_text(writer, extension, separator, tmp_path):
 @pytest.mark.parametrize(
     "writer,extension,separator", [(save_as_srt, "srt", ","), (save_as_vtt, "vtt", ".")]
 )
+@pytest.mark.parametrize(
+    "extra_words",
+    [
+        [],
+        [{"word": "four", "start": 1.4, "end": 1.4}],
+        [{"word": "four", "start": 1.4, "end": 1.4001}],
+        [{"word": "four", "start": 1.4, "end": None}],
+    ],
+    ids=["partial", "zero-duration", "rounds-to-zero", "missing-end"],
+)
 def test_subtitles_use_one_timing_level_per_segment(
-    writer, extension, separator, tmp_path
+    writer, extension, separator, extra_words, tmp_path
 ):
     output = STTOutput(
         text="one two three four",
@@ -151,7 +161,7 @@ def test_subtitles_use_one_timing_level_per_segment(
                 "text": "three four",
                 "start": 1.0,
                 "end": 2.0,
-                "words": [{"word": "three", "start": 1.0, "end": 1.4}],
+                "words": [{"word": "three", "start": 1.0, "end": 1.4}, *extra_words],
             },
         ],
     )

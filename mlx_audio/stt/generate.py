@@ -153,7 +153,13 @@ def _get_cues(segments):
                 )
             continue
         words = s.get("words")
-        if words:
+        # A word that collapses to zero duration in SRT/VTT may never display.
+        if words and all(
+            w.get("start") is not None
+            and w.get("end") is not None
+            and round(w["start"] * 1000) < round(w["end"] * 1000)
+            for w in words
+        ):
             # Some alignments omit words. Only replace the segment when the
             # words cover its text, allowing for spaces between tokens.
             word_text = "".join(w["word"] for w in words)
