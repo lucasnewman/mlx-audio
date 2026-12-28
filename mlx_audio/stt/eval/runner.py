@@ -55,6 +55,9 @@ def run_stt_wer_eval(
     model_id = model if isinstance(model, str) else model.__class__.__name__
     model_obj = load_model(model) if isinstance(model, str) else model
     generate_kwargs = gen_kwargs or {}
+    call_kwargs = _resolve_generate_kwargs(
+        model_obj, language, generate_kwargs, verbose
+    )
     existing = _load_existing_predictions(predictions_path) if skip_existing else {}
 
     records: list[dict[str, Any]] = []
@@ -87,12 +90,8 @@ def run_stt_wer_eval(
 
                 started = time.perf_counter()
                 try:
-                    hypothesis = _transcribe_sample(
-                        model_obj=model_obj,
-                        audio_path=sample.audio_path,
-                        language=language,
-                        gen_kwargs=generate_kwargs,
-                        verbose=verbose,
+                    hypothesis = _extract_text(
+                        model_obj.generate(str(sample.audio_path), **call_kwargs)
                     )
                 except Exception:
                     predictions_file.flush()
@@ -146,7 +145,7 @@ def run_stt_wer_eval(
         "dataset_batch_size": dataset_batch_size,
         "metrics": metrics,
         "generation_kwargs": generate_kwargs,
-        "language": language,
+        "language": call_kwargs.get("language"),
         **aggregates,
         "total_wall_time_sec": total_wall_time,
         "total_audio_duration_sec": audio_duration_total,
@@ -234,21 +233,23 @@ def _batched(iterable: Iterable[T], batch_size: int) -> Iterator[list[T]]:
         yield batch
 
 
-def _transcribe_sample(
+def _resolve_generate_kwargs(
     model_obj: nn.Module,
-    audio_path: Path,
     language: Optional[str],
     gen_kwargs: dict[str, Any],
     verbose: bool,
-) -> str:
+) -> dict[str, Any]:
     parameters = inspect.signature(model_obj.generate).parameters
     call_kwargs = dict(gen_kwargs)
+    # Canary reads language from **kwargs and uses it to override both languages.
+    if "language" not in parameters and (
+        gen_kwargs.get("source_lang") is not None
+        or gen_kwargs.get("target_lang") is not None
+    ):
+        language = None
     if language is not None:
         call_kwargs.setdefault("language", language)
-    call_kwargs = _filter_generate_kwargs(parameters, call_kwargs, verbose)
-
-    result = model_obj.generate(str(audio_path), **call_kwargs)
-    return _extract_text(result)
+    return _filter_generate_kwargs(parameters, call_kwargs, verbose)
 
 
 def _extract_text(result: Any) -> str:

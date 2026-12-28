@@ -1,5 +1,8 @@
+import json
 from dataclasses import dataclass
 from unittest.mock import patch
+
+import pytest
 
 from mlx_audio.stt.eval.runner import _batched, run_seed_tts_eval, run_stt_wer_eval
 from mlx_audio.stt.eval.schema import STTEvalSample
@@ -45,6 +48,7 @@ def test_run_seed_tts_eval_with_fake_model(tmp_path):
         )
 
     assert summary["num_samples"] == 1
+    assert summary["language"] == "en"
     assert summary["metrics"] == ["wer"]
     assert summary["wer_micro"] == 0.0
     assert fake_model.calls == [
@@ -77,24 +81,57 @@ def test_run_stt_wer_eval_forwards_decode_options(tmp_path):
     assert calls == [{"sample_len": 3, "suppress_blank": False, "temperature": 0}]
 
 
-def test_run_stt_wer_eval_prefers_explicit_generation_options(tmp_path):
+@pytest.mark.parametrize("language", ["de", None])
+def test_run_stt_wer_eval_prefers_explicit_generation_options(tmp_path, language):
     class Model:
         def generate(self, audio, language=None, verbose=True):
             calls.append((language, verbose))
             return FakeOutput(text="hello")
 
     calls = []
-    run_stt_wer_eval(
+    summary = run_stt_wer_eval(
         model=Model(),
         samples=[STTEvalSample("utt", tmp_path / "sample.wav", "hello")],
         output_dir=tmp_path,
         dataset_name="custom",
         language="en",
         verbose=True,
-        gen_kwargs={"language": "de", "verbose": False},
+        gen_kwargs={"language": language, "verbose": False},
     )
 
-    assert calls == [("de", False)]
+    assert calls == [(language, False)]
+    assert summary["language"] == language
+    assert json.loads((tmp_path / "summary.json").read_text())["language"] == language
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"source_lang": "en", "target_lang": "de"},
+        {"source_lang": "de"},
+        {"target_lang": "de"},
+    ],
+)
+def test_run_stt_wer_eval_preserves_translation_languages(tmp_path, options):
+    class Canary:
+        def generate(self, audio, *, source_lang="en", target_lang="en", **kwargs):
+            # Canary's language shortcut overrides both sides of the translation.
+            assert "language" not in kwargs
+            assert source_lang == options.get("source_lang", "en")
+            assert target_lang == options.get("target_lang", "en")
+            return FakeOutput(text="hello")
+
+    summary = run_stt_wer_eval(
+        model=Canary(),
+        samples=[STTEvalSample("utt", tmp_path / "sample.wav", "hello")],
+        output_dir=tmp_path,
+        dataset_name="custom",
+        language="en",
+        gen_kwargs=options,
+    )
+
+    assert summary["language"] is None
+    assert summary["generation_kwargs"] == options
 
 
 def test_run_stt_wer_eval_accepts_bring_your_own_samples(tmp_path):
