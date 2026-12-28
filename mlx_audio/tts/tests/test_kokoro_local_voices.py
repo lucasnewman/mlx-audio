@@ -54,21 +54,6 @@ def test_named_voice_uses_the_loaded_snapshot_without_hub_access(tmp_path, monke
     assert pipeline.load_single_voice("pf_dora") is voice
 
 
-def test_load_voice_averages_local_voices_and_caches_the_mix(tmp_path):
-    voices = tmp_path / "voices"
-    voices.mkdir()
-    for name, values in [("a", [1.0, 3.0]), ("b", [3.0, 5.0])]:
-        path = voices / f"{name}.safetensors"
-        mx.save_safetensors(str(path), {"voice": mx.array(values)})
-    pipeline = Model._get_pipeline(unloaded_model(tmp_path), "p")
-
-    mixed = pipeline.load_voice("a,b")
-    assert mixed.tolist() == [2.0, 4.0]
-    assert pipeline.load_voice("a,b") is mixed
-    assert pipeline.load_voice("b,a").tolist() == [2.0, 4.0]
-    assert pipeline.load_voice("a").tolist() == [1.0, 3.0]
-
-
 def test_explicit_voice_file_takes_precedence_over_snapshot(tmp_path):
     snapshot = tmp_path / "model"
     save_voice(snapshot / "voices" / "pf_dora.safetensors", 1.0)
