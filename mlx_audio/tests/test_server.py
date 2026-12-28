@@ -872,6 +872,45 @@ def test_realtime_ws_stop_reports_transcription_error(client, mock_model_provide
     assert messages == [{"error": "inference failed", "status": "error"}]
 
 
+@pytest.mark.parametrize("trailing_silence", [0.0, 0.3])
+def test_realtime_ws_stop_does_not_retry_failed_final(
+    client, mock_model_provider, trailing_silence
+):
+    def generate(audio, *, stream=False, language=None, verbose=False):
+        if len(audio) == 24000:
+            yield "partial"
+            return
+        yield "prefix"
+        raise RuntimeError("decode failed")
+
+    audio = np.concatenate(
+        [make_speech_audio(5.1), make_silence_audio(trailing_silence)]
+    )
+    messages, calls = _ws_send_and_stop(client, mock_model_provider, generate, audio)
+
+    assert [len(args[0]) for args, _ in calls] == [24000, 81600]
+    assert messages[2:] == [
+        {"type": "delta", "delta": "prefix"},
+        {"error": "decode failed", "status": "error"},
+    ]
+
+
+def test_realtime_ws_new_speech_after_failed_final(client, mock_model_provider):
+    def generate(audio, *, stream=False, language=None, verbose=False):
+        if len(audio) == 81600:
+            raise RuntimeError("decode failed")
+        yield "ok"
+
+    messages, calls = _ws_send_and_stop(
+        client, mock_model_provider, generate, make_speech_audio(5.4)
+    )
+
+    assert [len(args[0]) for args, _ in calls] == [24000, 81600, 86400]
+    assert messages[2] == {"error": "decode failed", "status": "error"}
+    assert messages[-1]["type"] == "complete"
+    assert messages[-1]["is_partial"] is False
+
+
 class _RecordingWebSocket:
     def __init__(self):
         self.sent = []
