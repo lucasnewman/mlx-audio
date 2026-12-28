@@ -14,14 +14,12 @@ if TYPE_CHECKING:
     from .model import Whisper
 
 
-@mx.compile
 def _flip_negative_bits(bits):
     # Map float32 sign-magnitude bits to ordered integers and back. This keeps
     # subnormals on Metal and maps both zeros to positive zero like np.median.
     return mx.where(bits < 0, -(bits & 0x7FFFFFFF), bits)
 
 
-@mx.compile
 def _median7(*values):
     # Seven odd-even transposition passes sort each window in parallel.
     values = list(values)
