@@ -1255,14 +1255,30 @@ class Model(nn.Module):
         )
         tts_model_type = getattr(self.config, "tts_model_type", "base")
 
+        # Split text into segments
+        if split_pattern:
+            segments = [s.strip() for s in text.split(split_pattern) if s.strip()]
+        else:
+            segments = [text]
+
+        def generate_segments(generate, **options):
+            for index, segment in enumerate(segments):
+                for result in generate(text=segment, **options):
+                    result.segment_idx = index
+                    if result.is_final_chunk and index < len(segments) - 1:
+                        if not result.samples:
+                            continue
+                        result.is_final_chunk = False
+                    yield result
+
         if tts_model_type == "voice_design":
             if not instruct:
                 raise ValueError(
                     "VoiceDesign model requires 'instruct' to describe the voice "
                     "(e.g., 'A cheerful young female voice with high pitch')"
                 )
-            yield from self.generate_voice_design(
-                text=text,
+            yield from generate_segments(
+                self.generate_voice_design,
                 instruct=instruct,
                 language=lang_code,
                 temperature=temperature,
@@ -1282,8 +1298,8 @@ class Model(nn.Module):
                     "CustomVoice model requires 'voice' (speaker name) "
                     f"(e.g., {self.supported_speakers})"
                 )
-            yield from self.generate_custom_voice(
-                text=text,
+            yield from generate_segments(
+                self.generate_custom_voice,
                 speaker=voice,
                 language=lang_code,
                 instruct=instruct,
@@ -1316,8 +1332,8 @@ class Model(nn.Module):
             # ICL mode needs stronger repetition penalty to prevent code
             # degeneration with long reference audio prefills
             icl_rep_penalty = max(repetition_penalty, 1.5)
-            yield from self._generate_icl(
-                text=text,
+            yield from generate_segments(
+                self._generate_icl,
                 ref_audio=ref_audio,
                 ref_text=ref_text,
                 language=lang_code,
@@ -1345,12 +1361,6 @@ class Model(nn.Module):
                     else ""
                 )
             )
-
-        # Split text into segments
-        if split_pattern:
-            segments = [s.strip() for s in text.split(split_pattern) if s.strip()]
-        else:
-            segments = [text]
 
         total_samples = 0
         total_tokens = 0

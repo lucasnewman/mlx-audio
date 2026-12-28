@@ -1678,6 +1678,65 @@ class TestQwen3TTSStreamFinalChunk(unittest.TestCase):
                 seq = [r for r in results if r.sequence_idx == b]
                 self._assert_stream(seq, token_count)
 
+    def test_routed_generation_honors_split_pattern_and_token_budget(self):
+        for model_type, kwargs in (
+            ("custom_voice", {"voice": "Vivian"}),
+            ("voice_design", {"instruct": "Warm voice"}),
+            ("base", {"ref_audio": mx.zeros(2400), "ref_text": "Reference"}),
+        ):
+            model = _make_generation_test_model()
+            model.config.tts_model_type = model_type
+            model.config.tts_model_size = "1b7"
+            model.supported_speakers = ["Vivian"]
+            model.speech_tokenizer.has_encoder = True
+            prepare = (
+                "_prepare_icl_generation_inputs"
+                if model_type == "base"
+                else "_prepare_generation_inputs"
+            )
+            for separator, expected in (("|", ["One", "Two"]), ("", ["One||Two"])):
+                with self.subTest(model_type=model_type, separator=separator):
+                    with patch.object(
+                        model, prepare, wraps=getattr(model, prepare)
+                    ) as inputs:
+                        results = list(
+                            model.generate(
+                                "One||Two",
+                                split_pattern=separator,
+                                max_tokens=3,
+                                **kwargs,
+                            )
+                        )
+                    self.assertEqual(
+                        [call.kwargs["text"] for call in inputs.call_args_list],
+                        expected,
+                    )
+                    self.assertEqual(
+                        [(r.segment_idx, r.token_count) for r in results],
+                        [(i, 3) for i in range(len(expected))],
+                    )
+
+    def test_custom_voice_stream_only_finishes_after_last_line(self):
+        for count in (7, 10):
+            with self.subTest(count=count):
+                model, _ = self._model(count)
+                model.config.tts_model_type = "custom_voice"
+                model.config.tts_model_size = "0b6"
+                model.supported_speakers = ["Vivian"]
+                results = list(
+                    model.generate(
+                        "Hello!\nHow are you?",
+                        voice="Vivian",
+                        stream=True,
+                        streaming_interval=self.streaming_interval,
+                    )
+                )
+                self._assert_stream(results, count * 2)
+                self.assertEqual(
+                    [r.segment_idx for r in results if r.samples], [0, 0, 1, 1]
+                )
+                self.assertTrue(all(r.samples for r in results[:-1]))
+
     def test_multi_segment_stream_marks_only_last_segment_final(self):
         for token_count in (7, 10):
             with self.subTest(token_count=token_count):
