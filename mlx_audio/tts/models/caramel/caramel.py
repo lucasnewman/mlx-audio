@@ -1,5 +1,5 @@
 # Copyright 2026 Cloudy Softwares Inc. (https://cloudy.so)
-# Adapted from naklecha/caramel-2 (Apache-2.0); see LICENSE and NOTICE.
+# Adapted from naklecha/caramel-2 (Apache-2.0). See README.md.
 # Modified for MLX Audio's checkpoint loader and generation API.
 
 """Caramel-2: speech generation with cached voice prefixes and a causal vocoder."""

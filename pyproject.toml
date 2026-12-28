@@ -176,7 +176,6 @@ mlx_audio = [
     "ui/components/**/*",
 ]
 "mlx_audio.music.models.ace_music" = ["README.md"]
-"mlx_audio.tts.models.caramel" = ["LICENSE", "NOTICE"]
 "mlx_audio.sts.models.nemotron_reuse" = ["README.md"]
 "mlx_audio.v2a.models.hunyuanvideo_foley" = ["README.md"]
 
