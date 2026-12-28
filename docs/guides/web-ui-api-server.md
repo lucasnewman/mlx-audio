@@ -34,6 +34,7 @@ The API will be available at `http://localhost:8000` and the Studio UI at `http:
 | `--realtime-transcription-delay-ms` | `null` | Transcription latency/quality knob for models that support it (e.g. `voxtral_realtime`) |
 | `--vad-model` | `mlx-community/silero-vad` | Streaming VAD model used for server-side turn detection (`server_vad`) on `/v1/realtime` |
 | `--tts-max-batch-size` | `8` | Maximum compatible TTS speech requests per continuous batch session |
+| `--max-loaded-models` | `0` (unlimited) | Maximum number of cached models with least-recently-used eviction. Overrides `MLX_AUDIO_MAX_LOADED_MODELS`. Loading before eviction can raise peak memory even on sequential misses. In-flight requests keep evicted models resident until they finish. Set the limit at least as high as the number of models used at the same time. |
 
 The two realtime flags also read from `MLX_AUDIO_REALTIME_MODEL` and `MLX_AUDIO_REALTIME_TRANSCRIPTION_DELAY_MS` if present; the CLI flags take precedence. `--vad-model` likewise reads from `MLX_AUDIO_VAD_MODEL`.
 The TTS batching flag also reads from `MLX_AUDIO_TTS_MAX_BATCH_SIZE`; the CLI flag takes precedence.

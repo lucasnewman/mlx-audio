@@ -1,4 +1,5 @@
 import time
+import weakref
 from dataclasses import dataclass
 from numbers import Number
 from typing import Dict, Optional, Union
@@ -284,8 +285,9 @@ class Model(nn.Module):
         """Retrieves or creates a cached KokoroPipeline for the given language code."""
         if lang_code not in self._pipelines:
             print(f"Creating new KokoroPipeline for language: {lang_code}")
+            # A strong back-reference would keep evicted weights alive until cyclic GC.
             self._pipelines[lang_code] = KokoroPipeline(
-                model=self,
+                model=weakref.proxy(self),
                 repo_id=self.REPO_ID if self.repo_id is None else self.repo_id,
                 lang_code=lang_code,
                 model_path=self.config.model_path,

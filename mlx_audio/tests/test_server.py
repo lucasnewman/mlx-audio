@@ -1,8 +1,11 @@
+import asyncio
 import functools
 import inspect
 import io
 import json
+import os
 import queue
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,6 +24,7 @@ pytest.importorskip("multipart", reason="python-multipart is required for server
 
 from fastapi.testclient import TestClient
 
+from mlx_audio import server
 from mlx_audio.server import _stream_inference_results, _stream_transcription, app
 from mlx_audio.server_inference import InferenceResultChunk
 from mlx_audio.utils import resample_audio
@@ -39,6 +43,220 @@ def mock_model_provider():
     ) as mock_provider:
         mock_provider.load_model = MagicMock()
         yield mock_provider
+
+
+@pytest.fixture
+def model_cache(monkeypatch):
+    loader = MagicMock(side_effect=lambda name: object())
+    clear_cache = MagicMock()
+    monkeypatch.setattr(server, "load_model", loader)
+    monkeypatch.setattr(server.mx, "clear_cache", clear_cache)
+    return server.ModelProvider(), loader, clear_cache
+
+
+@pytest.mark.parametrize("raw_limit", [None, "", "0", "invalid", "-1"])
+def test_model_cache_unlimited(monkeypatch, model_cache, raw_limit):
+    provider, loader, clear_cache = model_cache
+    if raw_limit is None:
+        monkeypatch.delenv("MLX_AUDIO_MAX_LOADED_MODELS", raising=False)
+    else:
+        monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", raw_limit)
+
+    if raw_limit in ("invalid", "-1"):
+        with pytest.warns(RuntimeWarning, match="MLX_AUDIO_MAX_LOADED_MODELS"):
+            for name in ("A", "B", "C"):
+                provider.load_model(name)
+    else:
+        for name in ("A", "B", "C"):
+            provider.load_model(name)
+        assert provider.load_model("A") is provider.models["A"]
+
+    assert asyncio.run(provider.get_available_models()) == ["A", "B", "C"]
+    assert loader.call_count == 3
+    clear_cache.assert_not_called()
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_model_cache_evicts_after_loading(monkeypatch, model_cache, refresh):
+    provider, loader, clear_cache = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "2")
+    first = provider.load_model("A")
+    provider.load_model("B")
+    if refresh:
+        assert provider.load_model("A") is first
+    clear_cache.assert_not_called()
+    remaining = "A" if refresh else "B"
+
+    def load_third(name):
+        assert name == "C"
+        assert list(provider.models) == (["B", "A"] if refresh else ["A", "B"])
+        clear_cache.assert_not_called()
+        return object()
+
+    loader.side_effect = load_third
+    provider.load_model("C")
+    assert asyncio.run(provider.get_available_models()) == [remaining, "C"]
+    assert loader.call_count == 3
+    clear_cache.assert_called_once_with()
+    assert asyncio.run(provider.remove_model(remaining))
+    assert not asyncio.run(provider.remove_model(remaining))
+    assert asyncio.run(provider.get_available_models()) == ["C"]
+
+
+def test_model_cache_failed_load_preserves_cached_models(monkeypatch, model_cache):
+    provider, loader, clear_cache = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "0")
+    for name in ("A", "B", "C"):
+        provider.load_model(name)
+    cached = list(provider.models.items())
+
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "2")
+    loader.side_effect = RuntimeError("load failed")
+    with pytest.raises(RuntimeError, match="load failed"):
+        provider.load_model("D")
+
+    assert list(provider.models.items()) == cached
+    clear_cache.assert_not_called()
+
+
+def _start_model_load(provider, name):
+    outcome = {}
+
+    def load():
+        try:
+            outcome["model"] = provider.load_model(name)
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=load, daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+def _model_load_result(worker):
+    thread, outcome = worker
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "Model load worker did not finish"
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["model"]
+
+
+def test_model_cache_hit_during_slow_miss(monkeypatch, model_cache):
+    provider, loader, _ = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "2")
+    cached = provider.load_model("A")
+    loading = threading.Event()
+    release = threading.Event()
+
+    def load_slow_model(name):
+        assert name == "B"
+        loading.set()
+        assert release.wait(timeout=10)
+        return object()
+
+    loader.side_effect = load_slow_model
+    miss = _start_model_load(provider, "B")
+    try:
+        assert loading.wait(timeout=5)
+        hit = _start_model_load(provider, "A")
+        assert _model_load_result(hit) is cached
+    finally:
+        release.set()
+        _model_load_result(miss)
+
+
+def test_model_cache_trims_after_concurrent_misses(monkeypatch, model_cache):
+    provider, loader, clear_cache = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "1")
+    first_loading = threading.Event()
+    release_first = threading.Event()
+
+    def load_concurrently(name):
+        if name == "A":
+            first_loading.set()
+            assert release_first.wait(timeout=10)
+        return object()
+
+    loader.side_effect = load_concurrently
+    first = _start_model_load(provider, "A")
+    try:
+        assert first_loading.wait(timeout=5)
+        second = _start_model_load(provider, "B")
+        second_model = _model_load_result(second)
+        assert list(provider.models.items()) == [("B", second_model)]
+        clear_cache.assert_not_called()
+    finally:
+        release_first.set()
+        first_model = _model_load_result(first)
+
+    assert list(provider.models.items()) == [("A", first_model)]
+    clear_cache.assert_called_once_with()
+
+
+def test_model_cache_concurrent_misses_for_same_key(monkeypatch, model_cache):
+    provider, loader, _ = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "1")
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+    release_both = threading.Event()
+    release_second = threading.Event()
+    first_model, second_model = object(), object()
+
+    def load_concurrently(name):
+        assert name == "A"
+        if not first_entered.is_set():
+            first_entered.set()
+            assert release_both.wait(timeout=10)
+            return first_model
+
+        second_entered.set()
+        assert release_both.wait(timeout=10)
+        assert release_second.wait(timeout=10)
+        return second_model
+
+    loader.side_effect = load_concurrently
+    first = _start_model_load(provider, "A")
+    second = None
+    try:
+        assert first_entered.wait(timeout=5)
+        second = _start_model_load(provider, "A")
+        assert second_entered.wait(timeout=5)
+        release_both.set()
+        assert _model_load_result(first) is first_model
+    finally:
+        release_both.set()
+        release_second.set()
+        if second is not None:
+            second_result = _model_load_result(second)
+        _model_load_result(first)
+
+    assert second_result is first_model
+    assert list(provider.models.items()) == [("A", first_model)]
+    assert loader.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "expected"), [([], "4"), (["0"], "0"), (["2"], "2")]
+)
+def test_max_loaded_models_cli(monkeypatch, tmp_path, cli_args, expected):
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "4")
+    argv = ["mlx_audio.server", "--log-dir", str(tmp_path)]
+    if cli_args:
+        argv.extend(["--max-loaded-models", *cli_args])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(server, "setup_cors", MagicMock())
+
+    def check_environment(*args, **kwargs):
+        assert os.environ["MLX_AUDIO_MAX_LOADED_MODELS"] == expected
+
+    run = MagicMock(side_effect=check_environment)
+    monkeypatch.setattr(server.uvicorn, "run", run)
+
+    server.main()
+
+    assert os.environ["MLX_AUDIO_MAX_LOADED_MODELS"] == expected
+    run.assert_called_once()
 
 
 def test_list_models_empty(client, mock_model_provider):
@@ -326,6 +544,57 @@ def test_stt_transcriptions_bad_model_returns_404(client, mock_model_provider):
     body = response.json()
     assert "detail" in body
     assert "does-not-exist-on-hf" in body["detail"]
+
+
+@pytest.mark.parametrize("kind", ["tts", "stt"])
+def test_inference_uses_preflight_model_after_eviction(monkeypatch, model_cache, kind):
+    provider, loader, _ = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "1")
+    monkeypatch.setattr(server, "model_provider", provider)
+    if kind == "tts":
+        model = SimpleNamespace(generate=sync_mock_audio_stream_generator)
+    else:
+        model = SimpleNamespace(generate=lambda audio: {"text": "hello"})
+    loader.side_effect = [model, object(), RuntimeError("unexpected reload")]
+
+    # Force another model into the cache between preflight and inference.
+    broker = server.get_inference_broker()
+    submit = broker.submit
+
+    def submit_with_eviction(**kwargs):
+        if kwargs["endpoint_kind"] == kind:
+            provider.load_model("B")
+        return submit(**kwargs)
+
+    monkeypatch.setattr(broker, "submit", submit_with_eviction)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        if kind == "tts":
+            response = client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "A",
+                    "input": "hi",
+                    "stream": True,
+                    "response_format": "wav",
+                },
+            )
+            assert response.content.startswith(b"RIFF")
+        else:
+            response = client.post(
+                "/v1/audio/transcriptions",
+                files={
+                    "file": (
+                        "test.mp3",
+                        _make_transcription_audio_buffer(),
+                        "audio/mp3",
+                    )
+                },
+                data={"model": "A", "stream": True},
+            )
+            assert response.json() == {"text": "hello"}
+    assert response.status_code == 200
+    assert loader.call_count == 2
+    assert list(provider.models) == ["B"]
 
 
 def test_stt_transcriptions(client, mock_model_provider):
@@ -1611,18 +1880,17 @@ def test_tts_speech_without_generate_config_keeps_server_defaults(
 
 
 def _tts_inference_request(model, **fields):
-    from mlx_audio.server import SpeechRequest, SpeechTaskPayload, TTSExecutionAdapter
+    from mlx_audio.server import SpeechRequest, SpeechTaskPayload
     from mlx_audio.server_inference import InferenceRequest
 
-    request = InferenceRequest(
+    return InferenceRequest(
         endpoint_kind="tts",
         model_name="qwen3_tts",
         payload=SpeechTaskPayload(
-            request=SpeechRequest(model="qwen3_tts", input="Hello", **fields)
+            request=SpeechRequest(model="qwen3_tts", input="Hello", **fields),
+            loaded_model=model,
         ),
     )
-    setattr(request, TTSExecutionAdapter._REQUEST_MODEL_ATTR, model)
-    return request
 
 
 @pytest.mark.parametrize("preserve_path", [True, False])
@@ -2007,6 +2275,15 @@ def test_tts_run_batch_max_tokens():
     adapter.run_batch([_tts_inference_request(model, max_tokens=300) for _ in range(2)])
 
     assert [call["max_tokens"] for call in model.batch_calls] == [512, 300]
+
+
+def test_tts_batch_key_separates_reloaded_instances_of_the_same_model():
+    adapter = server.TTSExecutionAdapter()
+    first = _tts_inference_request(_BatchTTSModel(None))
+    reloaded = _tts_inference_request(_BatchTTSModel(None))
+
+    for key in (adapter.batch_key, adapter.continuous_batch_key):
+        assert key(first) != key(reloaded)
 
 
 def test_tts_batch_key_separates_omitted_from_sent_sampling():
