@@ -527,15 +527,17 @@ def upload_to_hub(
 
 
 def build_quant_predicate(
-    model, quant_predicate_name: Optional[str] = None
+    model, quant_predicate_name: Optional[str] = None, *, group_size: Optional[int] = 64
 ) -> Callable[[str, any], bool]:
-    """Build the quantization predicate function."""
+    """Build a layer filter. Pass None when quantize_model checks mode defaults."""
+    if quant_predicate_name and group_size is None:
+        group_size = 64  # Mixed recipes select affine quantization.
     model_quant_predicate = getattr(model, "model_quant_predicate", lambda p, m: True)
 
     def base_requirements(path: str, module) -> bool:
         return (
             hasattr(module, "weight")
-            and module.weight.shape[-1] % 64 == 0
+            and (group_size is None or module.weight.shape[-1] % group_size == 0)
             and hasattr(module, "to_quantized")
             and model_quant_predicate(path, module)
         )
@@ -545,7 +547,9 @@ def build_quant_predicate(
 
     from mlx_audio.lm.convert import mixed_quant_predicate_builder
 
-    mixed_predicate = mixed_quant_predicate_builder(quant_predicate_name, model)
+    mixed_predicate = mixed_quant_predicate_builder(
+        quant_predicate_name, model, group_size=group_size
+    )
     return lambda p, m: base_requirements(p, m) and mixed_predicate(p, m)
 
 
@@ -731,7 +735,9 @@ def convert(
 
     # Handle quantization/dequantization
     if quantize:
-        final_predicate = build_quant_predicate(model, quant_predicate)
+        final_predicate = build_quant_predicate(
+            model, quant_predicate, group_size=q_group_size or None
+        )
         model.load_weights(list(weights.items()))
         weights, config = quantize_model(
             model,

@@ -31,3 +31,71 @@ def test_existing_model_predicate_is_used_without_load_hook(policy):
     else:
         assert isinstance(model.layer, nn.QuantizedLinear)
         assert model.layer.bits == (policy["bits"] if isinstance(policy, dict) else 8)
+
+
+@pytest.mark.parametrize(
+    "mode,group_size,width,expected_group",
+    [
+        ("affine", 32, 96, 32),
+        ("mxfp4", None, 96, 32),
+        ("mxfp8", None, 96, 32),
+        ("nvfp4", None, 80, 16),
+        ("affine", None, 96, None),
+    ],
+)
+def test_convert_respects_quantization_group_size(
+    tmp_path, monkeypatch, mode, group_size, width, expected_group
+):
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from mlx_audio import convert, utils
+
+    class Model(nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.proj = nn.Linear(width, 16, bias=False)
+
+    monkeypatch.setattr(
+        convert, "get_model_class", lambda *args: SimpleNamespace(Model=Model)
+    )
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.json").write_text('{"model_type":"whisper"}')
+    mx.save_safetensors(
+        str(source / "model.safetensors"), {"proj.weight": mx.ones((16, width))}
+    )
+    out = tmp_path / "out"
+    convert.convert(
+        str(source),
+        str(out),
+        model_domain="stt",
+        quantize=True,
+        q_mode=mode,
+        q_group_size=group_size,
+    )
+    weights = utils.load_weights(out)
+    if expected_group is None:
+        assert "proj.scales" not in weights
+        return
+
+    assert weights["proj.scales"].shape == (16, width // expected_group)
+    model = Model({})
+    apply_quantization(model, utils.load_config(out), weights)
+    model.load_weights(list(weights.items()), strict=True)
+    assert model.proj.group_size == expected_group
+    assert model.proj.mode == mode
+
+
+def test_mixed_recipe_keeps_the_requested_group_size():
+    from mlx_audio.convert import build_quant_predicate
+
+    model = nn.Module()
+    block = nn.Module()
+    block.down_proj = nn.Linear(96, 16)
+    model.layers = [block]
+    path = "layers.0.down_proj"
+    assert not build_quant_predicate(model)(path, block.down_proj)
+    predicate = build_quant_predicate(model, "mixed_4_6", group_size=32)
+    assert predicate(path, block.down_proj)["group_size"] == 32
