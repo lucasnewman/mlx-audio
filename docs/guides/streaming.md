@@ -105,6 +105,8 @@ generate_audio(
 )
 ```
 
+When a chunk ends with `。`, `！`, or `？`, the splitter waits for the first character beyond the punctuation and closing quotes, or for the stream to end. This keeps the whole ending together. For example, `["「本当！", "？」次。"]` produces `「本当！？」` and `次。`.
+
 A plain `str` or `list[str]` is passed to the model unchanged.
 
 ### STT Streaming

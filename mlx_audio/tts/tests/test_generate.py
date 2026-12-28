@@ -602,6 +602,9 @@ class TestGenerateAudio(unittest.TestCase):
             (["Wait.", ".", "!", "”", ")", "", " Next"], ["Wait..!”)", "Next"]),
             (["Really?", "no", " space. ", "Yep"], ["Really?no space.", "Yep"]),
             (["「本当！？」次。"], ["「本当！？」", "次。"]),
+            (["「本当！", "？」次。"], ["「本当！？」", "次。"]),
+            (["他说：“你好！", "”再见。"], ["他说：“你好！”", "再见。"]),
+            (["（「真的？", "", "！", "」", "）"], ["（「真的？！」）"]),
             (['He said "hi." Then', " left."], ['He said "hi."', "Then left."]),
             (["- one\n- tw", "o\n\nEnd"], ["- one", "- two", "End"]),
             (["", "  ", "Hi!"], ["Hi!"]),
@@ -620,6 +623,14 @@ class TestGenerateAudio(unittest.TestCase):
         for chunks, expected in cases:
             with self.subTest(chunks=chunks):
                 self.assertEqual(list(iter_sentences(chunks)), expected)
+
+    def test_iter_sentences_yields_cjk_before_reading_the_rest(self):
+        def chunks():
+            yield "“真的？"
+            yield "！”下"
+            self.fail("Read past the first character of the next sentence")
+
+        self.assertEqual(next(iter_sentences(chunks())), "“真的？！”")
 
     def test_iter_sentences_scans_only_new_text(self):
         chunks = ["word "] * 256 + ["3.", "5! ", "Done"]
