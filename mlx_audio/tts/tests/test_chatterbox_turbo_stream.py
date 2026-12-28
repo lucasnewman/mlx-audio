@@ -4,6 +4,7 @@ The real ``T3.inference_turbo_stream`` runs with its transformer and sampler
 stubbed, so the chunking and end-of-stream logic is exercised without weights.
 """
 
+import sys
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -17,7 +18,8 @@ from mlx_audio.tts.models.chatterbox_turbo.models.t3 import T3, T3Config
 HP = T3Config.turbo()
 EOS = HP.stop_speech_token
 LOOKAHEAD_TOKENS = 3
-SAMPLES_PER_TOKEN = 2
+# Exercise both short chunks (700 samples) and partial Perth hops (1,000 samples).
+SAMPLES_PER_TOKEN = 100
 CHUNK_SIZE = 10
 STREAMING_INTERVAL = CHUNK_SIZE / 25
 
@@ -106,11 +108,59 @@ def joined_audio(results):
     return np.concatenate([np.array(r.audio) for r in results])
 
 
+@pytest.mark.parametrize("direct", [False, True], ids=["generate", "stream_generate"])
+def test_stream_watermarks_each_new_chunk_once_and_honors_opt_out(monkeypatch, direct):
+    speech = list(range(1, 2 * CHUNK_SIZE + 1))
+    script = [*speech, EOS]
+    model, _, _ = build(script, script)
+    calls = []
+
+    class Watermarker:
+        def apply_watermark(self, wav, sample_rate):
+            calls.append(sample_rate)
+            # Perth needs more than 32 ms and drops incomplete 10 ms frames.
+            assert len(wav) > 0.032 * sample_rate
+            hop = sample_rate // 100
+            return wav[: len(wav) // hop * hop] + 0.125
+
+    monkeypatch.setitem(
+        sys.modules, "perth", SimpleNamespace(PerthImplicitWatermarker=Watermarker)
+    )
+
+    def generate(**kwargs):
+        if direct:
+            return list(
+                model.stream_generate("Hello.", chunk_size=CHUNK_SIZE, **kwargs)
+            )
+        return stream(model, **kwargs)
+
+    raw = generate(watermark=False)
+    assert model._watermarker is None
+    marked = generate()
+
+    assert calls == [model.sample_rate] * 3
+    assert [r.is_final_chunk for r in marked] == [False, False, True]
+    assert [r.samples for r in marked] == [r.samples for r in raw]
+    np.testing.assert_array_equal(joined_audio(raw), expected_audio(speech))
+    np.testing.assert_array_equal(joined_audio(marked), expected_audio(speech) + 0.125)
+
+
+def test_stream_without_perth_keeps_original_audio(monkeypatch):
+    monkeypatch.setitem(sys.modules, "perth", None)
+    speech = list(range(1, CHUNK_SIZE + 2))
+    model, _, _ = build([*speech, EOS])
+
+    results = stream(model)
+
+    assert [r.is_final_chunk for r in results] == [False, True]
+    np.testing.assert_array_equal(joined_audio(results), expected_audio(speech))
+
+
 def test_eos_right_after_a_flushed_chunk_still_finalizes():
     speech = list(range(1, CHUNK_SIZE + 1))
     model, _, s3gen = build([*speech, EOS])
 
-    results = stream(model)
+    results = stream(model, watermark=False)
 
     assert s3gen.finalize == [False, True]
     np.testing.assert_array_equal(joined_audio(results), expected_audio(speech))
@@ -120,7 +170,7 @@ def test_max_gen_len_right_after_a_flushed_chunk_still_finalizes():
     speech = list(range(1, 2 * CHUNK_SIZE + 1))
     model, t3, s3gen = build(speech)
 
-    results = stream(model, max_tokens=len(speech))
+    results = stream(model, max_tokens=len(speech), watermark=False)
 
     assert t3.calls[0]["max_gen_len"] == len(speech)
     assert s3gen.finalize == [False, False, True]
@@ -161,12 +211,13 @@ def test_immediate_eos_finishes_without_synthesizing_silence():
     assert [(r.samples, r.is_final_chunk) for r in results] == [(0, True)]
     assert list(model.generate("Hello.")) == []
     assert s3gen.finalize == []
+    assert model._watermarker is None
 
 
 def test_caller_max_tokens_is_forwarded_as_max_gen_len():
     model, t3, _ = build([1, 2, EOS])
 
-    stream(model, max_tokens=123)
+    stream(model, max_tokens=123, watermark=False)
 
     assert [call["max_gen_len"] for call in t3.calls] == [123]
 
@@ -176,7 +227,7 @@ def test_only_the_last_chunk_of_the_last_sentence_is_final():
     second = list(range(100, CHUNK_SIZE + 104))
     model, t3, _ = build([*first, EOS], [*second, EOS])
 
-    results = stream(model, "One one. Two two.", max_tokens=16)
+    results = stream(model, "One one. Two two.", max_tokens=16, watermark=False)
 
     assert len(t3.calls) == 2
     assert len(results) == 4
