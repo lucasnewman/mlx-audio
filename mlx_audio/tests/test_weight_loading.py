@@ -188,3 +188,26 @@ def test_config_kwargs_apply_before_construction(
     )
 
     assert model.encoder.weight.shape == (4, 8)
+
+
+@pytest.mark.parametrize("extension", ["safetensors", "npz"])
+def test_checkpoint_directory_is_literal(tmp_path, extension):
+    selected = tmp_path / "model[4]"
+    sibling = tmp_path / "model4"
+    selected.mkdir()
+    sibling.mkdir()
+
+    def save(directory, value):
+        path = str(directory / f"weights.{extension}")
+        if extension == "npz":
+            mx.savez(path, weight=mx.array([value]))
+        else:
+            mx.save_safetensors(path, {"weight": mx.array([value])})
+
+    save(selected, 11)
+    save(sibling, 22)
+    assert utils.load_weights(selected)["weight"].item() == 11
+    assert utils.load_weights(sibling)["weight"].item() == 22
+    (selected / f"weights.{extension}").unlink()
+    with pytest.raises(FileNotFoundError):
+        utils.load_weights(selected)

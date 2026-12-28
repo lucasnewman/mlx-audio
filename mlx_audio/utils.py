@@ -197,10 +197,10 @@ def load_weights(model_path: Path) -> dict:
         FileNotFoundError: If no weight files found
     """
     # Try safetensors first, then npz
-    weight_files = glob.glob(str(model_path / "*.safetensors"))
+    weight_files = glob.glob("*.safetensors", root_dir=model_path)
 
     if not weight_files:
-        weight_files = glob.glob(str(model_path / "*.npz"))
+        weight_files = glob.glob("*.npz", root_dir=model_path)
 
     if not weight_files:
         raise FileNotFoundError(
@@ -209,7 +209,7 @@ def load_weights(model_path: Path) -> dict:
 
     weights = {}
     for wf in weight_files:
-        weights.update(mx.load(wf))
+        weights.update(mx.load(str(model_path / wf)))
 
     return weights
 
