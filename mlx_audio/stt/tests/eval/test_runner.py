@@ -7,6 +7,7 @@ import pytest
 from mlx_audio.stt.eval.runner import _batched, run_seed_tts_eval, run_stt_wer_eval
 from mlx_audio.stt.eval.schema import STTEvalSample
 from mlx_audio.stt.eval.seed_tts import SeedTTSSample
+from mlx_audio.stt.eval.standard import iter_standard_eval_samples
 
 
 @dataclass
@@ -158,6 +159,19 @@ def test_run_stt_wer_eval_accepts_bring_your_own_samples(tmp_path):
     assert summary["wer_micro"] == 0.0
     prediction = (tmp_path / "out" / "predictions.jsonl").read_text()
     assert '"metadata": {"speaker": "abc"}' in prediction
+
+
+def test_run_stt_wer_eval_preserves_samples_after_limit(tmp_path):
+    samples = iter_standard_eval_samples(
+        {"id": uid, "path": tmp_path / f"{uid}.wav", "text": "hello world"}
+        for uid in ("A", "B", "C")
+    )
+
+    run_stt_wer_eval(FakeModel(), samples, tmp_path, dataset_name="custom", limit=1)
+
+    predictions = (tmp_path / "predictions.jsonl").read_text().splitlines()
+    assert [json.loads(line)["utt_id"] for line in predictions] == ["A"]
+    assert [sample.utt_id for sample in samples] == ["B", "C"]
 
 
 def test_run_stt_wer_eval_accepts_explicit_metrics(tmp_path):
