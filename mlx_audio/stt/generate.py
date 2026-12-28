@@ -152,10 +152,18 @@ def _get_cues(segments):
                     "Use TXT or JSON for untimed transcripts."
                 )
             continue
+        words = s.get("words")
+        if words:
+            # Some alignments omit words. Only replace the segment when the
+            # words cover its text, allowing for spaces between tokens.
+            word_text = "".join(w["word"] for w in words)
+            if "".join(word_text.split()) == "".join(s["text"].split()):
+                cues.extend(
+                    {"start": w["start"], "end": w["end"], "text": w["word"]}
+                    for w in words
+                )
+                continue
         cues.append({"start": s["start"], "end": s["end"], "text": s["text"]})
-        if "words" in s and s["words"]:
-            for w in s["words"]:
-                cues.append({"start": w["start"], "end": w["end"], "text": w["word"]})
     if not cues and segments.text.strip():
         raise ValueError(
             "Subtitle export requires timestamps. Use TXT or JSON for untimed transcripts."
