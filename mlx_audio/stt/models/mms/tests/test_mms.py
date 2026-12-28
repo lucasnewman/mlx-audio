@@ -180,6 +180,12 @@ class TestModel(unittest.TestCase):
         self.assertIsNotNone(self.model.wav2vec2)
         self.assertIsNotNone(self.model.lm_head)
 
+    def test_segment_duration_uses_sample_axis(self):
+        for shape in [(320,), (1, 320)]:
+            with self.subTest(shape=shape):
+                result = self.model.generate(mx.zeros(shape))
+                self.assertEqual(result.segments[0]["end"], 320 / 16000)
+
     def test_sample_rate(self):
         self.assertEqual(self.model.sample_rate, 16000)
 

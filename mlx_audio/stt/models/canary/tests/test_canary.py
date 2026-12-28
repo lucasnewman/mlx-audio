@@ -641,6 +641,17 @@ class TestModel(unittest.TestCase):
         self.assertIsInstance(self.model.encoder, CanaryEncoder)
         self.assertIsInstance(self.model.decoder, CanaryDecoder)
 
+    def test_single_segment_duration(self):
+        from unittest import mock
+
+        self.model._tokenizer = mock.Mock(
+            build_prompt_tokens=lambda **_: [1, 2], eos_id=0, decode=lambda ids: "x"
+        )
+        for shape, duration in [((8001,), 8001 / 16000), ((1, 50, 16), 0.5)]:
+            with self.subTest(shape=shape):
+                result = self.model.generate(mx.zeros(shape), max_tokens=1)
+                self.assertEqual(result.segments[0]["end"], duration)
+
     def test_sample_rate(self):
         self.assertEqual(self.model.sample_rate, 16000)
 

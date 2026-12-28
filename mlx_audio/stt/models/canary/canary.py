@@ -230,6 +230,11 @@ class Model(nn.Module):
                 generation_tps=token_count / total_time if total_time > 0 else 0,
             )
 
+        duration = (
+            audio.shape[1] * self.config.preprocessor.hop_length / sr
+            if audio.ndim == 3
+            else audio.shape[-1] / sr
+        )
         mel = self._preprocess_audio(audio)
         if mel.dtype != dtype:
             mel = mel.astype(dtype)
@@ -303,7 +308,7 @@ class Model(nn.Module):
 
         return STTOutput(
             text=text.strip(),
-            segments=[{"text": text.strip(), "start": 0.0, "end": 0.0}],
+            segments=[{"text": text.strip(), "start": 0.0, "end": duration}],
             language=source_lang,
             prompt_tokens=len(prompt_tokens),
             generation_tokens=len(generated_tokens),
