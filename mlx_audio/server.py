@@ -16,7 +16,6 @@ import subprocess
 import time
 import uuid
 import webbrowser
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
@@ -1213,10 +1212,6 @@ async def tts_voices(model: Optional[str] = None):
     }
 
 
-# Keep upload decoding separate from the default executor used for inference results.
-_upload_executor = ThreadPoolExecutor(max_workers=2)
-
-
 def _decode_upload(data: bytes):
     with io.BytesIO(data) as buffer:
         return audio_read(buffer, always_2d=False)
@@ -1224,9 +1219,7 @@ def _decode_upload(data: bytes):
 
 async def _read_upload(file: UploadFile):
     data = await file.read()
-    return await asyncio.get_running_loop().run_in_executor(
-        _upload_executor, _decode_upload, data
-    )
+    return await asyncio.to_thread(_decode_upload, data)
 
 
 @app.post("/v1/audio/transcriptions")
