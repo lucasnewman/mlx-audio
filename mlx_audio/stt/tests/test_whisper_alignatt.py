@@ -1,7 +1,19 @@
 """Tests for AlignAtt streaming transcription."""
 
+import os
+
 import numpy as np
 import pytest
+
+
+@pytest.fixture
+def whisper_model():
+    if os.environ.get("WHISPER_RUN_HF_TESTS") != "1":
+        pytest.skip("set WHISPER_RUN_HF_TESTS=1 to run Whisper weight tests")
+
+    from mlx_audio.stt.utils import load_model
+
+    return load_model("mlx-community/whisper-tiny-asr-fp16")
 
 
 class TestStreamingConfig:
@@ -180,16 +192,9 @@ class TestShouldEmit:
         )
 
 
+@pytest.mark.requires_weights
 class TestStreamingDecoder:
     """Test StreamingDecoder class."""
-
-    @pytest.fixture
-    def whisper_model(self):
-        """Load a small Whisper model for integration tests."""
-        from mlx_audio.stt.utils import load_model
-
-        # Use tiny model for fast tests
-        return load_model("mlx-community/whisper-tiny-asr-fp16")
 
     def test_initialization(self, whisper_model):
         """StreamingDecoder initializes with model and config."""
@@ -251,15 +256,9 @@ class TestTakeNewTokens:
         assert decoder._take_new_tokens([1, 2], is_last=True) == ([1, 2], "Caf\ufffd")
 
 
+@pytest.mark.requires_weights
 class TestDecodeChunk:
     """Test streaming decode_chunk method."""
-
-    @pytest.fixture
-    def whisper_model(self):
-        """Load a small Whisper model."""
-        from mlx_audio.stt.utils import load_model
-
-        return load_model("mlx-community/whisper-tiny-asr-fp16")
 
     @pytest.fixture
     def sample_audio(self):
@@ -307,15 +306,9 @@ class TestDecodeChunk:
         assert result2 is not None
 
 
+@pytest.mark.requires_weights
 class TestGenerateStreaming:
     """Test Model.generate_streaming() method."""
-
-    @pytest.fixture
-    def whisper_model(self):
-        """Load Whisper model."""
-        from mlx_audio.stt.utils import load_model
-
-        return load_model("mlx-community/whisper-tiny-asr-fp16")
 
     @pytest.fixture
     def sample_audio_file(self, tmp_path):
@@ -357,15 +350,9 @@ class TestGenerateStreaming:
         assert len(results) >= 1
 
 
+@pytest.mark.requires_weights
 class TestStreamingIntegration:
     """Integration tests with real audio."""
-
-    @pytest.fixture
-    def whisper_model(self):
-        """Load Whisper model."""
-        from mlx_audio.stt.utils import load_model
-
-        return load_model("mlx-community/whisper-tiny-asr-fp16")
 
     @pytest.fixture
     def speech_audio(self, tmp_path):
@@ -438,12 +425,7 @@ class TestModuleExports:
 class TestSharedHelpers:
     """Test shared helper methods."""
 
-    @pytest.fixture
-    def whisper_model(self):
-        from mlx_audio.stt.utils import load_model
-
-        return load_model("mlx-community/whisper-tiny-asr-fp16")
-
+    @pytest.mark.requires_weights
     def test_prepare_audio_from_path(self, whisper_model, tmp_path):
         """_prepare_audio loads audio from file path."""
         from mlx_audio.audio_io import write as audio_write
@@ -457,6 +439,7 @@ class TestSharedHelpers:
         assert mel.shape[-1] == whisper_model.dims.n_mels
         assert content_frames > 0
 
+    @pytest.mark.requires_weights
     def test_prepare_audio_from_array(self, whisper_model):
         """_prepare_audio accepts numpy array."""
         audio = np.zeros(16000, dtype=np.float32)
@@ -464,6 +447,7 @@ class TestSharedHelpers:
 
         assert mel.shape[-1] == whisper_model.dims.n_mels
 
+    @pytest.mark.requires_weights
     def test_detect_language_returns_code(self, whisper_model):
         """_detect_language returns language code."""
         audio = np.random.randn(16000).astype(np.float32) * 0.1
@@ -474,6 +458,7 @@ class TestSharedHelpers:
         assert isinstance(language, str)
         assert len(language) == 2  # e.g., "en", "ja"
 
+    @pytest.mark.requires_weights
     def test_detect_language_respects_override(self, whisper_model):
         """_detect_language returns override if provided."""
         audio = np.zeros(16000, dtype=np.float32)
