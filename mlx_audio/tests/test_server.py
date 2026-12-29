@@ -23,9 +23,10 @@ from mlx_audio.audio_io import write as audio_write
 pytest.importorskip("multipart", reason="python-multipart is required for server tests")
 
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
 from mlx_audio import server
-from mlx_audio.server import _stream_inference_results, _stream_transcription, app
+from mlx_audio.server import _InferenceStreamingResponse, _stream_transcription, app
 from mlx_audio.server_inference import InferenceResultChunk
 from mlx_audio.utils import resample_audio
 
@@ -1838,9 +1839,65 @@ class _FakeInferenceHandle:
         self.cancelled = True
 
 
-class _ConnectedRequest:
-    async def is_disconnected(self):
-        return False
+def _http_scope(version="2.4"):
+    return {"type": "http", "asgi": {"spec_version": version}}
+
+
+@pytest.mark.parametrize("version", ["2.3", "2.4"])
+@pytest.mark.parametrize("after_first", [False, True])
+async def test_disconnect_while_waiting_for_inference(
+    monkeypatch, version, after_first
+):
+    chunks = [InferenceResultChunk(kind="data", payload=b"pcm")] if after_first else []
+    handle = _FakeInferenceHandle(chunks)
+    waiting = asyncio.Event()
+
+    async def next_chunk(handle):
+        if not handle.result_queue.empty():
+            return handle.result_queue.get_nowait()
+        waiting.set()
+        await asyncio.Future()
+
+    async def disconnect():
+        await waiting.wait()
+        return {"type": "http.disconnect"}
+
+    monkeypatch.setattr(server, "_next_inference_chunk", next_chunk)
+    response = _InferenceStreamingResponse(handle)
+    receive = AsyncMock(side_effect=disconnect)
+    send = AsyncMock()
+    await asyncio.wait_for(response(_http_scope(version), receive, send), timeout=5)
+
+    receive.assert_awaited_once()
+    assert handle.cancelled
+    assert send.await_args_list[0].args[0]["type"] == "http.response.start"
+    bodies = [call.args[0]["body"] for call in send.await_args_list[1:]]
+    assert bodies == ([b"pcm"] if after_first else [])
+
+
+@pytest.mark.parametrize("stage", ["http.response.start", "http.response.body"])
+@pytest.mark.parametrize(
+    "version, error", [("2.3", BrokenPipeError), ("2.4", ClientDisconnect)]
+)
+async def test_failed_send_cancels_inference(stage, version, error):
+    handle = _FakeInferenceHandle(
+        [
+            InferenceResultChunk(kind="data", payload=b"pcm"),
+            InferenceResultChunk(kind="data", payload=b"more"),
+            InferenceResultChunk(kind="done"),
+        ]
+    )
+    response = _InferenceStreamingResponse(handle)
+
+    async def send(message):
+        if message["type"] == stage:
+            raise BrokenPipeError()
+
+    with pytest.raises(error):
+        await response(_http_scope(version), asyncio.Event().wait, send)
+
+    assert handle.cancelled
+    assert await anext(response.body_iterator, None) is None
 
 
 async def test_stream_inference_results_reports_ndjson_error():
@@ -1851,29 +1908,27 @@ async def test_stream_inference_results_reports_ndjson_error():
         ]
     )
 
-    payloads = [
-        payload
-        async for payload in _stream_inference_results(
-            handle, _ConnectedRequest(), ndjson_errors=True
-        )
-    ]
+    send = AsyncMock()
+    response = _InferenceStreamingResponse(handle, ndjson_errors=True)
+    await response(_http_scope(), asyncio.Event().wait, send)
+    payloads = [call.args[0]["body"] for call in send.await_args_list[1:]]
 
-    assert payloads[0] == '{"text": "hello"}\n'
+    assert len(payloads) == 3 and payloads[-1] == b""
+    assert payloads[0] == b'{"text": "hello"}\n'
     assert json.loads(payloads[1]) == {
         "error": {"message": "processor missing", "type": "ValueError"}
     }
     assert handle.cancelled
 
 
-async def test_stream_inference_results_reraises_error_by_default():
-    error = ValueError("processor missing")
+@pytest.mark.parametrize("error_type", [ValueError, FileNotFoundError])
+async def test_stream_inference_results_reraises_error_by_default(error_type):
+    error = error_type("processor missing")
     handle = _FakeInferenceHandle([InferenceResultChunk(kind="error", error=error)])
 
-    with pytest.raises(ValueError, match="processor missing") as exc_info:
-        async for _ in _stream_inference_results(
-            handle, _ConnectedRequest(), ndjson_errors=False
-        ):
-            pass
+    response = _InferenceStreamingResponse(handle)
+    with pytest.raises(error_type, match="processor missing") as exc_info:
+        await response(_http_scope(), asyncio.Event().wait, AsyncMock())
 
     assert exc_info.value is error
     assert handle.cancelled

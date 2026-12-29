@@ -34,7 +34,6 @@ from fastapi import (
     File,
     Form,
     HTTPException,
-    Request,
     Response,
     UploadFile,
     WebSocket,
@@ -44,6 +43,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from huggingface_hub.errors import RepositoryNotFoundError
 from pydantic import BaseModel, Field
+from starlette.requests import ClientDisconnect
+from starlette.types import Message, Receive, Scope, Send
 
 from mlx_audio.audio_io import read as audio_read
 from mlx_audio.audio_io import write as audio_write
@@ -1086,7 +1087,7 @@ async def _next_inference_chunk(handle: InferenceHandle) -> InferenceResultChunk
 
 
 async def _stream_inference_results(
-    handle: InferenceHandle, request: Request, *, ndjson_errors: bool = False
+    handle: InferenceHandle, *, ndjson_errors: bool = False
 ):
     try:
         while True:
@@ -1096,10 +1097,6 @@ async def _stream_inference_results(
             if chunk.kind == "error":
                 raise chunk.error
             yield chunk.payload
-            await asyncio.sleep(0)
-            if await request.is_disconnected():
-                handle.cancel()
-                break
     except Exception as exc:
         if not ndjson_errors:
             raise
@@ -1108,8 +1105,51 @@ async def _stream_inference_results(
         yield json.dumps(
             {"error": {"message": str(exc), "type": type(exc).__name__}}
         ) + "\n"
-    finally:
-        handle.cancel()
+
+
+class _InferenceStreamingResponse(StreamingResponse):
+    """Stop inference when streaming finishes, fails or loses its client."""
+
+    def __init__(
+        self, handle: InferenceHandle, *, ndjson_errors: bool = False, **kwargs
+    ):
+        self.handle = handle
+        super().__init__(
+            _stream_inference_results(handle, ndjson_errors=ndjson_errors), **kwargs
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_chunk(message: Message) -> None:
+            # Only a transport failure implies a disconnect. An OSError from
+            # the model must still reach the caller as an inference error.
+            try:
+                await send(message)
+            except OSError as exc:
+                version = scope.get("asgi", {}).get("spec_version", "2.0")
+                if tuple(map(int, version.split("."))) >= (2, 4):
+                    raise ClientDisconnect() from exc
+                raise
+
+        # Waiting for the next send to detect a disconnect (ASGI 2.4+) can
+        # leave the worker busy until the model produces another chunk.
+        stream = asyncio.create_task(self.stream_response(send_chunk))
+        disconnect = asyncio.create_task(self.listen_for_disconnect(receive))
+        try:
+            done, _ = await asyncio.wait(
+                (stream, disconnect), return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                task.result()
+        finally:
+            # A failed send can leave the body iterator unstarted or suspended.
+            self.handle.cancel()
+            stream.cancel()
+            disconnect.cancel()
+            await asyncio.gather(stream, disconnect, return_exceptions=True)
+            await self.body_iterator.aclose()
+
+        if self.background is not None:
+            await self.background()
 
 
 async def _await_inference_result(handle: InferenceHandle):
@@ -1190,7 +1230,7 @@ async def remove_model(model_name: str):
 
 
 @app.post("/v1/audio/speech")
-async def tts_speech(payload: SpeechRequest, request: Request):
+async def tts_speech(payload: SpeechRequest):
     """Generate speech audio following the OpenAI text-to-speech API."""
     # Keep path checks and base64 decoding off the event loop.
     if payload.ref_audio is not None:
@@ -1206,8 +1246,8 @@ async def tts_speech(payload: SpeechRequest, request: Request):
         normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
         stream=payload.stream,
     )
-    return StreamingResponse(
-        _stream_inference_results(handle, request),
+    return _InferenceStreamingResponse(
+        handle,
         media_type=f"audio/{payload.response_format}",
         headers={
             "Content-Disposition": f"attachment; filename=speech.{payload.response_format}"
@@ -1251,7 +1291,6 @@ async def tts_voices(model: Optional[str] = None):
 
 @app.post("/v1/audio/transcriptions")
 async def stt_transcriptions(
-    request: Request,
     file: UploadFile = File(...),
     model: str = Form(...),
     language: Optional[str] = Form(None),
@@ -1365,8 +1404,9 @@ async def stt_transcriptions(
         # verbose_json: full payload (text, segments, language, ...) as-is
         return JSONResponse(full)
 
-    return StreamingResponse(
-        _stream_inference_results(handle, request, ndjson_errors=True),
+    return _InferenceStreamingResponse(
+        handle,
+        ndjson_errors=True,
         media_type="application/x-ndjson",
     )
 
