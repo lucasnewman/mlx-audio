@@ -447,6 +447,48 @@ class TestMing3StreamingWithinAFragment(unittest.TestCase):
         self.assertEqual([c.kwargs["last_chunk"] for c in calls], [False, False, True])
         self.assertEqual([c.args[0][0, 0, 0].item() for c in calls], [0, 1, 2])
 
+    def test_saved_chunks_do_not_retain_every_decoded_prefix(self):
+        piece = mx.ones((8820,))  # 200 ms at Ming's sample rate
+        for trim in (True, False):
+            with self.subTest(trim_silence=trim):
+                model = stream_model([piece] * 64)
+                model.audio.sample_rate = 44100
+                chunks = [
+                    r.audio
+                    for r in model.generate(
+                        "Hi.", stream=True, streaming_interval=0.2, trim_silence=trim
+                    )
+                    if r.samples
+                ]
+                self.assertEqual(len(chunks), 64)
+                pcm_bytes = sum(chunk.nbytes for chunk in chunks)
+                # Measure only the storage kept alive by the saved audio. Allow
+                # for allocator rounding. Views of all prefixes retain ~32x PCM.
+                held = mx.get_active_memory()
+                chunks.clear()
+                released = held - mx.get_active_memory()
+                self.assertLess(released, 8 * pcm_bytes)
+
+    def test_trim_across_partial_frames_and_long_pauses(self):
+        speech = mx.concatenate(
+            [mx.ones((200,)), mx.zeros((900,)), mx.ones((100,)), mx.zeros((855,))]
+        )
+        # The first decoder output is shorter than an analysis frame. Later
+        # pieces straddle the 100 ms frame boundaries.
+        pieces = [speech[:50]] + [
+            speech[i : i + 80] for i in range(50, speech.size, 80)
+        ]
+        for interval in (0.05, 0.24, 2.0):
+            with self.subTest(interval=interval):
+                chunks = list(
+                    stream_model(pieces).generate(
+                        "Hi.", stream=True, streaming_interval=interval
+                    )
+                )
+                joined = np.concatenate([np.array(r.audio) for r in chunks])
+                np.testing.assert_array_equal(joined, np.array(speech[:1500]))
+                self.assertTrue(chunks[-1].is_final_chunk)
+
     def test_silence_is_kept_inside_speech_and_trimmed_after_it(self):
         loud, quiet = mx.ones((100,)), mx.zeros((100,))
         pieces = [loud] + [quiet] * 6 + [loud] + [quiet] * 6

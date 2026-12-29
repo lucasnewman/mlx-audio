@@ -35,6 +35,7 @@ def format_duration(seconds: float) -> str:
 MING3_MAX_CACHE_LEN = 512
 # Fragment size in "semantic units": one per Chinese character or English word.
 MING3_MAX_FRAGMENT_LENGTH = 24
+_SILENCE_TAIL_SECONDS = 0.3
 
 # Ming-3.0 adds a "Target language:" line for the languages beyond zh/en.
 MING3_TARGET_LANGUAGES = {
@@ -186,7 +187,7 @@ def _trim_trailing_silence(
     speech: mx.array,
     sample_rate: int,
     threshold: float = 1e-3,
-    tail_seconds: float = 0.3,
+    tail_seconds: float = _SILENCE_TAIL_SECONDS,
 ) -> mx.array:
     """Cut trailing near-silence, keeping a fixed tail."""
     frame = int(sample_rate * 0.1)
@@ -2103,8 +2104,10 @@ class Model(nn.Module):
                 is_final_chunk=is_final,
             )
 
+        trim_silence = kwargs.get("trim_silence", True)
+
         def trim(audio):
-            if not kwargs.get("trim_silence", True):
+            if not trim_silence:
                 return audio
             return _trim_trailing_silence(audio, self.sample_rate)
 
@@ -2126,22 +2129,30 @@ class Model(nn.Module):
             )
             if self.ming3 and stream:
                 is_last_fragment = idx == len(fragments) - 1
-                audio = mx.zeros((0,))
+                tail = (
+                    int(self.sample_rate * _SILENCE_TAIL_SECONDS) if trim_silence else 0
+                )
+                pieces = []
+                buffered = 0
                 sent = 0
                 for piece in self._decode_stream(sampler):
-                    audio = mx.concatenate([audio, piece])
-                    if audio.shape[0] - sent < streaming_interval * self.sample_rate:
+                    pieces.append(piece)
+                    buffered += piece.size
+                    if buffered - sent < streaming_interval * self.sample_rate:
                         continue
-                    # Trimming what has arrived so far holds back a silent tail
-                    # until speech resumes, so the chunks add up to the trimmed
-                    # whole.
+                    audio = mx.concatenate(pieces)
                     ready = trim(audio).shape[0]
                     if ready > sent:
-                        chunk = audio[sent:ready]
+                        # A saved MLX slice would keep its entire buffer alive.
+                        chunk = mx.array(audio[sent:ready])
                         yield result(chunk, fragment, chunk_start, idx, True, False)
-                        sent = ready
+                        # Keep just enough emitted audio to count silence already
+                        # sent against the tail, plus anything not yet emitted.
+                        sent = min(ready, tail)
+                        pieces = [audio[ready - sent :]]
+                        buffered = pieces[0].size
                         chunk_start = time.perf_counter()
-                rest = trim(audio)[sent:]
+                rest = mx.array(trim(mx.concatenate(pieces))[sent:])
                 if rest.shape[0] or is_last_fragment:
                     yield result(
                         rest, fragment, chunk_start, idx, True, is_last_fragment
