@@ -131,6 +131,18 @@ def test_subtitles_preserve_timed_text(writer, extension, separator, tmp_path):
     )
 
 
+def test_vtt_preserves_literal_transcript_text(tmp_path):
+    text = "Type <Enter> &amp; follow A --> B"
+    output = STTOutput(text=text, segments=[{"text": text, "start": 0.0, "end": 1.0}])
+    path = tmp_path / "transcript"
+    save_as_vtt(output, str(path))
+
+    assert path.with_suffix(".vtt").read_text() == (
+        "WEBVTT\n\n1\n00:00:00.000 --> 00:00:01.000\n"
+        "Type &lt;Enter&gt; &amp;amp; follow A --&gt; B\n\n"
+    )
+
+
 @pytest.mark.parametrize(
     "writer,extension,expected",
     [(save_as_srt, "srt", ""), (save_as_vtt, "vtt", "WEBVTT\n\n")],
