@@ -318,10 +318,13 @@ class TestSAMAudioModel(unittest.TestCase):
             weights = dict(tree_flatten(SAMAudio(config).parameters()))
             del weights["transformer.norm.weight"]
             mx.save_safetensors(checkpoint, weights)
-            with self.assertWarns(UserWarning) as caught:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", UserWarning)
                 model = SAMAudio.from_pretrained(path)
 
-            message = str(caught.warning)
+            self.assertEqual(len(caught), 1)
+            self.assertIs(caught[0].category, UserWarning)
+            message = str(caught[0].message)
             count = int(message.split()[1])
             self.assertGreaterEqual(count, 50)
             self.assertIn(f"({count - 1} with incompatible shapes)", message)
