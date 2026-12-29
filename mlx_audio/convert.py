@@ -324,13 +324,14 @@ def _match_by_model_type(model_type: str) -> Optional[Domain]:
     return None
 
 
-def _get_model_identifier(config: dict) -> str:
-    """Get model identifier from config, checking model_type and name fields."""
-    return (
-        config.get("model_type", "").lower()
-        or config.get("name", "").lower()
-        or config.get("_class_name", "").lower()
+def _model_identifiers(config: dict) -> tuple[str, ...]:
+    """Use the same identifiers for domain detection and model selection."""
+    fields = (
+        model_type_from_config(config),
+        config.get("name"),
+        config.get("_class_name"),
     )
+    return tuple(value.lower() if isinstance(value, str) else "" for value in fields)
 
 
 def _match_by_config_keys(config: dict) -> Optional[tuple[Domain, str]]:
@@ -376,24 +377,22 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
     """
     Detect the model domain from its configuration and repository path.
 
-    Uses multiple heuristics in order of reliability:
-    1. model_type or name field in config
-    2. Config key matching
-    3. Path pattern matching
+    Check path hints, then registered model identifiers, then inferred config keys.
     """
-    if model_type_from_config(config) in {"mimo_audio", "mt_sidon"}:
+    identifiers = _model_identifiers(config)
+    if identifiers[0] in {"mimo_audio", "mt_sidon"}:
         return Domain.STS
-    model_identifier = _get_model_identifier(config)
 
     # 1. Path pattern matching
     match = _match_by_path(model_path)
     if match:
         return match[0]
 
-    # 2. Direct model_type/name match
-    domain = _match_by_model_type(model_identifier)
-    if domain:
-        return domain
+    # 2. Resolve known models before importing backends to inspect config keys.
+    for identifier in identifiers:
+        domain = _match_by_model_type(identifier)
+        if domain:
+            return domain
 
     # 3. Config key matching
     match = _match_by_config_keys(config)
@@ -406,13 +405,7 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
 
 def get_model_type(config: dict, model_path: Path, domain: Domain) -> str:
     """Determine the specific model type within a domain."""
-    # Check both model_type and name fields
-    model_type = (model_type_from_config(config) or "").lower()
-    model_name = config.get("name", "").lower()
-    class_name = config.get("_class_name", "").lower()
-
-    # Direct match via config (model_type takes precedence)
-    for candidate in [model_type, model_name, class_name]:
+    for candidate in _model_identifiers(config):
         resolved_model_type = _resolve_model_type(candidate, domain)
         if resolved_model_type:
             return resolved_model_type

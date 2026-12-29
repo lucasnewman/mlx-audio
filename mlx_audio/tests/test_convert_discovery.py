@@ -39,6 +39,36 @@ def test_detect_known_models_without_importing_model_packages():
     imports.import_module.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "config, domain, family",
+    [
+        ({"fluid_speech": {}}, convert.Domain.STT, "fluid_speech"),
+        (
+            {"model_cfg": {"num_tfmamba": 30}, "stft_cfg": {}},
+            convert.Domain.STS,
+            "nemotron_reuse",
+        ),
+        ({"model": "caramel-2"}, convert.Domain.TTS, "caramel"),
+        ({"flow_lm": {}, "mimi": {}}, convert.Domain.TTS, "pocket_tts"),
+        ({"architecture": "Whisper"}, convert.Domain.STT, "whisper"),
+        (
+            {"architecture": "external", "name": "whisper"},
+            convert.Domain.STT,
+            "whisper",
+        ),
+    ],
+)
+def test_registry_identifiers_avoid_importing_unrelated_backends(
+    config, domain, family
+):
+    # An inferred-key scan imports Orpheus, which needs SNAC weights even offline.
+    path = Path("checkpoint")
+    with patch.object(convert, "importlib") as imports:
+        assert convert.detect_model_domain(config, path) == domain
+        assert convert.get_model_type(config, path, domain) == family
+    imports.import_module.assert_not_called()
+
+
 def test_config_key_fallback_after_path_lookup(monkeypatch):
     @dataclass
     class Config:
