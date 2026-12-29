@@ -508,6 +508,23 @@ class TestLibraTTS(unittest.TestCase):
         self.assertEqual(int(ps.codec_ids[ctrl_start + 2]), 42)  # fr
         self.assertEqual(int(ps.codec_ids[ctrl_start + 4]), 46)  # jon
 
+    def test_zero_temperature_uses_greedy_codes_after_masking(self):
+        m = load(self.model_dir, strict=True)
+        cfg = m.config
+        prompt = build_prompt(cfg, Tokenizer(cfg).encode("Hello."), "nina", "en")
+        # Increasing logits make the last allowed code the unique maximum.
+        # Control tokens are suppressed and EOS is only allowed after frame one.
+        m.codec_head = lambda h: mx.arange(cfg.talker.vocab, dtype=mx.float32)[None]
+        m.pred_head = [
+            lambda h: mx.arange(cfg.predictor.vocab, dtype=mx.float32)[None]
+            for _ in m.pred_head
+        ]
+        cfg.sampling.temperature = cfg.sampling.sub_temperature = 0.0
+        cfg.sampling.min_new_frames = 1
+        for seed in (0, 42):
+            codes = m.generate_codes(prompt, seed=seed, max_frames=3)
+            np.testing.assert_array_equal(codes, [[31, 31, 31, 31]])
+
     def test_talker_cache_matches_full_forward(self):
         # Use float32 clone so bf16 rounding doesn't obscure numerical equivalence
         m = Model(ModelConfig.from_dict(self.cfg_dict))

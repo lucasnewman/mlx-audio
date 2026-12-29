@@ -64,6 +64,19 @@ def _top_k(x: mx.array, k: int) -> mx.array:
     return mx.where(x < kth, -mx.inf, x)
 
 
+def _sample_code(
+    logits: mx.array,
+    temperature: float,
+    top_k: int,
+    seeds: mx.array,
+    frame: mx.array,
+    group: int,
+) -> mx.array:
+    if temperature <= 0:
+        return mx.argmax(logits, axis=-1)
+    return _gumbel_argmax(_top_k(logits / temperature, top_k), seeds, frame, group)
+
+
 def _format_duration(seconds: float) -> str:
     hours = int(seconds // 3600)
     minutes = int((seconds % 3600) // 60)
@@ -878,7 +891,7 @@ class Model(nn.Module):
         codes = [c0]
         for g in range(1, n_groups):
             lg = self.pred_head[g - 1](h).astype(mx.float32)
-            cg = _gumbel_argmax(_top_k(lg / temp, top_k), seeds, frame, g)
+            cg = _sample_code(lg, temp, top_k, seeds, frame, g)
             codes.append(cg)
             if g == n_groups - 1:
                 break
@@ -958,11 +971,8 @@ class Model(nn.Module):
                 -mx.inf,
                 lg,
             )
-            lg = _top_k(
-                mx.where(self._suppress[None, :], -mx.inf, lg) / sampling.temperature,
-                sampling.top_k,
-            )
-            c0 = _gumbel_argmax(lg, seed_arr, fr, 0)
+            lg = mx.where(self._suppress[None, :], -mx.inf, lg)
+            c0 = _sample_code(lg, sampling.temperature, sampling.top_k, seed_arr, fr, 0)
             is_eos = c0 == self._eos
             c0_safe = mx.where(is_eos, 0, c0)
             codes = predict(h_last, c0_safe, seed_arr, fr)
