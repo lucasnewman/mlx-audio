@@ -1062,14 +1062,13 @@ class Model(nn.Module):
                 for ts in (clip_timestamps.split(",") if clip_timestamps else [])
             ]
         seek_points: List[int] = [
-            round(ts * FRAMES_PER_SECOND) for ts in clip_timestamps
+            min(content_frames, max(0, round(ts * FRAMES_PER_SECOND)))
+            for ts in clip_timestamps
         ]
         if len(seek_points) == 0:
             seek_points.append(0)
         if len(seek_points) % 2 == 1:
             seek_points.append(content_frames)
-        else:
-            seek_points[-1] = min(content_frames, seek_points[-1])
         seek_clips: List[Tuple[int, int]] = list(
             zip(seek_points[::2], seek_points[1::2])
         )

@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
+import pytest
 
 
 class _FakeTokenizer:
@@ -260,7 +261,17 @@ def test_timestamp_rules_track_each_batch_row_after_prefix(monkeypatch):
     ]
 
 
-def test_clip_timestamps_skip_the_gap_between_clips(monkeypatch):
+@pytest.mark.parametrize(
+    "clips, expected",
+    [
+        ("0,5,10,15", [(0.0, 5.0), (10.0, 15.0)]),
+        ("0,25,30,35", [(0.0, 20.0)]),
+        ([0, 5, 21, 25, 30], [(0.0, 5.0)]),
+        ([-1, 5, 10], [(0.0, 5.0), (10.0, 20.0)]),
+        ("21,30", []),
+    ],
+)
+def test_clip_timestamps_decode_only_requested_audio(monkeypatch, clips, expected):
     from mlx_audio.stt.models.whisper.decoding import DecodingResult
     from mlx_audio.stt.models.whisper.whisper import Model, ModelDimensions
 
@@ -280,7 +291,12 @@ def test_clip_timestamps_skip_the_gap_between_clips(monkeypatch):
         eot=99, timestamp_begin=100, decode=lambda tokens: "".join(map(str, tokens))
     )
 
+    calls = 0
+
     def decode(self, mel, options):
+        nonlocal calls
+        calls += 1
+        assert calls <= len(expected), "decoded another window past the clip boundary"
         return DecodingResult(
             audio_features=None,
             language="en",
@@ -297,9 +313,6 @@ def test_clip_timestamps_skip_the_gap_between_clips(monkeypatch):
     monkeypatch.setattr(Model, "get_tokenizer", lambda self, **_: tokenizer)
     monkeypatch.setattr(Model, "decode", decode)
 
-    result = Model(dims).generate(None, language="en", clip_timestamps="0,5,10,15")
+    result = Model(dims).generate(None, language="en", clip_timestamps=clips)
 
-    assert [(s["start"], s["end"]) for s in result.segments] == [
-        (0.0, 5.0),
-        (10.0, 15.0),
-    ]
+    assert [(s["start"], s["end"]) for s in result.segments] == expected
