@@ -1175,7 +1175,6 @@ class ChatterboxTurboTTS(nn.Module):
             text_chunks = [text]
 
         start_time = time.time()
-        segment_idx = 0
         total_token_count = 0
         global_total_samples = 0
         final_yielded = False
@@ -1229,8 +1228,8 @@ class ChatterboxTurboTTS(nn.Module):
         mx.clear_cache()
 
         # Process each text chunk
-        for text_chunk_idx, text_chunk in enumerate(text_chunks):
-            is_last_text_chunk = text_chunk_idx == len(text_chunks) - 1
+        for segment_idx, text_chunk in enumerate(text_chunks):
+            is_last_text_chunk = segment_idx == len(text_chunks) - 1
 
             # Tokenize chunk
             if self.tokenizer is not None:
@@ -1326,7 +1325,6 @@ class ChatterboxTurboTTS(nn.Module):
                     is_final_chunk = is_final and is_last_text_chunk
                     yield make_result(wav, is_final_chunk)
                     final_yielded = is_final_chunk
-                    segment_idx += 1
                     prev_audio_samples = total_samples
 
                 except Exception as e:
