@@ -272,6 +272,17 @@ def test_text_sampling_respects_the_mask():
     assert sample_text(logits, allowed, key, temperature=1.0, top_k=1) == 500
 
 
+def test_text_sampling_normalizes_top_k_before_top_p():
+    # The leading token has 45% of the full mass, but 60% of the top two.
+    logits = mx.log(mx.array([0.30, 0.25, 0.45]))
+    allowed = mx.array([True, True, True])
+    for seed in range(10):
+        token = sample_text(
+            logits, allowed, mx.random.key(seed), temperature=1.0, top_k=2, top_p=0.5
+        )
+        assert token == 2
+
+
 def test_tts_prompt_orders_voices_by_appearance():
     tok = FakeTokenizer()
     a, b = (layouts.Voice(mx.full((5, 4), v), None) for v in (1.0, 2.0))

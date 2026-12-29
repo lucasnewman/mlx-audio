@@ -91,10 +91,10 @@ def sample_text(
         return mx.argmax(x).item()
     x = x / temperature
     order = mx.argsort(-x)
+    if top_k > 0:
+        order = order[:top_k]
     ranked = x[order]
     probs = mx.softmax(ranked)
     keep = mx.cumsum(probs) - probs <= top_p
-    if top_k > 0:
-        keep = keep & (mx.arange(len(ranked)) < top_k)
     ranked = mx.where(keep, ranked, -mx.inf)
     return order[mx.random.categorical(ranked, key=key)].item()
