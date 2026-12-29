@@ -19,7 +19,7 @@ import uuid
 import warnings
 import webbrowser
 from collections import OrderedDict
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextlib import ExitStack, aclosing, asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -1152,6 +1152,24 @@ class _InferenceStreamingResponse(StreamingResponse):
             await self.background()
 
 
+class _SpeechResponse(_InferenceStreamingResponse):
+    """Wait for audio before committing HTTP 200 while watching for disconnects."""
+
+    async def stream_response(self, send: Send) -> None:
+        async with aclosing(self.body_iterator) as chunks:
+            first = await anext(chunks, None)
+            if first is None:
+                raise HTTPException(status_code=400, detail="No audio generated")
+
+            async def audio():
+                yield first
+                async for chunk in chunks:
+                    yield chunk
+
+            self.body_iterator = audio()
+            await super().stream_response(send)
+
+
 async def _await_inference_result(handle: InferenceHandle):
     result = None
     try:
@@ -1246,7 +1264,7 @@ async def tts_speech(payload: SpeechRequest):
         normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
         stream=payload.stream,
     )
-    return _InferenceStreamingResponse(
+    return _SpeechResponse(
         handle,
         media_type=f"audio/{payload.response_format}",
         headers={
