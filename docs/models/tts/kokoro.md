@@ -89,6 +89,7 @@ pip install misaki[zh]
 | `z` | Mandarin Chinese | `pip install misaki[zh]` |
 | `e` | Spanish | `pip install misaki` |
 | `f` | French | `pip install misaki` |
+| `p` or `pt-br` | Brazilian Portuguese | `pip install misaki phonemizer-fork espeakng-loader` |
 
 ## Available Voices
 
@@ -124,6 +125,16 @@ use the existing Hub lookup.
 | Female | Male |
 |--------|------|
 | `zf_xiaobei` | `zm_yunxi` |
+
+### Brazilian Portuguese
+
+Use the female voice `pf_dora` with either `p` or `pt-br`. Both select
+`misaki.espeak.EspeakG2P(language="pt-br")`, which uses eSpeak NG to convert
+text to phonemes. `espeakng-loader` supplies the eSpeak NG library and language data.
+
+```bash
+mlx_audio.tts.generate --model mlx-community/Kokoro-82M-bf16 --voice pf_dora --lang_code p --text 'Olá, bom dia!'
+```
 
 !!! note
     Kokoro ships with 54 voice presets total. The voices listed above are a representative sample. Check the [model card](https://huggingface.co/mlx-community/Kokoro-82M-bf16) for the full list.
