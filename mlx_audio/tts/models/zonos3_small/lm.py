@@ -130,8 +130,6 @@ class GatedDeltaNet(nn.Module):
         v = conv[:, 2 * qk :].reshape(n, hv, hd)
         q = q * mx.rsqrt(mx.square(q).sum(-1, keepdims=True) + 1e-6)
         k = k * mx.rsqrt(mx.square(k).sum(-1, keepdims=True) + 1e-6)
-        if n == 1 or hd % 32:  # the ops recurrence wants one key head per value head
-            q, k = (mx.repeat(t, hv // hk, axis=1) for t in (q, k))
         ab = mixed[:, cd + vd :].astype(mx.float32)
         decay = mx.exp(-mx.exp(self.A_log) * nn.softplus(ab[:, :hv] + self.dt_bias))
         beta = mx.sigmoid(ab[:, hv:])

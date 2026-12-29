@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten, tree_unflatten
 
+from mlx_audio.tts.models.zonos3 import gdn_kernel
 from mlx_audio.tts.models.zonos3_small import Model, ModelConfig
 from mlx_audio.tts.models.zonos3_small import prompt as layouts
 from mlx_audio.tts.models.zonos3_small import tags
@@ -23,7 +24,12 @@ from mlx_audio.tts.models.zonos3_small.config import (
 from mlx_audio.tts.models.zonos3_small.context import ContextCompressor, WaveEncoder
 from mlx_audio.tts.models.zonos3_small.convert import Source, expert_matrix, lm_name
 from mlx_audio.tts.models.zonos3_small.generation import AudioSpan, sample_text
-from mlx_audio.tts.models.zonos3_small.lm import ExpertMatrix, LMState, Zonos3SmallLM
+from mlx_audio.tts.models.zonos3_small.lm import (
+    ExpertMatrix,
+    GatedDeltaNet,
+    LMState,
+    Zonos3SmallLM,
+)
 from mlx_audio.tts.models.zonos3_small.text import allowed_text_ids
 from mlx_audio.tts.utils import get_model_and_args
 from mlx_audio.utils import get_model_name_parts
@@ -106,6 +112,18 @@ def test_incremental_decoding_matches_a_full_pass(experts):
     without = lm.hidden(tokens, LMState())
     np.testing.assert_allclose(without[:2], full[:2], atol=atol)
     assert mx.abs(without[2:4] - full[2:4]).max() > 0.1
+
+
+def test_grouped_gdn_prefill_without_metal_matches_decode(monkeypatch):
+    monkeypatch.setattr(gdn_kernel, "_metal_kernel", lambda: None)
+    with mx.stream(mx.cpu):
+        layer = randomize(GatedDeltaNet(TINY))
+        x = mx.random.normal((5, TINY.dim), key=mx.random.key(1))
+        full, steps = LMState(), LMState()
+        expected = mx.concatenate([layer(row[None], 0, steps) for row in x])
+        actual = layer(x, 0, full)
+        np.testing.assert_allclose(actual, expected, atol=1e-5)
+        np.testing.assert_allclose(full.gdn[0], steps.gdn[0], atol=1e-5)
 
 
 def test_key_and_value_caches_are_separate():
