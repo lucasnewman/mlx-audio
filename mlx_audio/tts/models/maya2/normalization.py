@@ -7,8 +7,19 @@ from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
-_NUMBER = r"\d+(?:,\d+)*(?:\.\d+)?"
+_INTEGER = r"\d+(?:,\d+)*"
+_NUMBER = rf"{_INTEGER}(?:\.\d+)?"
 _SYMBOLS = {"₹": "rupee", "$": "dollar", "€": "euro", "£": "pound"}
+_EN_ORDINAL_SUFFIX = r"-?(?:st|nd|rd|th)"
+_EN_ORDINAL_IRREGULAR = {
+    "one": "first",
+    "two": "second",
+    "three": "third",
+    "five": "fifth",
+    "eight": "eighth",
+    "nine": "ninth",
+    "twelve": "twelfth",
+}
 # International scales the reference keeps as written in every language.
 _EN_SCALES = {"million", "billion", "trillion", "mn", "bn", "millions", "billions"}
 _CURRENCIES = {
@@ -110,6 +121,18 @@ class _Language:
             parts.append(self.cardinal(value))
         return self.join(parts)
 
+    def ordinal(self, value):
+        # English only, as in the reference: the last word of the cardinal takes
+        # the ordinal form ("twenty one" -> "twenty first", "one lakh" -> "one lakhth").
+        head, _, last = self.cardinal(value).rpartition(" ")
+        if last in _EN_ORDINAL_IRREGULAR:
+            last = _EN_ORDINAL_IRREGULAR[last]
+        elif last.endswith("y"):
+            last = last[:-1] + "ieth"
+        else:
+            last += "th"
+        return f"{head} {last}" if head else last
+
     def year(self, value):
         prefixes = self.data["year_prefix"]
         if prefixes and 1100 <= value <= 1999:
@@ -178,16 +201,17 @@ class _Language:
             self.symbols["minus" if sign == "-" else "plus"] + " " if sign else ""
         ) + words
 
-    def date(self, day, month, year=None, month_first=False):
+    def date(self, day, month, year=None, month_first=False, ordinal=False):
         date(year or 2000, month, day)
         name = self.data["months"][month - 1]
         if self.code == "ta":
             words = f"{name} {self.data['date_days'][day]} தேதி"
         else:
+            day_words = self.ordinal(day) if ordinal else self.cardinal(day)
             words = (
-                f"{name} {self.cardinal(day)}"
+                f"{name} {day_words}"
                 if month_first and self.code != "en"
-                else f"{self.cardinal(day)} {name}"
+                else f"{day_words} {name}"
             )
         return words + (" " + self.year(year) if year else "")
 
@@ -263,11 +287,13 @@ def _normalizer(code):
     month_names = _alternatives(months)
     markers = _alternatives(data["time_markers"])
     periods = _alternatives(data["period_words"])
+    # Only English spells ordinal suffixes; the data has no other ordinal forms.
+    day_suffix = f"(?:{_EN_ORDINAL_SUFFIX})?" if code == "en" else ""
     patterns = {
         "tag": r"\[[^\[\]\n]*\]",
         "uri": r"[\w.+%-]+@[\w.-]+\.[A-Za-z]{2,}|(?:https?://|www\.)[^\s\[\]]+|(?<![\w.])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?:/[^\s\[\]]*)?",
         "date": r"(?<![\w-])(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4})(?![\w/-])",
-        "named_date": rf"(?<!\w)(?:\d{{1,2}}[ -](?:{month_names})(?!\w)(?:[ ,\-]+\d{{4}})?|(?:{month_names})\s+\d{{1,2}}(?:,?\s+\d{{4}})?)(?!\w)",
+        "named_date": rf"(?<!\w)(?:\d{{1,2}}{day_suffix}[ -](?:{month_names})(?!\w)(?:[ ,\-]+\d{{4}})?|(?:{month_names})\s+\d{{1,2}}{day_suffix}(?:,?\s+\d{{4}})?)(?!\w)",
         "duration": r"(?<!\w)(?<!\d:)\d{1,3}:\d{2}:\d{2}(?![\w:])",
         "time": rf"(?:(?<!\w)(?:{periods})\s+)?(?<![\w.])\d{{1,2}}(?::\d{{2}}(?!:\d)|\.\d{{2}}(?=\s*[ap]\.?m\.?)|(?=\s*(?:[ap]\.?m\.?|{markers})(?!\w)))(?:\s*[ap]\.?m\.?)?(?:\s*(?:{markers})(?!\w))?(?:\s+(?:{periods})(?!\w))?(?!\d)",
         "money": rf"(?<!\w)[+-]?(?:{currencies})\s*[+-]?{_NUMBER}(?:\s*(?:{scales})(?!\w))?|(?<!\w)[+-]?{_NUMBER}\s+(?:{currencies})(?!\w)",
@@ -276,6 +302,13 @@ def _normalizer(code):
         "identifier": r"(?<!\w)(?:\+\d{1,3}[ -]*)?(?:\d{4}(?:[ -]\d{4}){3}|\d{5}[ -]\d{5}|\d{3}[ -]\d{3}[ -]\d{4})(?!\d|[.,]\d)|(?<!\w)[A-Za-z]+[-\w]*\d[-\w]*(?!\w)|\#\s*\d+",
         "number": rf"(?<![\w.])[+-]?{_NUMBER}(?![\w.]\d)",
     }
+    if code == "en":
+        # Ahead of "number", which reads "1st" as "one" followed by "st".
+        number = patterns.pop("number")
+        patterns["ordinal"] = (
+            rf"(?<![\w.]){_INTEGER}{_EN_ORDINAL_SUFFIX}(?![A-Za-z0-9])"
+        )
+        patterns["number"] = number
     pattern = re.compile(
         "|".join(f"(?P<{name}>{value})" for name, value in patterns.items()),
         re.IGNORECASE,
@@ -350,19 +383,31 @@ def normalise_text(text, lang="en"):
                     year += 2000 if year <= 50 else 1900
                 return language.date(day, month, year)
             if kind == "named_date":
-                m = re.fullmatch(r"(\d{1,2})[ -](.+?)(?:[ ,\-]+(\d{4}))?", token)
+                suffix = f"({_EN_ORDINAL_SUFFIX})?" if lang == "en" else "()"
+                m = re.fullmatch(
+                    rf"(\d{{1,2}}){suffix}[ -](.+?)(?:[ ,\-]+(\d{{4}}))?",
+                    token,
+                    re.IGNORECASE,
+                )
                 month_first = m is None
                 if month_first:
-                    m = re.fullmatch(r"(.+?)\s+(\d{1,2})(?:,?\s+(\d{4}))?", token)
-                    name, day, year = m.groups()
+                    m = re.fullmatch(
+                        rf"(.+?)\s+(\d{{1,2}}){suffix}(?:,?\s+(\d{{4}}))?",
+                        token,
+                        re.IGNORECASE,
+                    )
+                    name, day, ordinal, year = m.groups()
                 else:
-                    day, name, year = m.groups()
+                    day, ordinal, name, year = m.groups()
                 return language.date(
                     int(day),
                     months[name.lower()],
                     int(year) if year else None,
                     month_first,
+                    ordinal=bool(ordinal),
                 )
+            if kind == "ordinal":
+                return language.ordinal(int(_ungroup(re.match(_INTEGER, token)[0])))
             if kind == "duration":
                 return language.duration(*map(int, token.split(":")))
             if kind == "time":
