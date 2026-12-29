@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import time
@@ -135,15 +136,24 @@ def _cosine_fade(n: int) -> np.ndarray:
     return 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, n, dtype=np.float64)))
 
 
+_BLIP_WINDOW_S = 0.010
+_BLIP_RMS = 0.01
+_BLIP_MAX_S = 0.12
+_BLIP_GAP_S = 0.15
+_BLIP_MARGIN_S = 0.020
+
+
 def trim_end_blip(
     audio: np.ndarray,
     sr: int = 24000,
-    win_s: float = 0.010,
-    rms_thr: float = 0.01,
-    max_blip_s: float = 0.12,
-    min_silence_s: float = 0.15,
-    end_margin_s: float = 0.020,
+    win_s: float = _BLIP_WINDOW_S,
+    rms_thr: float = _BLIP_RMS,
+    max_blip_s: float = _BLIP_MAX_S,
+    min_silence_s: float = _BLIP_GAP_S,
+    end_margin_s: float = _BLIP_MARGIN_S,
     fade_s: float = 0.015,
+    *,
+    prior_speech: bool = False,
 ) -> np.ndarray:
     """Remove a stray end-of-clip blip following silence using a short raised-cosine fade."""
     arr = np.asarray(audio)
@@ -167,9 +177,9 @@ def trim_end_blip(
     if (last_on - st) / float(sr) > max_blip_s:
         return arr
     prev = np.flatnonzero(on[:st])
-    if len(prev) == 0:
+    if len(prev) == 0 and not prior_speech:
         return arr
-    prev_end = int(prev[-1])
+    prev_end = int(prev[-1]) if len(prev) else -1
     if (st - prev_end) / float(sr) < min_silence_s:
         return arr
     fade_n = max(1, int(round(fade_s * sr)))
@@ -1156,6 +1166,11 @@ class Model(nn.Module):
 
         samples_per_frame = int(round(self.sample_rate / self.config.frame_rate))
         chunk_frames = max(1, int(round(streaming_interval * self.config.frame_rate)))
+        # Keep enough undecoded frames to inspect the entire gap and blip at EOS.
+        tail_frames = math.ceil(
+            (_BLIP_GAP_S + _BLIP_MAX_S + _BLIP_MARGIN_S + _BLIP_WINDOW_S)
+            * self.config.frame_rate
+        )
         need_silent = max(1, int(round(3.5 * self.config.frame_rate)))
         silence_thr = 10 ** (-50.0 / 10.0)
 
@@ -1189,19 +1204,27 @@ class Model(nn.Module):
             decoded_frames = 0
             total_frames = 0
             voiced = False
+            prior_speech = False
             silent_run = 0
             chunk_t0 = t0
 
             for frame_codes in self._iter_frames(prompt, utt_seed, cap, sampling):
                 pending.append(frame_codes)
                 total_frames += 1
-                if len(pending) > chunk_frames:
+                if len(pending) >= chunk_frames + tail_frames:
                     batch_codes = np.stack(pending[:chunk_frames], axis=0)
                     pending = pending[chunk_frames:]
                     wav_chunk, dec_state = self.decoder.decode_chunk(
                         dec_state, batch_codes, decoded_frames
                     )
                     decoded_frames += len(batch_codes)
+
+                    # A long pause can put all preceding speech outside the tail.
+                    if not prior_speech:
+                        win = round(_BLIP_WINDOW_S * self.sample_rate)
+                        prior_speech = bool(
+                            np.any(_moving_rms(wav_chunk, win) > _BLIP_RMS)
+                        )
 
                     # Online run-on silence check
                     stop_run_on = False
@@ -1245,17 +1268,30 @@ class Model(nn.Module):
                 wav_tail, dec_state = self.decoder.decode_chunk(
                     dec_state, batch_codes, decoded_frames
                 )
-                wav_tail = trim_end_blip(wav_tail, self.sample_rate)
-                audio = mx.array(wav_tail, dtype=mx.float32)
-                elapsed = time.perf_counter() - chunk_t0
-                yield self._make_result(
-                    audio,
-                    segment_idx=seg_idx,
-                    token_count=len(batch_codes),
-                    elapsed=elapsed,
-                    is_streaming_chunk=True,
-                    is_final_chunk=last_segment,
+                wav_tail = trim_end_blip(
+                    wav_tail, self.sample_rate, prior_speech=prior_speech
                 )
+                chunk_samples = chunk_frames * samples_per_frame
+                for offset in range(0, len(wav_tail), chunk_samples):
+                    end = offset + chunk_samples
+                    last = end >= len(wav_tail)
+                    # Count any frames removed by trimming on the last chunk.
+                    count = (
+                        len(batch_codes) - offset // samples_per_frame
+                        if last
+                        else chunk_frames
+                    )
+                    audio = mx.array(wav_tail[offset:end], dtype=mx.float32)
+                    elapsed = time.perf_counter() - chunk_t0
+                    chunk_t0 = time.perf_counter()
+                    yield self._make_result(
+                        audio,
+                        segment_idx=seg_idx,
+                        token_count=count,
+                        elapsed=elapsed,
+                        is_streaming_chunk=True,
+                        is_final_chunk=last_segment and last,
+                    )
             elif total_frames == 0 and last_segment:
                 elapsed = time.perf_counter() - chunk_t0
                 yield self._make_result(

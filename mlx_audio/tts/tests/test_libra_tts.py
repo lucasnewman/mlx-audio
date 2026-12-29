@@ -709,6 +709,75 @@ class TestLibraTTS(unittest.TestCase):
             full_audio, np.asarray(repeat[0].audio, dtype=np.float32)
         )
 
+    def test_streaming_trims_blips_across_chunk_boundaries(self):
+        m = load(self.model_dir, strict=True)
+        spf = m.config.codec.decode_upsample_rate
+        frames = np.zeros((12, m.config.num_code_groups), dtype=np.int16)
+        # The blip crosses the last one-frame boundary. Speech can end well
+        # before the buffered tail, but silence alone must not trigger a cut.
+        for speech_frames in (4, 8, 10, 0):
+            wav = np.zeros(len(frames) * spf, dtype=np.float32)
+            wav[: speech_frames * spf] = 0.2
+            wav[-(spf + 4) :] = 0.3
+            expected = trim_end_blip(wav, sr=m.sample_rate)
+            self.assertEqual(len(expected) < len(wav), speech_frames in (4, 8))
+
+            def decode(state, codes, start):
+                return wav[start * spf : (start + len(codes)) * spf], state
+
+            for interval in (0.08, 0.4, 2.0):
+                with (
+                    self.subTest(speech_frames=speech_frames, interval=interval),
+                    patch.object(Model, "_iter_frames", return_value=iter(frames)),
+                    patch.object(type(m.decoder), "decode_chunk", side_effect=decode),
+                ):
+                    chunks = list(
+                        m.generate("Hello.", stream=True, streaming_interval=interval)
+                    )
+                    joined = np.concatenate([np.asarray(c.audio) for c in chunks])
+                    np.testing.assert_array_equal(joined, expected)
+                    self.assertEqual(sum(c.token_count for c in chunks), len(frames))
+                    self.assertTrue(
+                        all(
+                            0 < c.samples <= round(interval * m.sample_rate)
+                            for c in chunks
+                        )
+                    )
+                    self.assertTrue(chunks[-1].is_final_chunk)
+                    self.assertFalse(any(c.is_final_chunk for c in chunks[:-1]))
+
+    def test_streaming_yields_before_eos_and_stops_on_run_on_silence(self):
+        m = load(self.model_dir, strict=True)
+        spf = m.config.codec.decode_upsample_rate
+        frame = np.zeros(m.config.num_code_groups, dtype=np.int16)
+
+        def decode(state, codes, start):
+            wav = np.zeros(len(codes) * spf, dtype=np.float32)
+            if start == 0:
+                wav[:spf] = 0.2
+            return wav, state
+
+        def frames(*args):
+            yield from (frame for _ in range(100))
+            self.fail("Expected run-on silence to stop generation early")
+
+        with (
+            patch.object(Model, "_iter_frames", side_effect=frames),
+            patch.object(
+                type(m.decoder), "decode_chunk", side_effect=decode
+            ) as decoder,
+        ):
+            stream = m.generate(
+                "Hello world. " * 23, stream=True, streaming_interval=0.4
+            )
+            first = next(stream)
+            self.assertEqual(decoder.call_count, 1)
+            chunks = [first, *stream]
+        self.assertEqual({c.segment_idx for c in chunks}, {0, 1})
+        self.assertEqual(
+            [c.is_final_chunk for c in chunks], [False] * (len(chunks) - 1) + [True]
+        )
+
     def test_only_last_chunk_of_last_utterance_is_final(self):
         # The English front end splits at 276 characters in this configuration.
         text = "Hello world. " * 23
