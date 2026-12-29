@@ -523,12 +523,18 @@ class TestMing3StreamingWithinAFragment(unittest.TestCase):
             sample_rate=1000, decode=decoder.low_level_reconstruct
         )
         latents = mx.random.normal((1, 9, 4))
-        sampler = ((latents[:, i : i + 1], False) for i in range(9))
-        streamed = mx.concatenate(list(model._decode_stream(sampler)))
-        whole, _, _ = decoder.low_level_reconstruct(latents, last_chunk=True)
-        np.testing.assert_allclose(
-            np.array(streamed), np.array(whole[0]), rtol=1e-3, atol=1e-4
-        )
+        # Metal may use different TF32 precision for single-step and batched
+        # projections. Compare the cache and overlap logic in FP32 on CPU.
+        for length in (1, 2, 9):
+            with self.subTest(length=length), mx.stream(mx.cpu):
+                sampler = ((latents[:, i : i + 1], False) for i in range(length))
+                streamed = mx.concatenate(list(model._decode_stream(sampler)))
+                whole, _, _ = decoder.low_level_reconstruct(
+                    latents[:, :length], last_chunk=True
+                )
+                np.testing.assert_allclose(
+                    np.array(streamed), np.array(whole[0]), rtol=1e-3, atol=1e-4
+                )
 
 
 class ConstantDiT(nn.Module):
