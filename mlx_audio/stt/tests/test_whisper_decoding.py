@@ -98,6 +98,41 @@ def test_best_of_expands_tokens_and_audio_features(monkeypatch):
     assert [result.audio_features.tolist() for result in results] == mel.tolist()
 
 
+def test_decode_keeps_an_empty_result_in_a_mixed_batch(monkeypatch):
+    decoding = _load_whisper_decoding(monkeypatch)
+
+    class Model(_FakeModel):
+        def decoder(self, tokens, audio_features, kv_cache=None):
+            logits = mx.full((*tokens.shape, self.dims.n_vocab), -mx.inf)
+            logits[:, :, self.tokenizer.eot] = 0.0
+            if kv_cache is None:
+                logits[1, :, 10] = 1.0
+            return logits, True, None
+
+    results = decoding.decode(
+        Model(),
+        mx.zeros((2, 3, 4)),
+        language="en",
+        sample_len=2,
+        suppress_blank=False,
+        suppress_tokens=(),
+        without_timestamps=True,
+    )
+
+    assert [r.tokens for r in results] == [[], [10]]
+    assert [r.text for r in results] == ["", "token-10"]
+    assert results[0].avg_logprob == 0.0
+
+
+def test_rank_empty_and_nonempty_whisper_candidates(monkeypatch):
+    decoding = _load_whisper_decoding(monkeypatch)
+    ranker = decoding.MaximumLikelihoodRanker(length_penalty=None)
+    candidates = [[[], [10, 11]], [[], [12]], [[13], [14, 15]]]
+    scores = [[-1.0, -1.5], [-0.1, -0.9], [-0.5, -0.9]]
+
+    assert ranker.rank(candidates, scores) == [1, 0, 1]
+
+
 def test_greedy_decoder_logprobs_broadcast_across_batch(monkeypatch):
     decoding = _load_whisper_decoding(monkeypatch)
 
