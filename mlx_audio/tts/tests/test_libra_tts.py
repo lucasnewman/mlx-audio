@@ -25,7 +25,9 @@ from mlx_audio.tts.models.libra_tts.libra_tts import (
     trim_end_blip,
 )
 from mlx_audio.tts.models.libra_tts.prompt import Prompt, Tokenizer, build_prompt
-from mlx_audio.tts.utils import MODEL_REMAPPING, load
+from mlx_audio.tts.utils import MODEL_REMAPPING
+from mlx_audio.tts.utils import convert as convert_tts
+from mlx_audio.tts.utils import load
 from mlx_audio.utils import DEFAULT_ALLOW_PATTERNS
 
 
@@ -413,6 +415,29 @@ class TestLibraTTS(unittest.TestCase):
             )
             result = next(load(Path(td), strict=True).generate("Hello.", max_tokens=4))
             self.assertGreater(result.samples, 0)
+
+    def test_convert_dtype_preserves_decoder_precision(self):
+        for dtype in ("float16", "bfloat16", "float32"):
+            with self.subTest(dtype=dtype), tempfile.TemporaryDirectory() as td:
+                convert(hf_path=str(self.model_dir), mlx_path=td, dtype=dtype)
+                model = load(Path(td), strict=True)
+                self.assertEqual(model.fc1.weight.dtype, getattr(mx, dtype))
+                self.assertEqual(model.decoder.head.pre_conv.w.dtype, mx.float32)
+                self.assertEqual(
+                    model.decoder.body.blocks[0].res[0].c1.w.dtype, mx.float16
+                )
+                result = next(model.generate("Hello.", max_tokens=4))
+                self.assertGreater(result.samples, 0)
+                self.assertTrue(np.isfinite(np.asarray(result.audio)).all())
+
+    def test_tts_convert_preserves_decoder_when_quantizing_with_dtype(self):
+        with tempfile.TemporaryDirectory() as td:
+            convert_tts(
+                hf_path=str(self.model_dir), mlx_path=td, quantize=True, dtype="float16"
+            )
+            model = load(Path(td), strict=True)
+            self.assertEqual(model.decoder.head.pre_conv.w.dtype, mx.float32)
+            self.assertGreater(next(model.generate("Hello.", max_tokens=4)).samples, 0)
 
     def test_quantization_predicate_quantizes_linears_and_skips_codec(self):
         # Build a tiny model whose linear dims are divisible by 64 for nn.quantize

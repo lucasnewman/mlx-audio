@@ -483,6 +483,11 @@ class Model(nn.Module):
     def tags(self) -> List[str]:
         return list(self.config.tags)
 
+    @staticmethod
+    def cast_predicate(key: str) -> bool:
+        # The codec uses distinct convolution layouts for its FP32 head and FP16 body.
+        return not key.startswith("decoder.")
+
     def model_quant_predicate(self, path: str, module: nn.Module) -> bool:
         if path.startswith("decoder"):
             return False

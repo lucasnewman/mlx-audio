@@ -279,7 +279,10 @@ def convert(
     if dtype in MODEL_CONVERSION_DTYPES:
         print("[INFO] Using dtype:", dtype)
         dtype = getattr(mx, dtype)
-        weights = {k: v.astype(dtype) for k, v in weights.items()}
+        cast_predicate = getattr(model, "cast_predicate", lambda key: True)
+        weights = {
+            k: v.astype(dtype) if cast_predicate(k) else v for k, v in weights.items()
+        }
 
     if quantize and dequantize:
         raise ValueError("Choose either quantize or dequantize, not both.")
