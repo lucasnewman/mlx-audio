@@ -32,6 +32,7 @@ MLX-Audio supports a wide range of TTS models optimized for Apple Silicon. Each 
 | [Echo TTS](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/echo_tts/README.md) | -- | EN | Yes | -- | Diffusion-based, fast voice cloning |
 | [Irodori TTS](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/irodori_tts/README.md) | 500M / 1.2B (v5) | JA | Yes | -- | Japanese-only, DiT + DACVAE, 48kHz, voice design, style captions, inline tags, continuation |
 | [Fish Speech](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/fish_qwen3_omni/README.md) | -- | EN | Yes | -- | Inline control tags, multi-speaker, long-form batching |
+| [**Caramel-2**](caramel.md) | 1.1B | English | No | Yes | Two preset voices, tone control, pause tags, 48 kHz |
 | [**VoxCPM2**](voxcpm2.md) | 2B | 30 languages | Yes | -- | 48kHz, voice design, voice cloning, continuation |
 
 ## Quick Start

@@ -31,7 +31,7 @@ from .mossformer2_se_wrapper import MossFormer2SE
 
 # Constants
 MAX_WAV_VALUE = 32768.0
-DEFAULT_REPO = "starkdmi/MossFormer2_SE_48K_MLX"
+DEFAULT_REPO = "starkdmi/MossFormer2-SE"
 
 
 class MossFormer2SEModel(nn.Module):
@@ -40,7 +40,7 @@ class MossFormer2SEModel(nn.Module):
     Handles model loading, audio processing, and enhancement.
 
     Example:
-        >>> model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2_SE_48K_MLX")
+        >>> model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2-SE")
         >>> enhanced = model.enhance("noisy.wav")
         >>> save_audio(enhanced, "clean.wav")
     """
@@ -72,8 +72,12 @@ class MossFormer2SEModel(nn.Module):
             x, self.weight, self.bias, self.eps
         )
 
+    def sanitize(self, weights):
+        # Checkpoint keys are relative to the inner model.
+        return {f"model.{key}": value for key, value in weights.items()}
+
     def load_weights(self, weights, strict: bool = False):
-        self.model.update(tree_unflatten(list(weights)))
+        self.update(tree_unflatten(list(weights)))
         return self
 
     @classmethod

@@ -31,6 +31,30 @@ def test_median_filter_matches_framewise_numpy(width, shape, dtype):
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
 
+@pytest.mark.parametrize("frames", [4, 31])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.float32, mx.bfloat16])
+def test_median_filter_strided_alignment_weights(frames, dtype):
+    values = np.random.default_rng(0).normal(size=(2, 3, 2 * frames))
+    x = mx.array(values, dtype=dtype)[..., ::2]
+    padded = np.pad(
+        np.asarray(x.astype(mx.float32)), ((0, 0), (0, 0), (3, 3)), mode="reflect"
+    )
+    windows = np.lib.stride_tricks.sliding_window_view(padded, 7, axis=-1)
+    actual = median_filter(x, 7)
+    assert actual.dtype == mx.float32
+    np.testing.assert_array_equal(np.asarray(actual), np.median(windows, axis=-1))
+
+
+def test_median_filter_preserves_subnormals_and_propagates_nan():
+    tiny = np.nextafter(np.float32(0), np.float32(1))
+    values = np.array([-tiny, tiny, -0.0, -np.nan, np.nan], dtype=np.float32)
+    x = np.broadcast_to(values[:, None, None], (5, 1, 7))
+    actual = np.asarray(median_filter(mx.array(x), 7))
+    expected = np.median(x, axis=-1, keepdims=True)
+    np.testing.assert_array_equal(actual, np.broadcast_to(expected, x.shape))
+    assert not np.signbit(actual[2]).any()
+
+
 def test_median_filter_short_input_is_unchanged():
     x = mx.array([-0.0, np.nan, np.inf])
     assert median_filter(x, 7) is x

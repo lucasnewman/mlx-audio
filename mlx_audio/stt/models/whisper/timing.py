@@ -14,11 +14,36 @@ if TYPE_CHECKING:
     from .model import Whisper
 
 
+def _flip_negative_bits(bits):
+    # Map float32 sign-magnitude bits to ordered integers and back. This keeps
+    # subnormals on Metal and maps both zeros to positive zero like np.median.
+    return mx.where(bits < 0, -(bits & 0x7FFFFFFF), bits)
+
+
+def _median7(*values):
+    # Seven odd-even transposition passes sort each window in parallel.
+    values = list(values)
+    for phase in range(7):
+        for i in range(phase % 2, 6, 2):
+            a, b = values[i], values[i + 1]
+            values[i], values[i + 1] = mx.minimum(a, b), mx.maximum(a, b)
+    # NaNs sort outside the two infinities. Propagate either sign.
+    median = mx.where(values[6] > 0x7F800000, values[6], values[3])
+    return mx.where(values[0] < -0x7F800000, values[0], median)
+
+
 def median_filter(x: mx.array, filter_width: int) -> mx.array:
     """Apply a median filter of width `filter_width` along the last dimension of `x`"""
     pad_width = filter_width // 2
     if x.shape[-1] <= pad_width:
         return x
+
+    if filter_width == 7 and x.ndim == 3:
+        x = mx.stop_gradient(x)  # The NumPy path detaches the weights.
+        padded = mx.concatenate([x[..., 3:0:-1], x, x[..., -2:-5:-1]], axis=-1)
+        keys = _flip_negative_bits(padded.astype(mx.float32).view(mx.int32))
+        median = _median7(*(keys[..., i : i + x.shape[-1]] for i in range(7)))
+        return _flip_negative_bits(median).view(mx.float32)
 
     if (ndim := x.ndim) <= 2:
         x = x[None, None, :]

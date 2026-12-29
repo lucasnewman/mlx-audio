@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
+import pytest
 
 from mlx_audio.sts.audio_player import AudioPlayer
 from mlx_audio.sts.voice_pipeline import (
@@ -724,6 +725,79 @@ class TestVoxtralRealtimePipelinePieces:
         assert "event=barge_in_confirmed" in caplog.text
         assert "reason=transcript" in caplog.text
         assert "event=barge_in" in caplog.text
+
+    @staticmethod
+    def _evaluate_playback_candidate(response_text, transcript):
+        output = FakeAudioOutput(
+            playing=True, buffered_samples=12_000, last_output_age_ms=100
+        )
+        transcriber = FakePipelineTranscriber()
+        transcriber.start()
+        transcriber.text = transcript
+        pipeline = VoicePipeline(
+            VoicePipelineConfig(play_audio=False),
+            speech_gate=SimpleNamespace(in_speech=True),
+            endpoint_detector=FakeEndpointDetector(),
+            transcriber=transcriber,
+            response_engine=FakeResponseEngine(),
+            tts_responder=PocketTTSResponder(FakeTTSModel()),
+            audio_output=output,
+        )
+        pipeline._current_response_text = response_text
+        pipeline._barge_candidate_started_at = time.monotonic() - 0.3
+        pipeline._barge_candidate_reason = "playback_echo_window"
+
+        async def evaluate_candidate():
+            handled = await pipeline._evaluate_barge_candidate_transcript(
+                time.monotonic(), np.ones(4, dtype=np.float32)
+            )
+            await pipeline.mlx.shutdown()
+            return handled
+
+        handled = asyncio.run(evaluate_candidate())
+        return handled, output.flushed, transcriber.active
+
+    @pytest.mark.parametrize(
+        "response_text, transcript",
+        [
+            ("The capital of France is Paris.", "Stop, please."),
+            ("عاصمة فرنسا هي باريس.", "توقف"),
+            ("عاصمة فرنسا هي باريس.", "تَوَقَّفْ"),
+            ("Столица Франции — Париж.", "Стоп"),
+            ("法国的首都是巴黎。", "停下"),
+            ("फ्रांस की राजधानी पेरिस है।", "रुको"),
+        ],
+        ids=["english", "arabic", "arabic-harakat", "russian", "chinese", "hindi"],
+    )
+    def test_barge_in_is_confirmed_in_any_script(self, response_text, transcript):
+        handled, flushed, transcriber_active = self._evaluate_playback_candidate(
+            response_text, transcript
+        )
+
+        assert handled is True
+        assert flushed == 1
+        assert transcriber_active is True
+
+    @pytest.mark.parametrize(
+        "response_text, transcript",
+        [
+            ("The capital of France is Paris.", "the capital"),
+            ("شكرًا، عاصمة فرنسا هي باريس.", "شكرا"),
+            ("عاصمة فرنسا هي باريس.", "عَاصِمَةُ فَرَنْسَا"),
+            ("Столица Франции — Париж.", "столица Франции"),
+            ("法国的首都是巴黎。", "法国的首都"),
+            ("फ्रांस की राजधानी पेरिस है।", "फ्रांस की"),
+        ],
+        ids=["english", "arabic", "arabic-harakat", "russian", "chinese", "hindi"],
+    )
+    def test_playback_echo_is_suppressed_in_any_script(self, response_text, transcript):
+        handled, flushed, transcriber_active = self._evaluate_playback_candidate(
+            response_text, transcript
+        )
+
+        assert handled is True
+        assert flushed == 0
+        assert transcriber_active is False
 
     def test_vad_logging_emits_probability_events(self, caplog):
         class ScriptedGate:
