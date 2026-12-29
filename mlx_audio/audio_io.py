@@ -3,7 +3,8 @@
 This module provides functions for reading and writing audio files.
 - Reading: Uses miniaudio to support WAV, MP3, and FLAC formats.
            Uses ffmpeg for M4A/AAC, OGG (Vorbis, Opus), WebM, CAF, AIFF, and AIFC format support.
-- Writing: Uses miniaudio for WAV and ffmpeg for MP3, FLAC, OGG, Opus, Vorbis, and WebM encoding.
+- Writing: Uses miniaudio for WAV and ffmpeg for MP3, FLAC, Ogg, Opus, and WebM encoding.
+           "vorbis" is an alias for "ogg". Both write FLAC in Ogg.
 """
 
 import io
@@ -670,10 +671,12 @@ def write(
         samplerate: Sample rate in Hz.
         format: Output format. Supports 'wav', 'flac', 'mp3', 'ogg', 'opus', 'vorbis', 'webm'.
                 If None, inferred from file extension.
+                'vorbis' is an alias for 'ogg'. Both write FLAC in Ogg.
+                This function does not encode Vorbis audio.
 
     Note:
         WAV uses miniaudio for encoding.
-        MP3, FLAC, OGG, Opus, Vorbis, and WebM use ffmpeg (must be installed: brew install ffmpeg).
+        MP3, FLAC, Ogg, Opus, and WebM use ffmpeg (must be installed: brew install ffmpeg).
     """
     import miniaudio
 
