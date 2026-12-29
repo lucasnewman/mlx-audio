@@ -1,7 +1,10 @@
 """Small deterministic tests; no checkpoint downloads or reference packages."""
 
 import json
+import os
 import struct
+import subprocess
+import sys
 
 import mlx.core as mx
 import numpy as np
@@ -9,7 +12,6 @@ import pytest
 from mlx.utils import tree_flatten, tree_unflatten
 
 from mlx_audio.tts.models.zonos3 import gdn_kernel
-from mlx_audio.tts.models.zonos3_small import Model, ModelConfig
 from mlx_audio.tts.models.zonos3_small import prompt as layouts
 from mlx_audio.tts.models.zonos3_small import tags
 from mlx_audio.tts.models.zonos3_small.config import (
@@ -19,6 +21,7 @@ from mlx_audio.tts.models.zonos3_small.config import (
     TEXT_PAD,
     TOKENS,
     LMConfig,
+    ModelConfig,
     pause_bucket,
 )
 from mlx_audio.tts.models.zonos3_small.context import ContextCompressor, WaveEncoder
@@ -30,6 +33,7 @@ from mlx_audio.tts.models.zonos3_small.lm import (
     LMState,
     Zonos3SmallLM,
 )
+from mlx_audio.tts.models.zonos3_small.model import Model
 from mlx_audio.tts.models.zonos3_small.text import allowed_text_ids
 from mlx_audio.tts.utils import get_model_and_args
 from mlx_audio.utils import get_model_name_parts
@@ -95,6 +99,20 @@ def test_small_config_takes_precedence_over_mini_name(name):
 
 @pytest.mark.parametrize("experts", ["nvfp4", "q8", "bf16"])
 def test_incremental_decoding_matches_a_full_pass(experts):
+    # MLX reads this flag at startup. Keep full and incremental GPU products
+    # at the same precision without changing other tests or relaxing tolerances.
+    code = (
+        "from mlx_audio.tts.tests.test_zonos3_small import _check_incremental_decoding\n"
+        f"_check_incremental_decoding({experts!r})"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "MLX_ENABLE_TF32": "0"},
+        check=True,
+    )
+
+
+def _check_incremental_decoding(experts):
     lm = randomize(Zonos3SmallLM(TINY, experts))
     n = 20
     tokens = mx.random.randint(0, 60, (n, N_CODEBOOKS + 1), key=mx.random.key(1))
