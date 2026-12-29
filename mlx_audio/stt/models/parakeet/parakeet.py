@@ -347,7 +347,8 @@ class Model(nn.Module):
 
         all_tokens = []
         previous_text = ""
-        emitted_tokens = 0
+        previous_token_count = 0
+        end_time = 0.0
 
         for start in tqdm(
             range(0, total_samples, step_samples),
@@ -410,11 +411,17 @@ class Model(nn.Module):
             progress = end / total_samples
             audio_position = end / sample_rate
 
-            # Time only the tokens whose text is sent here
-            new_tokens = settled_tokens[emitted_tokens:]
-            emitted_tokens = len(settled_tokens)
-            end_time = settled_tokens[-1].end if settled_tokens else 0.0
-            start_time = new_tokens[0].start if new_tokens else end_time
+            # Standalone spaces can settle before the next word. They separate
+            # words in the transcript but should not advance the timestamps.
+            new_tokens = [
+                t for t in settled_tokens[previous_token_count:] if t.text.strip()
+            ]
+            previous_token_count = len(settled_tokens)
+            if new_tokens:
+                start_time = new_tokens[0].start
+                end_time = new_tokens[-1].end
+            else:
+                start_time = end_time
 
             # Get token IDs
             token_ids = [t.id for t in all_tokens]

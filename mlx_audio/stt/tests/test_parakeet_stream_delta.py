@@ -69,3 +69,42 @@ def test_times_cover_only_the_text_in_each_result():
     times = [(result.start_time, result.end_time) for result in results]
     assert times[0] == pytest.approx((0.2, 0.7))
     assert times[1] == pytest.approx((3.6, 5.1))
+
+
+def test_standalone_space_at_chunk_boundary_does_not_extend_word():
+    model = ScriptedWindows(
+        [
+            [
+                (1, " Genesis", 0.32, 0.8),
+                (2, " ", 1.12, 0.16),
+                (3, "1", 1.28, 0.16),
+            ],
+            [],
+        ]
+    )
+    audio = mx.ones((5 * SAMPLE_RATE,), dtype=mx.float32)
+
+    first, last = model.generate(audio, chunk_duration=3.3, stream=True)
+
+    assert [first.text, last.text] == ["Genesis", " 1"]
+    assert first.tokens == last.tokens == [1, 2, 3]
+    assert (first.start_time, first.end_time) == pytest.approx((0.32, 1.12))
+    assert (last.start_time, last.end_time) == pytest.approx((1.28, 1.44))
+
+
+def test_whitespace_only_updates_stay_at_last_text_end():
+    model = ScriptedWindows(
+        [
+            [(1, " ", 0.2, 0.1), (2, "one", 3.2, 0.3)],
+            [(1, " ", 3.2, 0.1)],
+            [],
+        ]
+    )
+    audio = mx.ones((11 * SAMPLE_RATE,), dtype=mx.float32)
+
+    first, middle, last = model.generate(audio, stream=True)
+
+    assert [first.text, middle.text, last.text] == ["", "one", ""]
+    assert first.start_time == first.end_time == 0.0
+    assert (middle.start_time, middle.end_time) == pytest.approx((3.2, 3.5))
+    assert last.start_time == last.end_time == middle.end_time
