@@ -176,19 +176,19 @@ class StreamingDecoder:
         """Reset decoder state for new transcription session."""
         self.inference.reset()
         self._emitted_tokens = []
-        self._emitted_frames = []
+        self._emitted_mel_ends = []
         self._mel_offset = 0
         self._last_end_mel = 0
         self._pending_tokens = []
         self._accumulated_mel = None
 
-    def _drop_emitted_before(self, frame: int):
+    def _drop_emitted_before(self, mel_offset: int):
         drop = next(
-            (i for i, f in enumerate(self._emitted_frames) if f >= frame),
-            len(self._emitted_frames),
+            (i for i, end in enumerate(self._emitted_mel_ends) if end > mel_offset),
+            len(self._emitted_mel_ends),
         )
         self._emitted_tokens = self._emitted_tokens[drop:]
-        self._emitted_frames = [f - frame for f in self._emitted_frames[drop:]]
+        self._emitted_mel_ends = self._emitted_mel_ends[drop:]
 
     def _take_new_tokens(
         self, text_tokens: List[int], is_last: bool
@@ -234,7 +234,7 @@ class StreamingDecoder:
             trimmed = self._accumulated_mel.shape[0] - N_FRAMES
             self._accumulated_mel = self._accumulated_mel[-N_FRAMES:]
             self._mel_offset += trimmed
-            self._drop_emitted_before(trimmed // 2)
+            self._drop_emitted_before(self._mel_offset)
 
         # Reset KV cache for fresh decoding of accumulated audio
         self.inference.reset()
@@ -258,7 +258,7 @@ class StreamingDecoder:
         excess = len(self._emitted_tokens) - (n_text_ctx // 2 - 1)
         if excess > 0:
             self._emitted_tokens = self._emitted_tokens[excess:]
-            self._emitted_frames = self._emitted_frames[excess:]
+            self._emitted_mel_ends = self._emitted_mel_ends[excess:]
         prefix_len = len(self._sot_sequence) + len(self._emitted_tokens)
         tokens = mx.array([list(self._sot_sequence) + self._emitted_tokens])
         frames = []
@@ -316,11 +316,16 @@ class StreamingDecoder:
         # Calculate what's new since last emission
         new_tokens, text = self._take_new_tokens(text_tokens, is_last)
         new_frames = [f for _, f in generated[: len(new_tokens)]]
-        self._emitted_frames.extend(new_frames)
 
         start = self._last_end_mel
         if new_frames:
             audio_end = self._mel_offset + window_length
+            # Store exclusive ends in absolute mel frames so odd window slides
+            # keep a token until both halves of its encoder frame have left.
+            mel_ends = [
+                min(audio_end, self._mel_offset + 2 * (f + 1)) for f in new_frames
+            ]
+            self._emitted_mel_ends.extend(mel_ends)
             if not self._alignment_heads_list:
                 start = max(self._mel_offset, audio_end - mel.shape[0])
                 end = audio_end
@@ -328,7 +333,7 @@ class StreamingDecoder:
                 last_frame = max(0, (window_length - 1) // 2)
                 first = min(min(new_frames), last_frame)
                 start = max(start, self._mel_offset + 2 * first)
-                peak_end = self._mel_offset + 2 * (max(new_frames) + 1)
+                peak_end = max(mel_ends)
                 end = min(audio_end, max(start + 2, peak_end))
             self._last_end_mel = max(start, end)
 

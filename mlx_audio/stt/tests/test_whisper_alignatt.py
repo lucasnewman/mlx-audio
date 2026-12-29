@@ -586,7 +586,7 @@ class TestDecodeChunkWithStubModel:
 
         assert result.text == "1"
         assert decoder._emitted_tokens == [1]
-        assert decoder._emitted_frames == [10]
+        assert decoder._emitted_mel_ends == [22]
         assert (result.start_time, result.end_time) == (0.2, 0.22)
 
     def test_prefix_and_new_tokens_fit_the_text_context(self):
@@ -596,7 +596,7 @@ class TestDecodeChunkWithStubModel:
 
         decoder = self.make_decoder([2] * 448)
         decoder._emitted_tokens = [1] * 300
-        decoder._emitted_frames = [0] * 300
+        decoder._emitted_mel_ends = [2] * 300
 
         with patch(
             "mlx_audio.stt.models.whisper.streaming.get_most_attended_frame",
@@ -607,7 +607,7 @@ class TestDecodeChunkWithStubModel:
         prefix = len(decoder.inputs[0][0])
         assert prefix == 1 + 223
         assert prefix + len(decoder.inputs) - 1 <= 448
-        assert len(decoder._emitted_frames) == len(decoder._emitted_tokens) == 447
+        assert len(decoder._emitted_mel_ends) == len(decoder._emitted_tokens) == 447
 
     def test_window_slide_drops_tokens_from_the_prefix(self):
         from unittest.mock import patch
@@ -627,15 +627,34 @@ class TestDecodeChunkWithStubModel:
         assert second.text == "3"
         assert (second.start_time, second.end_time) == (20.0, 20.02)
 
+    def test_odd_window_slides_evict_tokens_at_their_exact_mel_ends(self):
+        from unittest.mock import patch
+
+        import mlx.core as mx
+
+        decoder = self.make_decoder([1, 2, 9, 3, 9, 9, 9])
+        with patch(
+            "mlx_audio.stt.models.whisper.streaming.get_most_attended_frame",
+            side_effect=[25, 75, 50],
+        ):
+            # Tokens 1 and 2 cover mel frames [50, 52) and [150, 152).
+            decoder.decode_chunk(mx.zeros((3000, 80)))
+            # With 0.505 s chunks the window advances to 51, 101, then 152.
+            # Token 3 is emitted after the first slide and covers [151, 153).
+            for length, prefix in [(51, [8, 1, 2]), (50, [8, 2, 3]), (51, [8, 3])]:
+                calls = len(decoder.inputs)
+                decoder.decode_chunk(mx.zeros((length, 80)))
+                assert decoder.inputs[calls] == [prefix]
+
     def test_sliding_window_drops_emitted_tokens_behind_it(self):
         decoder = self.make_decoder([])
         decoder._emitted_tokens = [1, 2, 3]
-        decoder._emitted_frames = [10, 20, 30]
+        decoder._emitted_mel_ends = [10, 20, 30]
 
         decoder._drop_emitted_before(25)
 
         assert decoder._emitted_tokens == [3]
-        assert decoder._emitted_frames == [5]
+        assert decoder._emitted_mel_ends == [30]
 
     def test_timestamps_follow_new_attention_peaks_across_window_slides(self):
         from unittest.mock import patch

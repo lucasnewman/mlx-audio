@@ -65,7 +65,7 @@ def test_padding_defers_partial_token_until_final_chunk():
     final = decoder.decode_chunk(mx.zeros((101, 80)), is_last=True)
     assert final.tokens == [1, 2]
     assert (final.start_time, final.end_time) == (2.4, 3.01)
-    assert decoder._emitted_frames == [120, 150]
+    assert decoder._emitted_mel_ends == [242, 301]
 
 
 @pytest.mark.parametrize("length", [0, 1])
@@ -74,7 +74,7 @@ def test_final_chunk_shorter_than_encoder_stride(length):
     result = decoder.decode_chunk(mx.zeros((length, 80)), is_last=True)
 
     assert (result.start_time, result.end_time) == (0.0, length / 100)
-    assert decoder._emitted_frames == [0]
+    assert decoder._emitted_mel_ends == [length]
 
 
 @pytest.mark.parametrize(
