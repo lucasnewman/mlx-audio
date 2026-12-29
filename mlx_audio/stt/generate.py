@@ -347,6 +347,13 @@ def _transcribe(
         prompt_tokens = 0
         generation_tokens = 0
         for result in segments:
+            # Voxtral Realtime yields plain text deltas without timing or language.
+            if isinstance(result, str):
+                accumulated_text += result
+                pending_text += result
+                language = None
+                continue
+
             # Accumulate text (handles both incremental and cumulative streaming)
             accumulated_text += result.text
             pending_text += result.text
