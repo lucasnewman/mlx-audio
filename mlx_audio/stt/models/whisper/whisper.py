@@ -108,9 +108,11 @@ class HFTokenizerWrapper:
         """Decode token ids to text."""
         if hasattr(tokens, "tolist"):
             tokens = tokens.tolist()
-        # Filter out timestamp tokens for regular decode
-        timestamp_begin = self.timestamp_begin
-        filtered = [t for t in tokens if t < timestamp_begin]
+        text_end = self.timestamp_begin
+        if text_end >= len(self.hf_tokenizer):
+            # Without timestamps, exclude sampled control IDs just as new_segment does.
+            text_end = self.eot
+        filtered = [t for t in tokens if t < text_end]
         return self.hf_tokenizer.decode(
             filtered, skip_special_tokens=skip_special_tokens
         )

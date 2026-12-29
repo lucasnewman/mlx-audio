@@ -72,6 +72,23 @@ class TestHFTokenizerWrapper(unittest.TestCase):
                 self.assertEqual(tokenizer.decode([0, 42]), "042")
                 self.assertEqual(tokenizer.timestamp_begin, len(hf))
 
+    def test_missing_timestamp_range_excludes_sampled_control_tokens(self):
+        class MissingMarkers(VocabTokenizer):
+            def __len__(self):
+                return 51865
+
+            def decode(self, tokens, skip_special_tokens=False):
+                pieces = {0: "!", 42: "Hello", 50363: "<|notimestamps|>"}
+                return "".join(pieces[t] for t in tokens)
+
+        # The model can still emit the control ID when both lookups fail.
+        for missing in (0, None, EOT):
+            with self.subTest(missing=missing):
+                hf = MissingMarkers({"<|0.00|>": missing, "<|notimestamps|>": missing})
+                tokenizer = HFTokenizerWrapper(hf)
+
+                self.assertEqual(tokenizer.decode([50363, 42, 0]), "Hello!")
+
     def test_timestamp_range_starts_at_zero_seconds(self):
         tokenizer = HFTokenizerWrapper(VocabTokenizer({"<|0.00|>": 50364}))
 
