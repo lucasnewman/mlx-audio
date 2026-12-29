@@ -152,7 +152,9 @@ def _get_cues(segments):
                     "Use TXT or JSON for untimed transcripts."
                 )
             continue
-        cues.append({"start": s["start"], "end": s["end"], "text": s["text"]})
+        # A stream can end with a timed final marker after the last word.
+        if s["text"].strip():
+            cues.append({"start": s["start"], "end": s["end"], "text": s["text"]})
         if "words" in s and s["words"]:
             for w in s["words"]:
                 cues.append({"start": w["start"], "end": w["end"], "text": w["word"]})
