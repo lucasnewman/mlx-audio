@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten, tree_unflatten
 
+from mlx_audio.tts.models.zonos3_small import Model, ModelConfig
 from mlx_audio.tts.models.zonos3_small import prompt as layouts
 from mlx_audio.tts.models.zonos3_small import tags
 from mlx_audio.tts.models.zonos3_small.config import (
@@ -24,6 +25,8 @@ from mlx_audio.tts.models.zonos3_small.convert import Source, expert_matrix, lm_
 from mlx_audio.tts.models.zonos3_small.generation import AudioSpan, sample_text
 from mlx_audio.tts.models.zonos3_small.lm import ExpertMatrix, LMState, Zonos3SmallLM
 from mlx_audio.tts.models.zonos3_small.text import allowed_text_ids
+from mlx_audio.tts.utils import get_model_and_args
+from mlx_audio.utils import get_model_name_parts
 
 TINY = LMConfig(
     n_layers=8,
@@ -71,6 +74,17 @@ def randomize(module, seed=0):
     flat = [(k, value(k, p)) for k, p in tree_flatten(module.parameters())]
     module.update(tree_unflatten(flat))
     return module
+
+
+@pytest.mark.parametrize(
+    "name", ["zonos3_small", "zonos3_small_nvfp4", "ZONOS3-Small-nvfp4"]
+)
+def test_small_config_takes_precedence_over_mini_name(name):
+    arch, kind = get_model_and_args(
+        ModelConfig().model_type, get_model_name_parts(name)
+    )
+    assert arch.Model is Model
+    assert kind == "zonos3_small"
 
 
 @pytest.mark.parametrize("experts", ["nvfp4", "q8", "bf16"])
