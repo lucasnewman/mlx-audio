@@ -1151,10 +1151,12 @@ class Model(nn.Module):
         ):
             tokens = tokens.tolist()
             text_tokens = [token for token in tokens if token < tokenizer.eot]
+            # The decoder sees a padded 30 s window and can timestamp the padding.
+            audio_end = (seek + segment_size) * HOP_LENGTH / SAMPLE_RATE
             return {
                 "seek": seek,
-                "start": float(start),
-                "end": float(end),
+                "start": min(float(start), audio_end),
+                "end": min(float(end), audio_end),
                 "text": tokenizer.decode(text_tokens),
                 "tokens": tokens,
                 "temperature": result.temperature,
@@ -1278,7 +1280,8 @@ class Model(nn.Module):
                                 tokens[last_slice - 1].item()
                                 - tokenizer.timestamp_begin
                             )
-                            seek += last_timestamp_pos * input_stride
+                            # A timestamp in the padding must not skip the next clip.
+                            seek += min(last_timestamp_pos * input_stride, segment_size)
                     else:
                         duration = segment_duration
                         timestamps = tokens[timestamp_tokens.nonzero()[0]]

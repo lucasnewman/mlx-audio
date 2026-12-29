@@ -324,16 +324,23 @@ def test_timestamp_rules_track_each_batch_row_after_prefix(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "clips, expected",
+    "clips, tokens, expected",
     [
-        ("0,5,10,15", [(0.0, 5.0), (10.0, 15.0)]),
-        ("0,25,30,35", [(0.0, 20.0)]),
-        ([0, 5, 21, 25, 30], [(0.0, 5.0)]),
-        ([-1, 5, 10], [(0.0, 5.0), (10.0, 20.0)]),
-        ("21,30", []),
+        ("0,5,10,15", [5], [(0.0, 5.0), (10.0, 15.0)]),
+        ("0,25,30,35", [5], [(0.0, 20.0)]),
+        ([0, 5, 21, 25, 30], [5], [(0.0, 5.0)]),
+        ([-1, 5, 10], [5], [(0.0, 5.0), (10.0, 20.0)]),
+        ("21,30", [5], []),
+        # The model can predict 0.38 s even when only 0.15 s precedes padding.
+        ("19.85", [100, 5, 119], [(19.85, 20.0)]),
+        # A timestamp pair followed by unfinished text also controls the next seek.
+        ("1,1.15,1.2,1.3", [100, 5, 119, 119, 6], [(1.0, 1.15), (1.2, 1.3)]),
+        ("1,1.2", [100, 5, 106], [(1.0, 1.12)]),
     ],
 )
-def test_clip_timestamps_decode_only_requested_audio(monkeypatch, clips, expected):
+def test_clip_timestamps_decode_only_requested_audio(
+    monkeypatch, clips, tokens, expected
+):
     from mlx_audio.stt.models.whisper.decoding import DecodingResult
     from mlx_audio.stt.models.whisper.whisper import Model, ModelDimensions
 
@@ -362,7 +369,7 @@ def test_clip_timestamps_decode_only_requested_audio(monkeypatch, clips, expecte
         return DecodingResult(
             audio_features=None,
             language="en",
-            tokens=[5],
+            tokens=tokens,
             avg_logprob=0.0,
             no_speech_prob=0.0,
             temperature=0.0,
