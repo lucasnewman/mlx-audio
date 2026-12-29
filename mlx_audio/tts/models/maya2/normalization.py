@@ -7,7 +7,8 @@ from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
-_NUMBER = r"\d+(?:,\d+)*(?:\.\d+)?"
+_INTEGER = r"\d+(?:,\d+)*"
+_NUMBER = rf"{_INTEGER}(?:\.\d+)?"
 _SYMBOLS = {"₹": "rupee", "$": "dollar", "€": "euro", "£": "pound"}
 _EN_ORDINAL_SUFFIX = r"-?(?:st|nd|rd|th)"
 _EN_ORDINAL_IRREGULAR = {
@@ -305,7 +306,7 @@ def _normalizer(code):
         # Ahead of "number", which reads "1st" as "one" followed by "st".
         number = patterns.pop("number")
         patterns["ordinal"] = (
-            rf"(?<![\w.])\d+(?:,\d{{3}})*{_EN_ORDINAL_SUFFIX}(?![A-Za-z0-9])"
+            rf"(?<![\w.]){_INTEGER}{_EN_ORDINAL_SUFFIX}(?![A-Za-z0-9])"
         )
         patterns["number"] = number
     pattern = re.compile(
@@ -406,9 +407,7 @@ def normalise_text(text, lang="en"):
                     ordinal=bool(ordinal),
                 )
             if kind == "ordinal":
-                return language.ordinal(
-                    int(re.match(r"[\d,]+", token)[0].replace(",", ""))
-                )
+                return language.ordinal(int(_ungroup(re.match(_INTEGER, token)[0])))
             if kind == "duration":
                 return language.duration(*map(int, token.split(":")))
             if kind == "time":
