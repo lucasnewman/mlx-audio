@@ -59,10 +59,20 @@ the release this port leaves out), and batched serving.
 
 ## Conversion
 
+Choose one expert format (`nvfp4`, `q8`, or `bf16`) before downloading. The
+NVFP4 example needs about 40 GB for the source files and another 40 GB for
+the converted model. Use a new output directory for each conversion.
+
 ```bash
-hf download Zyphra/ZONOS3-Small --include "zonos3/*" --local-dir ZONOS3-Small
-python -m mlx_audio.tts.models.zonos3_small.convert ZONOS3-Small/zonos3 OUT --experts nvfp4
+experts=nvfp4
+hf download Zyphra/ZONOS3-Small \
+  zonos3/config.json zonos3/tokenizer.json \
+  zonos3/lm_dense.safetensors "zonos3/lm_experts_${experts}.safetensors" \
+  zonos3/wave_encoder.safetensors zonos3/refcomp.safetensors \
+  zonos3/codec_decoder.safetensors --local-dir ZONOS3-Small
+python -m mlx_audio.tts.models.zonos3_small.convert \
+  ZONOS3-Small/zonos3 "ZONOS3-Small-mlx-${experts}" --experts "$experts"
 ```
 
-`--experts q8` and `--experts bf16` convert the other released formats. The bf16 output
-(about 125 GB) has only been tested on a small random model.
+Set `experts=q8` for 8-bit weights. The `bf16` conversion (about 125 GB of
+output) has only been tested on a small random model.
