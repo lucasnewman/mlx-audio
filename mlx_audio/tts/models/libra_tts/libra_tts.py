@@ -1178,11 +1178,12 @@ class Model(nn.Module):
                     token_count=int(codes.shape[0]),
                     elapsed=elapsed,
                     is_streaming_chunk=False,
-                    is_final_chunk=True,
+                    is_final_chunk=False,
                 )
                 continue
 
             # Streaming path: decode causally in chunks of `chunk_frames` as frames arrive
+            last_segment = seg_idx == len(prompts) - 1
             dec_state = self.decoder.initial_state()
             pending: List[np.ndarray] = []
             decoded_frames = 0
@@ -1233,7 +1234,7 @@ class Model(nn.Module):
                         token_count=len(batch_codes),
                         elapsed=elapsed,
                         is_streaming_chunk=True,
-                        is_final_chunk=stop_run_on,
+                        is_final_chunk=stop_run_on and last_segment,
                     )
                     if stop_run_on:
                         pending.clear()
@@ -1253,9 +1254,9 @@ class Model(nn.Module):
                     token_count=len(batch_codes),
                     elapsed=elapsed,
                     is_streaming_chunk=True,
-                    is_final_chunk=True,
+                    is_final_chunk=last_segment,
                 )
-            elif total_frames == 0:
+            elif total_frames == 0 and last_segment:
                 elapsed = time.perf_counter() - chunk_t0
                 yield self._make_result(
                     mx.zeros((0,), dtype=mx.float32),

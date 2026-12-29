@@ -669,7 +669,7 @@ class TestLibraTTS(unittest.TestCase):
         self.assertGreater(full_audio.size, 0)
         self.assertEqual(non_stream[0].samples, full_audio.size)
         self.assertFalse(non_stream[0].is_streaming_chunk)
-        self.assertTrue(non_stream[0].is_final_chunk)
+        self.assertFalse(non_stream[0].is_final_chunk)
 
         # streaming_interval = 0.24s -> 3 frames per chunk at 12.5 Hz
         chunks = list(
@@ -708,6 +708,30 @@ class TestLibraTTS(unittest.TestCase):
         np.testing.assert_array_equal(
             full_audio, np.asarray(repeat[0].audio, dtype=np.float32)
         )
+
+    def test_only_last_chunk_of_last_utterance_is_final(self):
+        # The English front end splits at 276 characters in this configuration.
+        text = "Hello world. " * 23
+        kwargs = dict(
+            text=text, max_tokens=5, min_new_frames=5, streaming_interval=0.16
+        )
+        chunks = list(self.model.generate(**kwargs, stream=True))
+        self.assertEqual({c.segment_idx for c in chunks}, {0, 1})
+        self.assertTrue(all(c.is_streaming_chunk for c in chunks))
+        self.assertEqual(
+            [c.is_final_chunk for c in chunks], [False] * (len(chunks) - 1) + [True]
+        )
+        whole = list(self.model.generate(**kwargs))
+        self.assertEqual(len(whole), 2)
+        self.assertFalse(any(c.is_streaming_chunk or c.is_final_chunk for c in whole))
+
+    def test_empty_stream_emits_only_one_final_marker(self):
+        chunks = list(
+            self.model.generate("Hello world. " * 23, stream=True, max_tokens=0)
+        )
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0].samples, 0)
+        self.assertTrue(chunks[0].is_streaming_chunk and chunks[0].is_final_chunk)
 
     def test_unknown_voice_and_language_and_style_errors(self):
         with self.assertRaises(ValueError):
