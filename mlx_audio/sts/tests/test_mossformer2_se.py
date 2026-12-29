@@ -424,5 +424,50 @@ class TestSegmentedDecoding(unittest.TestCase):
         self.check(self.model._decode_chunked, lengths)
 
 
+class TestQuantizedLoading(unittest.TestCase):
+    """Both loading paths restore the quantized layers of a checkpoint."""
+
+    def test_load_and_from_pretrained(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        import mlx.nn as nn
+        from mlx.utils import tree_flatten
+
+        from mlx_audio.sts import load
+        from mlx_audio.sts.models.mossformer2_se import model as mossformer2_se
+
+        class TinyMossFormer2SE(nn.Module):
+            def __init__(self, config=None):
+                super().__init__()
+                self.model = nn.Sequential(nn.Linear(64, 64), nn.LayerNorm(64))
+
+        quantization = {"bits": 4, "group_size": 64}
+        source = TinyMossFormer2SE()
+        nn.quantize(source, **quantization)
+        expected = dict(tree_flatten(source.parameters()))
+        config = {"model_type": "mossformer2_se", "quantization_config": quantization}
+
+        with (
+            tempfile.TemporaryDirectory() as path,
+            mock.patch.object(mossformer2_se, "MossFormer2SE", TinyMossFormer2SE),
+            mock.patch.object(
+                mossformer2_se.MossFormer2SEModel, "_enable_fast_layer_norm"
+            ),
+        ):
+            (Path(path) / "config.json").write_text(json.dumps(config))
+            mx.save_safetensors(str(Path(path) / "model.safetensors"), expected)
+
+            loaders = (load, mossformer2_se.MossFormer2SEModel.from_pretrained)
+            for loader in loaders:
+                with self.subTest(loader=loader.__qualname__):
+                    loaded = dict(tree_flatten(loader(path).model.parameters()))
+                    self.assertEqual(loaded.keys(), expected.keys())
+                    for name, value in expected.items():
+                        self.assertTrue(mx.array_equal(loaded[name], value), name)
+
+
 if __name__ == "__main__":
     unittest.main()
