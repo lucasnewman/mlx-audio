@@ -65,7 +65,7 @@ def log_mel_spectrogram(
     """
     audio = _maybe_load_audio(audio)
 
-    window = hanning(win_length)
+    window = hanning(win_length, periodic=True)
     # STFT → complex spectrogram
     freqs = stft(
         audio,
