@@ -109,7 +109,8 @@ class HFTokenizerWrapper:
         if hasattr(tokens, "tolist"):
             tokens = tokens.tolist()
         # Filter out timestamp tokens for regular decode
-        filtered = [t for t in tokens if t < self.timestamp_begin]
+        timestamp_begin = self.timestamp_begin
+        filtered = [t for t in tokens if t < timestamp_begin]
         return self.hf_tokenizer.decode(
             filtered, skip_special_tokens=skip_special_tokens
         )
@@ -127,8 +128,13 @@ class HFTokenizerWrapper:
 
     @property
     def timestamp_begin(self) -> int:
-        """First timestamp token id."""
-        return self.hf_tokenizer.convert_tokens_to_ids("<|0.00|>")
+        """First timestamp token id, or the vocabulary size if there are none."""
+        token_id = self.hf_tokenizer.convert_tokens_to_ids("<|0.00|>")
+        # Missing tokens can resolve to zero or to the unknown token (EOT).
+        # Keep every text id below the boundary used for segment detection.
+        if token_id is None or token_id <= self.eot:
+            return len(self.hf_tokenizer)
+        return token_id
 
     @property
     def sot(self) -> int:
