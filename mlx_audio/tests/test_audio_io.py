@@ -314,7 +314,7 @@ class TestAudioIOFormats:
 
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_write_read_ogg(self, sample_audio_mono, tmp_path):
-        """Test writing and reading OGG Vorbis file."""
+        """Test writing and reading FLAC in Ogg."""
         data, samplerate = sample_audio_mono
         output_file = tmp_path / "test.ogg"
 
@@ -325,9 +325,7 @@ class TestAudioIOFormats:
         # Verify we can read it back via ffmpeg
         read_data, read_samplerate = read(output_file)
         assert read_samplerate == samplerate
-        # OGG Vorbis is lossy, check shape is reasonable
-        tolerance = max(data.shape[0] * 0.2, samplerate * 0.5)
-        assert abs(read_data.shape[0] - data.shape[0]) < tolerance
+        assert read_data.shape == data.shape
 
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_write_read_opus(self, sample_audio_stereo, tmp_path):
@@ -347,7 +345,7 @@ class TestAudioIOFormats:
 
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_write_read_vorbis(self, sample_audio_mono, tmp_path):
-        """Test writing and reading Vorbis (OGG) file."""
+        """The vorbis alias writes FLAC in Ogg."""
         data, samplerate = sample_audio_mono
         output_file = tmp_path / "test_vorbis.ogg"
 
@@ -355,11 +353,24 @@ class TestAudioIOFormats:
         assert output_file.exists()
         assert output_file.stat().st_size > 0
 
-        # Verify we can read it back
+        probe = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name:format=format_name",
+                "-of",
+                "default=nw=1:nk=1",
+                str(output_file),
+            ],
+            text=True,
+        )
+        assert probe.splitlines() == ["flac", "ogg"]
+
         read_data, read_samplerate = read(output_file)
         assert read_samplerate == samplerate
-        tolerance = max(data.shape[0] * 0.2, samplerate * 0.5)
-        assert abs(read_data.shape[0] - data.shape[0]) < tolerance
+        assert read_data.shape == data.shape
 
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_write_read_webm(self, sample_audio_mono, tmp_path):

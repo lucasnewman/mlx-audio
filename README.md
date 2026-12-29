@@ -789,11 +789,15 @@ Looking for Swift/iOS support? Check out [mlx-audio-swift](https://github.com/Bl
 - Python 3.11+
 - Apple Silicon Mac (M1/M2/M3/M4)
 - MLX framework
-- **ffmpeg** (required for MP3/FLAC/OGG/Opus/Vorbis audio encoding)
+- **ffmpeg** (required for MP3/FLAC/Ogg/Opus audio encoding)
 
 ### Installing ffmpeg
 
-ffmpeg is required for saving audio in MP3, FLAC, OGG, Opus, or Vorbis format. Install it using:
+ffmpeg is required for saving audio in MP3, FLAC, Ogg, or Opus format.
+
+In `audio_io.write()`, `format="vorbis"` is an alias for `format="ogg"`. Both write FLAC in Ogg. Neither encodes Vorbis.
+
+Install ffmpeg using:
 
 ```bash
 # macOS (using Homebrew)
