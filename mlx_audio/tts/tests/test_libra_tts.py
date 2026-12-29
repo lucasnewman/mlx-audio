@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -396,10 +397,20 @@ class TestLibraTTS(unittest.TestCase):
             get_model_type({"model_type": "libra-tts"}, Path("/x/model"), Domain.TTS),
             "libra_tts",
         )
-        with tempfile.TemporaryDirectory() as td:
-            convert(hf_path=str(self.model_dir), mlx_path=td)
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch(
+                "mlx_audio.convert.snapshot_download", return_value=str(self.model_dir)
+            ) as download,
+        ):
+            convert(hf_path="Ekam/Libra-TTS", mlx_path=td)
+            self.assertIn("*.tsv", download.call_args.kwargs["allow_patterns"])
             self.assertFalse((Path(td) / "codec.safetensors").exists())
-            self.assertTrue((Path(td) / "frontend").is_dir())
+            lexicon = Path("frontend/en_lexicon.tsv")
+            self.assertEqual(
+                (Path(td) / lexicon).read_bytes(),
+                (self.model_dir / lexicon).read_bytes(),
+            )
             result = next(load(Path(td), strict=True).generate("Hello.", max_tokens=4))
             self.assertGreater(result.samples, 0)
 
