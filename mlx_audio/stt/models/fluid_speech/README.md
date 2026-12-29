@@ -65,6 +65,7 @@ python -m mlx_audio.stt.generate \
 python -m mlx_audio.stt.generate \
     --model FluidVoice-Labs/fluid-speech-pro-mlx \
     --audio speech.wav \
+    --output-path - \
     --gen-kwargs '{"clean_mode": true}'
 ```
 

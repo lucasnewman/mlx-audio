@@ -138,6 +138,41 @@ class ChatterboxTurboTTS(nn.Module):
         self._s3tokenizer = s3tokenizer or S3TokenizerV2("speech_tokenizer_v2_25hz")
         self.conds = conds
         self.local_path = local_path
+        self._watermarker = None
+
+    def _apply_watermark(
+        self, wav: mx.array, enabled: bool = True, *, streaming: bool = False
+    ) -> mx.array:
+        """Apply Resemble Perth implicit watermark when `resemble-perth` is installed."""
+        if not enabled or wav.size == 0:
+            return wav
+        watermarker = self._watermarker
+        if watermarker is False:
+            return wav
+        if watermarker is None:
+            try:
+                import perth
+
+                watermarker = perth.PerthImplicitWatermarker()
+                if watermarker is None:
+                    self._watermarker = False
+                    return wav
+                self._watermarker = watermarker
+            except Exception:
+                self._watermarker = False
+                return wav
+        audio = np.asarray(wav, dtype=np.float32)
+        if streaming:
+            # Perth needs >32 ms for reflection padding and reconstructs only
+            # whole 10 ms hops. Keep every sample at stream boundaries.
+            hop = self.sample_rate // 100
+            padded_size = max(4, math.ceil(wav.size / hop)) * hop
+            if padded_size > wav.size:
+                audio = np.pad(audio, (0, padded_size - wav.size))
+        watermarked = watermarker.apply_watermark(audio, sample_rate=self.sample_rate)
+        if streaming:
+            watermarked = watermarked[: wav.size]
+        return mx.array(watermarked, dtype=wav.dtype)
 
     @property
     def sample_rate(self) -> int:
@@ -805,6 +840,7 @@ class ChatterboxTurboTTS(nn.Module):
         streaming_interval: float = 2.0,
         split_pattern: Optional[str] = r"(?<=[.!?])\s+",
         max_tokens: int = 800,
+        watermark: bool = True,
         **kwargs,
     ) -> Generator[GenerationResult, None, None]:
         """
@@ -826,6 +862,7 @@ class ChatterboxTurboTTS(nn.Module):
             streaming_interval: Time interval in seconds for streaming chunks
             split_pattern: Regex pattern to split long text into chunks (default: sentence boundaries)
             max_tokens: Maximum speech tokens per text chunk (default: 800)
+            watermark: Apply Perth watermarking when available, including while streaming.
 
         Yields:
             GenerationResult with generated waveform and metrics
@@ -852,6 +889,7 @@ class ChatterboxTurboTTS(nn.Module):
                 chunk_size=chunk_size,
                 split_pattern=split_pattern,
                 max_tokens=max_tokens,
+                watermark=watermark,
                 **kwargs,
             )
             return
@@ -974,6 +1012,8 @@ class ChatterboxTurboTTS(nn.Module):
             if wav.ndim == 2:
                 wav = wav.squeeze(0)
 
+            wav = self._apply_watermark(wav, enabled=watermark)
+
             samples = wav.shape[0]
             total_samples += samples
 
@@ -1045,6 +1085,7 @@ class ChatterboxTurboTTS(nn.Module):
         chunk_size: int = 40,
         split_pattern: Optional[str] = r"(?<=[.!?])\s+",
         max_tokens: int = 800,
+        watermark: bool = True,
         **kwargs,
     ) -> Generator[GenerationResult, None, None]:
         """
@@ -1068,6 +1109,7 @@ class ChatterboxTurboTTS(nn.Module):
             chunk_size: Number of tokens to accumulate before converting to audio
             split_pattern: Regex pattern to split long text into chunks (default: sentence boundaries)
             max_tokens: Maximum tokens per text chunk to maintain quality (default: 800)
+            watermark: Apply Perth watermarking to each audio chunk when available.
 
         Yields:
             GenerationResult with generated audio chunks and metrics
@@ -1276,26 +1318,16 @@ class ChatterboxTurboTTS(nn.Module):
                         mx.eval(new_audio)
                         mx.clear_cache()
 
-                    # Update global sample count
-                    global_total_samples += (
-                        new_audio.shape[0]
-                        if new_audio.ndim == 1
-                        else new_audio.shape[1]
-                    )
-
-                    # Only yield if we have new audio
-                    audio_len = (
-                        new_audio.shape[0]
-                        if new_audio.ndim == 1
-                        else new_audio.shape[1]
-                    )
-                    if audio_len > 0:
-                        wav = new_audio.squeeze(0) if new_audio.ndim == 2 else new_audio
-                        is_final_chunk = is_final and is_last_text_chunk
-                        yield make_result(wav, is_final_chunk)
-                        final_yielded = is_final_chunk
-                        segment_idx += 1
-                        prev_audio_samples = total_samples
+                    if new_audio.size == 0:
+                        continue
+                    wav = new_audio.squeeze(0) if new_audio.ndim == 2 else new_audio
+                    wav = self._apply_watermark(wav, enabled=watermark, streaming=True)
+                    global_total_samples += wav.size
+                    is_final_chunk = is_final and is_last_text_chunk
+                    yield make_result(wav, is_final_chunk)
+                    final_yielded = is_final_chunk
+                    segment_idx += 1
+                    prev_audio_samples = total_samples
 
                 except Exception as e:
                     logger.warning(f"Error generating audio chunk: {e}")

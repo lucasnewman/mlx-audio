@@ -35,6 +35,7 @@ def format_duration(seconds: float) -> str:
 MING3_MAX_CACHE_LEN = 512
 # Fragment size in "semantic units": one per Chinese character or English word.
 MING3_MAX_FRAGMENT_LENGTH = 24
+_SILENCE_TAIL_SECONDS = 0.3
 
 # Ming-3.0 adds a "Target language:" line for the languages beyond zh/en.
 MING3_TARGET_LANGUAGES = {
@@ -186,7 +187,7 @@ def _trim_trailing_silence(
     speech: mx.array,
     sample_rate: int,
     threshold: float = 1e-3,
-    tail_seconds: float = 0.3,
+    tail_seconds: float = _SILENCE_TAIL_SECONDS,
 ) -> mx.array:
     """Cut trailing near-silence, keeping a fixed tail."""
     frame = int(sample_rate * 0.1)
@@ -1970,6 +1971,35 @@ class Model(nn.Module):
                 axis=1,
             )
 
+    def _decode_stream(self, sampler) -> Iterable[mx.array]:
+        """Decode latents as they are sampled, carrying the decoder's state."""
+        stream_state = (None, None, None)
+        past_key_values = None
+        # The sampler can stop at its length limit without flagging a last latent,
+        # so stay one behind it to know which latent flushes the decoder.
+        pending = None
+        for tokens, _ in sampler:
+            if pending is not None:
+                audio, stream_state, past_key_values = self.audio.decode(
+                    pending,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                    stream_state=stream_state,
+                    last_chunk=False,
+                )
+                yield audio[0]
+            pending = tokens
+        if pending is None:
+            raise RuntimeError("No audio latents were generated for a text fragment")
+        audio, _, _ = self.audio.decode(
+            pending,
+            past_key_values=past_key_values,
+            use_cache=True,
+            stream_state=stream_state,
+            last_chunk=True,
+        )
+        yield audio[0]
+
     def generate(
         self,
         text: str,
@@ -1988,8 +2018,6 @@ class Model(nn.Module):
         streaming_interval: float = 2.0,
         **kwargs,
     ) -> Iterable[GenerationResult]:
-        del streaming_interval
-
         if self.tokenizer is None:
             raise ValueError(
                 "Tokenizer is not initialized. Load model with load()/from_pretrained first."
@@ -2076,6 +2104,13 @@ class Model(nn.Module):
                 is_final_chunk=is_final,
             )
 
+        trim_silence = kwargs.get("trim_silence", True)
+
+        def trim(audio):
+            if not trim_silence:
+                return audio
+            return _trim_trailing_silence(audio, self.sample_rate)
+
         speech_parts = []
         chunk_start = start_time
         for idx, fragment in enumerate(fragments):
@@ -2092,6 +2127,39 @@ class Model(nn.Module):
                 prompt_latent=prompt_latent,
                 spk_emb=spk_emb,
             )
+            if self.ming3 and stream:
+                is_last_fragment = idx == len(fragments) - 1
+                tail = (
+                    int(self.sample_rate * _SILENCE_TAIL_SECONDS) if trim_silence else 0
+                )
+                pieces = []
+                buffered = 0
+                sent = 0
+                for piece in self._decode_stream(sampler):
+                    pieces.append(piece)
+                    buffered += piece.size
+                    if buffered - sent < streaming_interval * self.sample_rate:
+                        continue
+                    audio = mx.concatenate(pieces)
+                    ready = trim(audio).shape[0]
+                    if ready > sent:
+                        # A saved MLX slice would keep its entire buffer alive.
+                        chunk = mx.array(audio[sent:ready])
+                        yield result(chunk, fragment, chunk_start, idx, True, False)
+                        # Keep just enough emitted audio to count silence already
+                        # sent against the tail, plus anything not yet emitted.
+                        sent = min(ready, tail)
+                        pieces = [audio[ready - sent :]]
+                        buffered = pieces[0].size
+                        chunk_start = time.perf_counter()
+                rest = mx.array(trim(mx.concatenate(pieces))[sent:])
+                if rest.shape[0] or is_last_fragment:
+                    yield result(
+                        rest, fragment, chunk_start, idx, True, is_last_fragment
+                    )
+                    chunk_start = time.perf_counter()
+                continue
+
             if self.ming3:
                 # Decode all latents in one pass per fragment.
                 latents = [tokens for tokens, _ in sampler]
@@ -2102,16 +2170,7 @@ class Model(nn.Module):
                 part, _, _ = self.audio.decode(
                     mx.concatenate(latents, axis=1), use_cache=False, last_chunk=True
                 )
-                part = part[0]
-                if kwargs.get("trim_silence", True):
-                    part = _trim_trailing_silence(part, self.sample_rate)
-                if stream:
-                    # Fragments decode independently, so each can play once ready.
-                    is_final = idx == len(fragments) - 1
-                    yield result(part, fragment, chunk_start, idx, True, is_final)
-                    chunk_start = time.perf_counter()
-                else:
-                    speech_parts.append(part)
+                speech_parts.append(trim(part[0]))
                 continue
 
             speech_chunks = []

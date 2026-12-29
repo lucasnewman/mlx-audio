@@ -173,4 +173,5 @@ save_audio(audio_array, "output.wav", sample_rate=24000)
 ```
 
 !!! note
-    Saving to MP3, FLAC, OGG, Opus, or Vorbis requires [ffmpeg](installation.md#ffmpeg). WAV works without it.
+    Saving to MP3, FLAC, Ogg, or Opus requires [ffmpeg](installation.md#ffmpeg). WAV works without it.
+    In `audio_io.write()`, `format="vorbis"` is an alias for `format="ogg"`. Both write FLAC in Ogg. Neither encodes Vorbis.

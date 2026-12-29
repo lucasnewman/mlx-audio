@@ -66,6 +66,7 @@ All STT models share the same loading interface:
     mlx_audio.stt.generate \
       --model mlx-community/whisper-large-v3-turbo-asr-fp16 \
       --audio audio.wav \
+      --output-path - \
       --verbose
     ```
 

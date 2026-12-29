@@ -16,7 +16,7 @@ print(result.text)
 ## CLI
 
 ```bash
-mlx_audio.stt.generate --model bosonai/higgs-audio-v3-stt --audio audio.wav
+mlx_audio.stt.generate --model bosonai/higgs-audio-v3-stt --audio audio.wav --output-path -
 ```
 
 ## Models

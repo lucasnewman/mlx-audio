@@ -99,7 +99,7 @@ audio = results[0].audio  # mx.array
 
 ### Streaming
 
-All generation methods support `stream=True` for low-latency playback:
+Use `generate(stream=True)` for low-latency playback of a single text:
 
 ```python
 from mlx_audio.tts.utils import load_model
@@ -119,30 +119,63 @@ for result in model.generate(
 
 ### Batch Generation
 
-Generate multiple texts with different voices in a single batched forward pass:
+Use a batch session to add requests as they arrive, or `batch_generate(stream=True)`
+to receive incremental PCM for a fixed batch. Both examples use the same inputs:
 
 ```python
 from mlx_audio.tts.utils import load_model
 
 model = load_model("mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit")
+texts = ["Welcome!", "The next train to London will depart from platform seven."]
+voices = ["ryan", "aiden"]
+```
 
-texts = [
-    "Hello, how are you today?",
-    "The quick brown fox jumps over the lazy dog.",
-    "Artificial intelligence is transforming the world.",
-    "Good morning, welcome to the show!",
-]
-voices = ["serena", "vivian", "ryan", "aiden"]
+#### One audio result per request
 
+A Qwen3-TTS session advances generation one step at a time. Setting
+`TTSBatchOptions(stream=True)` does not enable incremental audio. A step can
+return `[]` while requests are still running, so keep stepping until the session
+is `idle`. Each completed request emits one event with `done=True` and the full
+audio. Match it to the `sequence_id` you supplied, regardless of completion order.
+
+```python
+from mlx_audio.tts.continuous import TTSBatchItem, TTSBatchOptions
+
+session = model.create_tts_batch_session(TTSBatchOptions())
+session.add([
+    TTSBatchItem(sequence_id=i, text=text, voice=voices[i])
+    for i, text in enumerate(texts)
+])
+
+audio_by_id = {}
+while not session.idle:
+    for event in session.step():
+        if event.done:
+            audio_by_id[event.sequence_id] = event.audio
+```
+
+#### Incremental PCM per input
+
+Chunks can interleave. Use `sequence_idx` (the zero-based index in `texts`) to
+route each chunk to its own player or buffer. Keep the audio before checking
+`is_final_chunk`: the final chunk can contain the remaining samples or be empty
+if all samples have already been emitted.
+
+```python
+import mlx.core as mx
+
+chunks = [[] for _ in texts]
+audio_by_index = {}
 for result in model.batch_generate(
     texts=texts,
     voices=voices,
     stream=True,
     streaming_interval=0.32,
 ):
-    audio_chunk = result.audio       # mx.array [samples]
-    seq_idx = result.sequence_idx    # which sequence (0-3)
-    is_done = result.is_final_chunk  # True on last chunk
+    i = result.sequence_idx
+    chunks[i].append(result.audio)
+    if result.is_final_chunk:
+        audio_by_index[i] = mx.concatenate(chunks[i])
 ```
 
 !!! info "Batch throughput (6-bit, short prompt)"

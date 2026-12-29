@@ -77,6 +77,37 @@ def test_istft_preserves_partial_hop(length, hop_length, n_fft):
     assert mx.max(mx.abs(reconstructed - audio)).item() < 1e-4
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_merge_averages_overlapping_bands(dtype):
+    import mlx.core as mx
+    import numpy as np
+
+    from mlx_audio.sts.models.mel_roformer.model import BandSplit
+
+    config = MelRoFormerConfig(n_fft=64, num_bands=5, dim=4)
+    split = BandSplit(config)
+    bins = 2 * config.freq_bins
+    expected = np.zeros((2, bins, 7, 2), dtype=np.float32)
+    counts = np.zeros(bins, dtype=np.int32)
+    masks = []
+    rng = np.random.default_rng(0)
+    for indices in split.filterbank.freq_indices:
+        values = rng.standard_normal((2, 14, 2 * len(indices)))
+        mask = mx.array(values, dtype=getattr(mx, dtype))[:, ::2]
+        masks.append(mask)
+        values = np.asarray(mask.astype(mx.float32)).reshape(2, 7, -1, 2)
+        for i, index in enumerate(indices.tolist()):
+            expected[:, index] += values[:, :, i]
+            counts[index] += 1
+
+    assert counts.max() > 1
+    actual = split.merge(masks, bins)
+    assert actual.dtype == mx.float32
+    np.testing.assert_array_equal(
+        np.asarray(actual), expected / counts[None, :, None, None]
+    )
+
+
 class TestMelRoFormerModel:
     def test_model_creation_kim_vocal_2(self):
         config = MelRoFormerConfig.kim_vocal_2()

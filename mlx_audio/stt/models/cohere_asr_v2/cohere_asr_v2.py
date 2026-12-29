@@ -674,6 +674,7 @@ class Model(nn.Module):
             if verbose:
                 print(text, flush=True)
             position = end
+            mx.clear_cache()
 
         alignment_error = " ".join(alignment_errors) or None
         if word_timestamps:

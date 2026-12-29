@@ -38,6 +38,7 @@ TENS = [
     "ninety",
 ]
 ORDINALS = {
+    0: "zeroth",
     1: "first",
     2: "second",
     3: "third",
@@ -236,9 +237,7 @@ def _expand_scaled_dollars(m):
     amount = (article or "") + _num_to_words(int(whole))
     if fraction:
         # Separate digits so the integer pass keeps the zeros in "$1.005M".
-        if fraction.startswith("0"):
-            fraction = " ".join(fraction)
-        amount += f" point {fraction}"
+        amount += f" point {' '.join(fraction)}"
     if explicit_unit:
         # Keep the text's own unit ("a $12 million-dollar deal").
         return f"{amount} {scale.lower()}{explicit_unit.lower()}"
@@ -305,7 +304,10 @@ def _expand_dollars(m):
 
 
 def _expand_decimal_point(m):
-    return m.group(0).replace(".", " point ")
+    # As in Soprano's reference normalizer, separate the digits after the point so
+    # the integer pass doesn't read "3.05" as "three point five".
+    whole, fraction = m.group(0).split(".")
+    return f"{whole} point {' '.join(fraction)}"
 
 
 def _expand_ordinal(m):

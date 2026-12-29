@@ -85,8 +85,8 @@ class Model(nn.Module):
             from mlx_audio.audio_io import read as audio_read
             from mlx_audio.utils import resample_audio
 
-            audio_np, sr = audio_read(str(audio_input), dtype="float32")
-            audio_np = audio_np.flatten()
+            # Downmix here: flattening (samples, channels) would interleave them.
+            audio_np, sr = audio_read(str(audio_input), dtype="float32", nchannels=1)
             if sr != SAMPLE_RATE:
                 audio_np = resample_audio(audio_np, sr, SAMPLE_RATE)
             return audio_np

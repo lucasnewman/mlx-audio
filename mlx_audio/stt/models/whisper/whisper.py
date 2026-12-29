@@ -1062,14 +1062,13 @@ class Model(nn.Module):
                 for ts in (clip_timestamps.split(",") if clip_timestamps else [])
             ]
         seek_points: List[int] = [
-            round(ts * FRAMES_PER_SECOND) for ts in clip_timestamps
+            min(content_frames, max(0, round(ts * FRAMES_PER_SECOND)))
+            for ts in clip_timestamps
         ]
         if len(seek_points) == 0:
             seek_points.append(0)
         if len(seek_points) % 2 == 1:
             seek_points.append(content_frames)
-        else:
-            seek_points[-1] = min(content_frames, seek_points[-1])
         seek_clips: List[Tuple[int, int]] = list(
             zip(seek_points[::2], seek_points[1::2])
         )
@@ -1480,6 +1479,7 @@ class Model(nn.Module):
         from mlx_audio.stt.models.whisper.streaming import (
             StreamingConfig,
             StreamingDecoder,
+            StreamingResult,
         )
         from mlx_audio.stt.utils import load_audio
 
@@ -1489,10 +1489,35 @@ class Model(nn.Module):
         elif not isinstance(audio, mx.array):
             audio = mx.array(audio)
 
+        # Count samples in the same mono waveform layout accepted by stft.
+        if audio.ndim == 2 and 1 in audio.shape:
+            audio = audio.reshape(-1)
+        elif audio.ndim != 1:
+            raise ValueError(f"Expected a mono waveform, got shape {audio.shape}")
+
+        chunk_samples = int(chunk_duration * SAMPLE_RATE)
+        total_samples = len(audio)
+        audio_duration = total_samples / SAMPLE_RATE
+        if total_samples < HOP_LENGTH:
+            # No complete mel frame to decode, even on the final call.
+            result = StreamingResult(
+                text="",
+                tokens=[],
+                is_final=True,
+                start_time=0.0,
+                end_time=0.0,
+                progress=1.0,
+                audio_position=audio_duration,
+                audio_duration=audio_duration,
+            )
+            result.language = language
+            yield result
+            return
+
         # Auto-detect language if not specified
         if language is None:
             # Get mel for first chunk to detect language
-            first_chunk = audio[: int(chunk_duration * SAMPLE_RATE)]
+            first_chunk = audio[: max(chunk_samples, HOP_LENGTH)]
             mel_detect = log_mel_spectrogram(
                 np.array(first_chunk), n_mels=self.dims.n_mels
             )
@@ -1502,15 +1527,19 @@ class Model(nn.Module):
         config = StreamingConfig(frame_threshold=frame_threshold)
         decoder = StreamingDecoder(self, config, language=language, task=task)
 
-        # Process audio in chunks
-        chunk_samples = int(chunk_duration * SAMPLE_RATE)
-        total_samples = len(audio)
-        audio_duration = total_samples / SAMPLE_RATE
-
-        for start in range(0, total_samples, chunk_samples):
-            end = min(start + chunk_samples, total_samples)
+        # Round cumulative boundaries to carry partial mel hops into the
+        # next chunk and keep the decoder on the audio timeline.
+        start = 0
+        for offset in range(0, total_samples, chunk_samples):
+            end = (offset + chunk_samples) // HOP_LENGTH * HOP_LENGTH
+            if end == start:
+                continue
+            # A sub-hop tail alone would produce an empty spectrogram.
+            is_last = total_samples - end < HOP_LENGTH
+            if is_last:
+                end = total_samples
             chunk = audio[start:end]
-            is_last = end >= total_samples
+            start = end
 
             mel = log_mel_spectrogram(np.array(chunk), n_mels=self.dims.n_mels)
             result = decoder.decode_chunk(mel, is_last=is_last)

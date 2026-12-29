@@ -206,6 +206,31 @@ class Model(nn.Module):
         # Text tokenizer (initialized during load_weights if model_path is available)
         self.tokenizer = None
         self.mtl_tokenizer = None
+        self._watermarker = None
+
+    def _apply_watermark(self, wav: mx.array, enabled: bool = True) -> mx.array:
+        """Apply Resemble Perth implicit watermark when `resemble-perth` is installed."""
+        if not enabled or wav.size == 0:
+            return wav
+        watermarker = self._watermarker
+        if watermarker is False:
+            return wav
+        if watermarker is None:
+            try:
+                import perth
+
+                watermarker = perth.PerthImplicitWatermarker()
+                if watermarker is None:
+                    self._watermarker = False
+                    return wav
+                self._watermarker = watermarker
+            except Exception:
+                self._watermarker = False
+                return wav
+        watermarked = watermarker.apply_watermark(
+            np.asarray(wav, dtype=np.float32), sample_rate=self.sample_rate
+        )
+        return mx.array(watermarked, dtype=wav.dtype)
 
     def _init_text_tokenizers(self, model_path: Path) -> None:
         """Initialize the tokenizer matching the checkpoint configuration."""
@@ -778,6 +803,7 @@ class Model(nn.Module):
         verbose: bool = True,
         stream: bool = False,
         streaming_interval: float = 2.0,
+        watermark: bool = True,
         **kwargs,
     ) -> Generator[GenerationResult, None, None]:
         """
@@ -896,6 +922,8 @@ class Model(nn.Module):
         # Flatten to 1D if needed
         if wav.ndim == 2:
             wav = wav.squeeze(0)
+
+        wav = self._apply_watermark(wav, enabled=watermark)
 
         # Calculate timing and metrics
         processing_time = time.time() - start_time
