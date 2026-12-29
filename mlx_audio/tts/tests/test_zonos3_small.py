@@ -5,12 +5,15 @@ import os
 import struct
 import subprocess
 import sys
+from dataclasses import asdict
+from unittest.mock import Mock, patch
 
 import mlx.core as mx
 import numpy as np
 import pytest
 from mlx.utils import tree_flatten, tree_unflatten
 
+from mlx_audio.audio_io import write
 from mlx_audio.tts.models.zonos3 import gdn_kernel
 from mlx_audio.tts.models.zonos3_small import prompt as layouts
 from mlx_audio.tts.models.zonos3_small import tags
@@ -18,6 +21,7 @@ from mlx_audio.tts.models.zonos3_small.config import (
     AUDIO_PAD,
     EOA,
     N_CODEBOOKS,
+    SAMPLE_RATE,
     TEXT_PAD,
     TOKENS,
     LMConfig,
@@ -243,6 +247,32 @@ def test_compressor_groups_frames():
     grouped = compressor._group(latents, 4)
     np.testing.assert_array_equal(grouped[1, 16:32], latents[5])
     assert mx.abs(grouped[2, 48:]).max() == 0
+
+
+def test_transcription_limit_is_checked_before_encoding(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "mlx_audio.tts.models.zonos3_small.model.MAX_TRANSCRIBE_SECONDS", 1.0
+    )
+    model = Model(ModelConfig(lm=asdict(TINY), wave_encoder={"stages": []}))
+    model._tokenizer = FakeTokenizer()
+    model.wave_encoder = Mock(return_value=mx.zeros((16, TINY.refcomp_latent_dim)))
+    pcm = np.zeros(SAMPLE_RATE + 1, np.float32)
+    path = tmp_path / "long.wav"
+    write(path, pcm, SAMPLE_RATE)
+    with pytest.raises(ValueError, match="at most 1 s"):
+        model.transcribe(pcm)
+    with pytest.raises(ValueError, match="at most 1 s"):
+        model.translate(path)
+    model.wave_encoder.assert_not_called()
+
+    model.wave_encoder.return_value = mx.zeros((15, TINY.refcomp_latent_dim))
+    with patch.object(Model, "_answer"):
+        model.transcribe(pcm[:-1])
+    model.wave_encoder.assert_called_once()
+
+    # Voice references still clip to the requested duration.
+    model.encode_audio(pcm, max_seconds=1.0)
+    assert model.wave_encoder.call_args.args[0].shape == (SAMPLE_RATE,)
 
 
 def test_wave_encoder_frame_count():

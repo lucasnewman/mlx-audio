@@ -63,16 +63,27 @@ class Model(nn.Module):
         return self._decoder
 
     # ------------------------------------------------------------------ inputs
-    def encode_audio(self, audio, max_seconds: float | None = None) -> mx.array:
-        """A path or mono 44.1 kHz samples -> latents ``[frames, 1024]`` at 15 Hz."""
+    def encode_audio(
+        self, audio, max_seconds: float | None = None, *, truncate: bool = True
+    ) -> mx.array:
+        """Encode mono 44.1 kHz audio at 15 Hz, clipping or rejecting overlong input."""
         from mlx_audio.utils import load_audio, promote_bfloat16_audio
 
         if isinstance(audio, (str, Path)):
-            audio = load_audio(str(audio), sample_rate=SAMPLE_RATE)
+            duration = max_seconds
+            if duration is not None and not truncate:
+                # Read one extra sample to distinguish an exact fit from a longer file.
+                duration += 1 / SAMPLE_RATE
+            audio = load_audio(str(audio), sample_rate=SAMPLE_RATE, duration=duration)
         pcm = np.asarray(promote_bfloat16_audio(audio), np.float32)
         if pcm.ndim != 1 or len(pcm) == 0 or not np.isfinite(pcm).all():
             raise ValueError(f"audio must be finite mono samples at {SAMPLE_RATE} Hz")
-        if max_seconds is not None:
+        if max_seconds is not None and len(pcm) > max_seconds * SAMPLE_RATE:
+            if not truncate:
+                raise ValueError(
+                    f"split audio into clips of at most {max_seconds:g} s "
+                    "and pass earlier text as context"
+                )
             pcm = pcm[: int(max_seconds * SAMPLE_RATE)]
         latents = self.wave_encoder(mx.array(pcm))
         mx.eval(latents)
@@ -308,13 +319,8 @@ class Model(nn.Module):
         instructions = layouts.asr_instructions(
             tok, list(instructions), speaker_labels, context, pauses
         )
-        latents = self.encode_audio(audio)
+        latents = self.encode_audio(audio, MAX_TRANSCRIBE_SECONDS, truncate=False)
         seconds = len(latents) / FRAME_RATE
-        if seconds > MAX_TRANSCRIBE_SECONDS:
-            raise ValueError(
-                f"audio is {seconds:.0f} s; split it into clips of at most "
-                f"{MAX_TRANSCRIBE_SECONDS:.0f} s and pass earlier text as context"
-            )
         parts = layouts.asr(tok, latents, instructions, pauses, x=self.lm.c.x_user)
         limit = max_tokens or int(64 + 12 * seconds)
         return self._answer(parts, "TRANSCRIPT", limit, **sampling)
