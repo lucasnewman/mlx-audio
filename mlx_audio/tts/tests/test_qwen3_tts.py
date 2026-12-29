@@ -1694,49 +1694,30 @@ class TestQwen3TTSStreamFinalChunk(unittest.TestCase):
 
 
 class TestQwen3TTSPostLoadHookTokenizer(unittest.TestCase):
-    def test_post_load_hook_avoids_unknown_model_type_and_enables_fix_mistral_regex(
-        self,
-    ):
+    def test_post_load_hook_preserves_qwen2_tokenization_without_warnings(self):
         import json
-        import logging
         from pathlib import Path
         from tempfile import TemporaryDirectory
 
         from transformers import Qwen2Tokenizer
 
-        from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model
-
         with TemporaryDirectory() as tmpdir:
             ckpt = Path(tmpdir)
-            Qwen2Tokenizer(
-                vocab={"<|endoftext|>": 0, "hello": 1}, merges=[]
-            ).save_pretrained(ckpt)
-            (ckpt / "config.json").write_text(json.dumps({"model_type": "qwen3_tts"}))
+            # Transformers only checks the Mistral regex above 100,000 tokens.
+            vocab = {"<|endoftext|>": 0, "i": 1, "P": 2, "iP": 3}
+            vocab.update({str(i): i for i in range(len(vocab), 100_001)})
+            Qwen2Tokenizer(vocab=vocab, merges=[("i", "P")]).save_pretrained(ckpt)
 
-            dummy = SimpleNamespace(tokenizer=None)
-            records = []
+            for config in ({"model_type": "qwen3_tts"}, {}):
+                with self.subTest(config=config):
+                    (ckpt / "config.json").write_text(json.dumps(config))
+                    dummy = SimpleNamespace(tokenizer=None)
+                    with self.assertNoLogs("transformers", level="WARNING"):
+                        Model.post_load_hook(dummy, ckpt)
 
-            class _Handler(logging.Handler):
-                def emit(self, record):
-                    records.append(record.getMessage())
-
-            tf_logger = logging.getLogger("transformers")
-            handler = _Handler(level=logging.WARNING)
-            tf_logger.addHandler(handler)
-            try:
-                Model.post_load_hook(dummy, ckpt)
-            finally:
-                tf_logger.removeHandler(handler)
-
-            self.assertIsNotNone(dummy.tokenizer)
-            self.assertFalse(
-                any("instantiate a model of type" in msg for msg in records),
-                f"Unexpected model_type mismatch warning: {records}",
-            )
-            self.assertFalse(
-                any("fix_mistral_regex" in msg for msg in records),
-                f"Unexpected fix_mistral_regex warning: {records}",
-            )
+                    self.assertIsNotNone(dummy.tokenizer)
+                    # The Mistral regex splits at the case change before BPE.
+                    self.assertEqual(dummy.tokenizer.encode("iP"), [vocab["iP"]])
 
     def test_post_load_hook_falls_back_when_fix_mistral_regex_unsupported(self):
         from pathlib import Path
@@ -1760,7 +1741,7 @@ class TestQwen3TTSPostLoadHookTokenizer(unittest.TestCase):
 
         self.assertEqual(dummy.tokenizer, "fallback_tokenizer")
         self.assertEqual(len(calls), 2)
-        self.assertTrue(calls[0].get("fix_mistral_regex"))
+        self.assertIs(calls[0]["fix_mistral_regex"], False)
         self.assertNotIn("fix_mistral_regex", calls[1])
 
 

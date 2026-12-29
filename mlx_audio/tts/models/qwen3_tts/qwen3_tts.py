@@ -2918,8 +2918,9 @@ class Model(nn.Module):
             from transformers import AutoTokenizer, Qwen2Config
 
             try:
+                # Preserve Qwen2's pre-tokenizer when checkpoint metadata is incomplete.
                 model.tokenizer = AutoTokenizer.from_pretrained(
-                    str(model_path), config=Qwen2Config(), fix_mistral_regex=True
+                    str(model_path), config=Qwen2Config(), fix_mistral_regex=False
                 )
             except TypeError:
                 model.tokenizer = AutoTokenizer.from_pretrained(
