@@ -547,6 +547,38 @@ def test_stt_transcriptions_bad_model_returns_404(client, mock_model_provider):
     assert "does-not-exist-on-hf" in body["detail"]
 
 
+@pytest.mark.parametrize("endpoint", ["transcriptions", "separations"])
+async def test_server_responds_during_upload_decode(endpoint, monkeypatch):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+
+    def decode(*args, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        raise ValueError("decode failed")
+
+    monkeypatch.setattr("mlx_audio.server.audio_read", decode)
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        upload = asyncio.create_task(
+            client.post(
+                f"/v1/audio/{endpoint}",
+                files={"file": ("clip.m4a", b"audio")},
+                data={"model": "probe"},
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert (await client.get("/")).status_code == 200
+            assert not upload.done()
+        finally:
+            release.set()
+            with pytest.raises(ValueError, match="decode failed"):
+                await upload
+
+
 @pytest.mark.parametrize("kind", ["tts", "stt"])
 def test_inference_uses_preflight_model_after_eviction(monkeypatch, model_cache, kind):
     provider, loader, _ = model_cache

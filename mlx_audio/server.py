@@ -1289,6 +1289,16 @@ async def tts_voices(model: Optional[str] = None):
     }
 
 
+def _decode_upload(data: bytes):
+    with io.BytesIO(data) as buffer:
+        return audio_read(buffer, always_2d=False)
+
+
+async def _read_upload(file: UploadFile):
+    data = await file.read()
+    return await asyncio.to_thread(_decode_upload, data)
+
+
 @app.post("/v1/audio/transcriptions")
 async def stt_transcriptions(
     file: UploadFile = File(...),
@@ -1343,10 +1353,7 @@ async def stt_transcriptions(
         word_timestamps=word_timestamps,
         timestamp_granularities=timestamp_granularities,
     )
-    data = await file.read()
-    tmp = io.BytesIO(data)
-    audio, sr = audio_read(tmp, always_2d=False)
-    tmp.close()
+    audio, sr = await _read_upload(file)
 
     task = TranscriptionTaskPayload(
         request=payload,
@@ -1431,10 +1438,7 @@ async def audio_separations(
     Returns:
         JSON with base64-encoded target and residual audio, plus sample rate
     """
-    data = await file.read()
-    tmp = io.BytesIO(data)
-    audio, sr = audio_read(tmp, always_2d=False)
-    tmp.close()
+    audio, sr = await _read_upload(file)
 
     handle = get_inference_broker().submit(
         endpoint_kind="separation",
