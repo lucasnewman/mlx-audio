@@ -119,21 +119,23 @@ Each `.wav` is paired with a matching `.txt` transcript. See `examples/voice_pro
 
 ## Streaming
 
-For chunked streaming output (e.g. Pipecat pipelines), use
-`HiggsAudioServer.generate_stream`:
+Use `server.generate_stream()` to start playback while Higgs is still
+generating speech. Each chunk is a one-dimensional NumPy array of mono
+`float32` PCM at 24 kHz. Replace `play` with your playback callback.
 
 ```python
-for pcm_chunk in server.generate_stream(
-    target_text="Generating in chunks for live playback.",
+for pcm in server.generate_stream(
+    target_text="Your next meeting starts in ten minutes. Shall I open the agenda?",
     reference_audio_path="reference.wav",
-    reference_text="...",
+    reference_text="Transcript of the reference clip.",
     chunk_ms=640.0,
 ):
-    # emit or resample pcm_chunk (float32 at 24 kHz)
-    ...
+    play(pcm)
 ```
 
-Current shape: full generate, then chunk the resulting PCM. Per-chunk quality matches non-streaming exactly. Mid-generation streaming (emit-as-you-go) is not yet supported because the neural-vocoder codec produces subtly different PCM at the same sample position when called with different accumulated lengths — boundary discontinuities become audible. Proper overlap-add streaming is follow-up work.
+`chunk_ms` sets the target interval between decodes in 40 ms increments.
+Chunk lengths can vary. Shorter intervals can start playback sooner at the
+cost of more decoding work. Use `server.generate()` for the whole utterance.
 
 ## Quantization
 

@@ -40,6 +40,11 @@ from .generation import (
 from .higgs_audio import HiggsAudioModel
 
 
+def _frames_for_interval(interval_ms: float) -> int:
+    # Higgs v2 produces 960 samples per codec frame at 24 kHz.
+    return max(1, int(interval_ms / 40.0))
+
+
 @dataclass
 class HiggsAudioGenerationResult:
     pcm: np.ndarray  # float32 in [-1, 1], mono
@@ -499,20 +504,14 @@ class HiggsAudioServer:
         fade_in_ms: float = 5.0,
         fade_out_ms: float = 5.0,
     ) -> Iterator[np.ndarray]:
-        """Yield PCM chunks (float32, 24 kHz mono) suitable for Pipecat.
+        """Yield mono float32 PCM at 24 kHz as speech is generated.
 
-        Current shape: full-generate then chunk. TTFB = full generation wall
-        time; per-chunk quality is identical to non-streaming generate().
-
-        Mid-generation emission was tried (re-decode every N frames on the
-        accumulated sequence) but produced audible discontinuities at chunk
-        boundaries — the codec is a neural vocoder whose output at a given
-        sample depends on full-sequence context, so re-decode at chunk N
-        vs N+1 produces slightly different PCM for the same positions.
-        Proper mid-generation streaming requires overlap-add or an
-        incremental-decoder API on the codec; deferred to follow-up.
+        ``chunk_ms`` targets a decode interval in 40 ms codec frames. Chunk
+        lengths can vary, especially at the start and end of the utterance.
         """
-        result = self.generate(
+        if chunk_ms <= 0:
+            raise ValueError("chunk_ms must be positive")
+        yield from self.generate_stream_overlap_add(
             target_text,
             reference_audio_path=reference_audio_path,
             reference_text=reference_text,
@@ -523,13 +522,10 @@ class HiggsAudioServer:
             ras_win_len=ras_win_len,
             ras_max_repeat=ras_max_repeat,
             sampling_warmup_frames=sampling_warmup_frames,
+            emit_every_frames=_frames_for_interval(chunk_ms),
             fade_in_ms=fade_in_ms,
             fade_out_ms=fade_out_ms,
         )
-        samples_per_chunk = int(chunk_ms * result.sampling_rate / 1000.0)
-        pcm = result.pcm
-        for i in range(0, pcm.size, samples_per_chunk):
-            yield pcm[i : i + samples_per_chunk]
 
     def generate_stream_overlap_add(
         self,
@@ -549,12 +545,7 @@ class HiggsAudioServer:
         fade_in_ms: float = 5.0,
         fade_out_ms: float = 5.0,
     ) -> Iterator[np.ndarray]:
-        """Mid-generation streaming via overlap-add. Yields PCM chunks.
-
-        Thin wrapper around :func:`iter_overlap_add_pcm` that builds the prompt
-        from the server's tokenizer/codec/cache state and strips the per-chunk
-        meta. See the helper for the algorithm rationale.
-        """
+        """Frame-based streaming wrapper retained for compatibility."""
         full_embeds, audio_out_mask, _info = self._build_prompt(
             target_text, reference_text, reference_audio_path
         )
@@ -627,37 +618,17 @@ def iter_overlap_add_pcm(
     This replaces the edge-affected tail of each decode with the
     full-context version from the next decode.
 
-    Cost: ``O(T² / emit_every_frames)`` decode work — at
-    ``emit_every_frames=16`` (~640 ms) this is a few percent of generation
-    cost. TTFB shrinks from full-generation wall time to
-    ``~(emit_every_frames / 25) s``.
+    Re-decoding the growing sequence costs O(T² / emit_every_frames).
+    Shorter intervals trade more decode work for earlier playback.
     """
-    overlap_samples = int(overlap_ms * sample_rate / 1000.0)
-    K = config.audio_num_codebooks
-    audio_codebook_size = config.audio_codebook_size
-
+    overlap_samples = max(0, int(overlap_ms * sample_rate / 1000.0))
     n_fade_in = int(fade_in_ms * sample_rate / 1000.0)
     n_fade_out = int(fade_out_ms * sample_rate / 1000.0)
 
     frames_raw: list[mx.array] = []
     overlap_tail: Optional[np.ndarray] = None
     emitted_samples = 0
-    raw_frames_at_last_emit = 0
-    is_first_chunk = True
-    done_via_eos = False
-
-    def _decode_current() -> Optional[np.ndarray]:
-        sequence = mx.stack(frames_raw, axis=1).astype(mx.int32)
-        aligned = revert_delay_pattern(sequence)
-        if aligned.shape[1] < 2:
-            return None
-        aligned = aligned[:, 1:-1]
-        if aligned.shape[1] == 0:
-            return None
-        aligned = mx.clip(aligned, 0, audio_codebook_size - 1)
-        pcm = codec.decode(aligned.T)
-        mx.eval(pcm)
-        return np.array(pcm).astype(np.float32).reshape(-1)
+    raw_frames_at_last_decode = 0
 
     for tok, meta in model._generate_raw_frames(
         full_embeds,
@@ -672,116 +643,50 @@ def iter_overlap_add_pcm(
     ):
         frames_raw.append(tok)
 
-        done_via_eos = (
-            meta.get("num_remaining_delays") is not None
-            and meta["num_remaining_delays"] <= 0
+        # The initial BOS frame precedes the max_new_frames sampling steps.
+        # Finalize before holding back a tail, even on a regular decode boundary.
+        remaining = meta.get("num_remaining_delays")
+        is_final = len(frames_raw) == max_new_frames + 1 or (
+            remaining is not None and remaining <= 0
         )
-
-        have_enough = len(frames_raw) > K + 1
-        frames_since_last = len(frames_raw) - raw_frames_at_last_emit
-        should_emit = have_enough and (
-            done_via_eos or frames_since_last >= emit_every_frames
-        )
-        if not should_emit:
+        frames_since_last = len(frames_raw) - raw_frames_at_last_decode
+        if not is_final and frames_since_last < emit_every_frames:
             continue
-        raw_frames_at_last_emit = len(frames_raw)
-
-        pcm_np = _decode_current()
-        if pcm_np is None:
+        # Undoing the codebook delay and trimming both boundaries must leave
+        # at least one complete codec frame.
+        if len(frames_raw) <= config.audio_num_codebooks + 1:
             continue
+        raw_frames_at_last_decode = len(frames_raw)
 
-        if is_first_chunk:
-            if n_fade_in > 0 and pcm_np.size > n_fade_in:
-                pcm_np[:n_fade_in] *= np.linspace(0.0, 1.0, n_fade_in, dtype=np.float32)
-            if done_via_eos:
-                if n_fade_out > 0 and pcm_np.size > n_fade_out:
-                    pcm_np[-n_fade_out:] *= np.linspace(
-                        1.0, 0.0, n_fade_out, dtype=np.float32
-                    )
-                yield pcm_np.copy(), {
-                    "is_final": True,
-                    "frames_total": len(frames_raw),
-                }
-                return
-            if pcm_np.size > overlap_samples:
-                yield pcm_np[:-overlap_samples].copy(), {
-                    "is_final": False,
-                    "frames_total": len(frames_raw),
-                }
-                overlap_tail = pcm_np[-overlap_samples:].copy()
-                emitted_samples = pcm_np.size - overlap_samples
-            else:
-                overlap_tail = pcm_np.copy()
-                emitted_samples = 0
-            is_first_chunk = False
+        sequence = mx.stack(frames_raw, axis=1).astype(mx.int32)
+        aligned = revert_delay_pattern(sequence)[:, 1:-1]
+        aligned = mx.clip(aligned, 0, config.audio_codebook_size - 1)
+        pcm = codec.decode(aligned.T).reshape(-1)[emitted_samples:]
+        mx.eval(pcm)
+        pending = np.array(pcm, dtype=np.float32)
+
+        if not is_final and pending.size <= overlap_samples:
             continue
 
-        # Subsequent chunk: crossfade overlap_tail with new decode's
-        # same-position samples, then emit middle region.
-        if overlap_tail is None or pcm_np.size < emitted_samples + overlap_samples:
-            continue
-        new_overlap_region = pcm_np[emitted_samples : emitted_samples + overlap_samples]
-        fade_out = np.linspace(1.0, 0.0, overlap_samples, dtype=np.float32)
-        fade_in = np.linspace(0.0, 1.0, overlap_samples, dtype=np.float32)
-        crossfaded = overlap_tail * fade_out + new_overlap_region * fade_in
+        if overlap_tail is not None:
+            fade_out = np.linspace(1.0, 0.0, overlap_samples, dtype=np.float32)
+            fade_in = np.linspace(0.0, 1.0, overlap_samples, dtype=np.float32)
+            pending[:overlap_samples] = (
+                overlap_tail * fade_out + pending[:overlap_samples] * fade_in
+            )
+        elif emitted_samples == 0 and 0 < n_fade_in < pending.size:
+            pending[:n_fade_in] *= np.linspace(0.0, 1.0, n_fade_in, dtype=np.float32)
 
-        if done_via_eos:
-            tail_pcm = pcm_np[emitted_samples + overlap_samples :].copy()
-            if n_fade_out > 0 and tail_pcm.size > n_fade_out:
-                tail_pcm[-n_fade_out:] *= np.linspace(
+        if is_final:
+            if 0 < n_fade_out < pending.size:
+                pending[-n_fade_out:] *= np.linspace(
                     1.0, 0.0, n_fade_out, dtype=np.float32
                 )
-            yield np.concatenate([crossfaded, tail_pcm]), {
-                "is_final": True,
-                "frames_total": len(frames_raw),
-            }
+        elif overlap_samples:
+            overlap_tail = pending[-overlap_samples:].copy()
+            pending = pending[:-overlap_samples]
+
+        emitted_samples += pending.size
+        yield pending, {"is_final": is_final, "frames_total": len(frames_raw)}
+        if is_final:
             return
-
-        new_middle_start = emitted_samples + overlap_samples
-        new_middle_end = pcm_np.size - overlap_samples
-        if new_middle_end > new_middle_start:
-            middle = pcm_np[new_middle_start:new_middle_end].copy()
-            yield np.concatenate([crossfaded, middle]), {
-                "is_final": False,
-                "frames_total": len(frames_raw),
-            }
-            overlap_tail = pcm_np[-overlap_samples:].copy()
-            emitted_samples = new_middle_end
-        else:
-            yield crossfaded.copy(), {
-                "is_final": False,
-                "frames_total": len(frames_raw),
-            }
-            overlap_tail = pcm_np[-overlap_samples:].copy()
-            emitted_samples = pcm_np.size - overlap_samples
-
-    # Post-loop flush: generator exited without EOS (hit max_new_frames).
-    # Emit remaining frames as a "final" chunk with fade-out.
-    if done_via_eos or raw_frames_at_last_emit >= len(frames_raw):
-        return
-    pcm_np = _decode_current()
-    if pcm_np is None:
-        return
-
-    if is_first_chunk:
-        # Nothing yet emitted — full utterance fits in one final chunk.
-        if n_fade_in > 0 and pcm_np.size > n_fade_in:
-            pcm_np[:n_fade_in] *= np.linspace(0.0, 1.0, n_fade_in, dtype=np.float32)
-        if n_fade_out > 0 and pcm_np.size > n_fade_out:
-            pcm_np[-n_fade_out:] *= np.linspace(1.0, 0.0, n_fade_out, dtype=np.float32)
-        yield pcm_np.copy(), {"is_final": True, "frames_total": len(frames_raw)}
-        return
-
-    if overlap_tail is None or pcm_np.size < emitted_samples + overlap_samples:
-        return
-    new_overlap_region = pcm_np[emitted_samples : emitted_samples + overlap_samples]
-    fade_out = np.linspace(1.0, 0.0, overlap_samples, dtype=np.float32)
-    fade_in = np.linspace(0.0, 1.0, overlap_samples, dtype=np.float32)
-    crossfaded = overlap_tail * fade_out + new_overlap_region * fade_in
-    tail_pcm = pcm_np[emitted_samples + overlap_samples :].copy()
-    if n_fade_out > 0 and tail_pcm.size > n_fade_out:
-        tail_pcm[-n_fade_out:] *= np.linspace(1.0, 0.0, n_fade_out, dtype=np.float32)
-    yield np.concatenate([crossfaded, tail_pcm]), {
-        "is_final": True,
-        "frames_total": len(frames_raw),
-    }
