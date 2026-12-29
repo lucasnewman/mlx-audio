@@ -415,12 +415,21 @@ class ApplyTimestampRules(LogitFilter):
         # previous decoding step on every token.
         timestamp_begin = self.tokenizer.timestamp_begin
         token_ids = mx.arange(logits.shape[-1])
+        no_timestamps = self.tokenizer.no_timestamps
+        if timestamp_begin is None or not 0 < timestamp_begin < logits.shape[-1]:
+            # Neither the initial mask nor the reductions apply to an empty
+            # range. Still suppress a real <|notimestamps|>, never text or EOT.
+            logits = logits.astype(mx.float32)
+            if no_timestamps is None or no_timestamps <= self.tokenizer.eot:
+                return logits
+            return mx.where(token_ids == no_timestamps, -mx.inf, logits)
+
         is_timestamp = token_ids >= timestamp_begin
         blocked = mx.zeros(logits.shape, dtype=mx.bool_)
 
         # suppress <|notimestamps|> which is handled by without_timestamps
-        if self.tokenizer.no_timestamps is not None:
-            blocked = blocked | (token_ids == self.tokenizer.no_timestamps)
+        if no_timestamps is not None:
+            blocked = blocked | (token_ids == no_timestamps)
 
         ## timestamps have to appear in pairs, except directly before EOT; mask logits accordingly
         n_sampled = tokens.shape[1] - self.sample_begin

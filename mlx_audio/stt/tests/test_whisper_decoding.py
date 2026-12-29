@@ -276,6 +276,33 @@ def test_timestamp_rules_return_float32(monkeypatch):
     assert filtered.dtype == mx.float32
 
 
+def test_timestamp_rules_preserve_text_when_timestamp_range_missing(monkeypatch):
+    decoding = _load_whisper_decoding(monkeypatch)
+    logits = mx.array([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]], dtype=mx.float16)
+
+    for timestamp_begin in (0, -1, None, 6, 10):
+        tokenizer = SimpleNamespace(
+            timestamp_begin=timestamp_begin, eot=5, no_timestamps=0
+        )
+        logit_filter = decoding.ApplyTimestampRules(
+            tokenizer, sample_begin=2, max_initial_timestamp_index=1
+        )
+        for tokens in ([[1, 2]], [[1, 2, 0]], [[1, 2, 0, 3]]):
+            filtered = logit_filter.apply(logits, mx.array(tokens))
+            assert filtered.dtype == mx.float32
+            assert filtered.tolist() == logits.astype(mx.float32).tolist()
+
+
+def test_missing_timestamps_still_suppress_the_control_token(monkeypatch):
+    decoding = _load_whisper_decoding(monkeypatch)
+    tokenizer = SimpleNamespace(timestamp_begin=6, eot=4, no_timestamps=5)
+    logit_filter = decoding.ApplyTimestampRules(tokenizer, 2, None)
+
+    filtered = logit_filter.apply(mx.zeros((1, 6)), mx.array([[1, 2]]))
+
+    assert _allowed(filtered.tolist()[0]) == [0, 1, 2, 3, 4]
+
+
 def test_timestamp_rules_track_each_batch_row_after_prefix(monkeypatch):
     decoding = _load_whisper_decoding(monkeypatch)
     tokenizer = SimpleNamespace(timestamp_begin=6, eot=5, no_timestamps=4)
