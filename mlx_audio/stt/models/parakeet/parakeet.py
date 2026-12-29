@@ -843,14 +843,15 @@ class ParakeetCTC(Model):
             hypothesis = []
             token_boundaries = []
             prev_token = -1
+            prev_frame = -1
 
             for t, token_id in enumerate(best_tokens):
                 token_idx = int(token_id)
 
-                if token_idx == len(self.vocabulary):
-                    continue
-
-                if token_idx == prev_token:
+                # A blank between two equal labels makes them separate tokens
+                repeated = token_idx == prev_frame
+                prev_frame = token_idx
+                if repeated or token_idx == len(self.vocabulary):
                     continue
 
                 if prev_token != -1 and not tokenizer.is_special_token(
@@ -887,7 +888,7 @@ class ParakeetCTC(Model):
             if prev_token != -1 and not tokenizer.is_special_token(
                 prev_token, self.vocabulary
             ):
-                last_non_blank = features_len - 1
+                last_non_blank = token_boundaries[-1][0]
                 for t in range(features_len - 1, token_boundaries[-1][0], -1):
                     if int(best_tokens[t]) != len(self.vocabulary):
                         last_non_blank = t
