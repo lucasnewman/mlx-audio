@@ -652,21 +652,26 @@ result = model.generate("audio.wav", transcription_delay_ms=240)
 
 ### MedASR (Medical Transcription)
 
-Specialized model for medical terms and dictation.
+MedASR is a specialized model for medical terms and dictation.
+Sign in to Hugging Face with access to [google/medasr](https://huggingface.co/google/medasr)
+or pass a local checkpoint directory to `load()`.
 
 ```python
-from mlx_audio.stt.utils import load, transcribe
+from mlx_audio.stt import load
 
-model = load("mlx-community/medasr")
-result = transcribe("medical_dictation.wav", model=model)
-print(result["text"])
+model = load("google/medasr")
+result = model.generate("medical_dictation.wav")
+print(result.text)
 ```
 
-**Live Transcription Example:**
+`generate()` also accepts a mono 16 kHz NumPy or MLX waveform. To run the
+example from the repository, use the following command.
+
 ```bash
-# Continuous live transcription with VAD
-python examples/medasr_live.py
+python examples/medasr_transcribe.py medical_dictation.wav
 ```
+
+For a local checkpoint, add `--model_path /path/to/medasr`.
 
 ### SAM-Audio (Source Separation)
 
