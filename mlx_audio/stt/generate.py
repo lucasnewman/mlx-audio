@@ -145,13 +145,14 @@ def _get_cues(segments):
 
     cues = []
     for s in getattr(segments, "segments", None) or ():
-        if s.get("start") is None or s.get("end") is None:
-            if s["text"].strip():
-                raise ValueError(
-                    "Subtitle export requires timestamps for every nonempty segment. "
-                    "Use TXT or JSON for untimed transcripts."
-                )
+        # A stream can end with a timed final marker after the last word.
+        if not s["text"].strip():
             continue
+        if s.get("start") is None or s.get("end") is None:
+            raise ValueError(
+                "Subtitle export requires timestamps for every nonempty segment. "
+                "Use TXT or JSON for untimed transcripts."
+            )
         words = s.get("words")
         # A word that collapses to zero duration in SRT/VTT may never display.
         if words and all(

@@ -119,6 +119,8 @@ def test_subtitles_preserve_timed_text(writer, extension, separator, tmp_path):
         segments=[
             {"text": "", "speaker_id": 1},
             {"text": "hello", "start": 0.25, "end": 1.5},
+            {"text": " ", "start": 1.5, "end": 1.5},
+            {"text": "", "start": 1.5, "end": 1.5, "is_final": True},
         ],
     )
     path = tmp_path / "transcript"
@@ -127,6 +129,20 @@ def test_subtitles_preserve_timed_text(writer, extension, separator, tmp_path):
     assert path.with_suffix(f".{extension}").read_text() == (
         header + f"1\n00:00:00{separator}250 --> 00:00:01{separator}500\nhello\n\n"
     )
+
+
+@pytest.mark.parametrize(
+    "writer,extension,expected",
+    [(save_as_srt, "srt", ""), (save_as_vtt, "vtt", "WEBVTT\n\n")],
+)
+def test_silent_stream_produces_no_subtitle_cues(tmp_path, writer, extension, expected):
+    output = STTOutput(
+        text="",
+        segments=[{"text": "", "start": 0.0, "end": 0.0, "is_final": True}],
+    )
+    path = tmp_path / "silent"
+    writer(output, str(path))
+    assert path.with_suffix(f".{extension}").read_text() == expected
 
 
 @pytest.mark.parametrize(
