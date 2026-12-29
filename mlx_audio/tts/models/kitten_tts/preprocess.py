@@ -231,8 +231,12 @@ _RE_ORDINAL = re.compile(rf"\b({_INT})(st|nd|rd|th)\b", re.IGNORECASE)
 # Percentages: 50%, 3.5%
 _RE_PERCENT = re.compile(rf"(-?{_NUM})\s*%")
 
-# Currency: $100, €1,200.50, £50, $85K, $2.5M (optional scale suffix)
-_RE_CURRENCY = re.compile(rf"([$€£¥₹₩₿])\s*({_NUM})\s*([KMBT])?(?![a-zA-Z\d])")
+# Currency: $100, €1,200.50, £50, $85K, $2.5bn, $1.5 million (optional scale)
+_RE_CURRENCY = re.compile(
+    rf"([$€£¥₹₩₿])\s*({_NUM})"
+    r"(?:(?:\s+|-)((?i:thousand|million|billion|trillion))"
+    r"|\s*([KMBT])|((?i:bn|[kmbt])))?(?![a-zA-Z\d])"
+)
 
 # Time: 3:30pm, 14:00, 3:30 AM — requires 2-digit minutes so "3:0" (score) doesn't match.
 # Whitespace before am/pm is only consumed when am/pm is present, so a bare time
@@ -348,7 +352,7 @@ def expand_percentages(text: str) -> str:
 
 def expand_currency(text: str) -> str:
     """
-    Expand currency amounts, including optional scale suffixes.
+    Expand currency amounts, including optional scale words and suffixes.
 
     Examples:
         "$100"      → "one hundred dollars"
@@ -356,19 +360,24 @@ def expand_currency(text: str) -> str:
         "£9.99"     → "nine pounds and ninety-nine cents"
         "$85K"      → "eighty five thousand dollars"
         "$2.5M"     → "two point five million dollars"
+        "$1.5 million" → "one point five million dollars"
     """
     _scale_map = {"K": "thousand", "M": "million", "B": "billion", "T": "trillion"}
 
     def _replace(m: re.Match) -> str:
         symbol = m.group(1)
         raw = m.group(2).replace(",", "")
-        scale_suffix = m.group(3)  # e.g. "K", "M", or None
+        scale = m.group(3)  # e.g. "million", or None
+        scale_suffix = m.group(4) or m.group(5)  # e.g. "K", "bn", or None
         unit = _CURRENCY_SYMBOLS.get(symbol, "")
 
-        if scale_suffix:
+        if scale or scale_suffix:
             # e.g. $85K → "eighty five thousand dollars"
-            scale_word = _scale_map[scale_suffix]
+            scale_word = scale or _scale_map[scale_suffix[0].upper()]
             num = float_to_words(raw) if "." in raw else number_to_words(int(raw))
+            # Keep a unit the text already spells ("a $3 million-dollar home").
+            if re.match(rf"(?:\s+|-){unit}s?\b", m.string[m.end() :], re.IGNORECASE):
+                return f"{num} {scale_word}"
             return f"{num} {scale_word} {unit}{'s' if unit else ''}".strip()
 
         if "." in raw:
