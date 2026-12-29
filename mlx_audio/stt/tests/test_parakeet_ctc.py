@@ -63,3 +63,10 @@ def test_ctc_times_each_repeated_token():
 
     assert [round(t.start, 2) for t in tokens] == [0.0, 0.16]
     assert [round(t.end, 2) for t in tokens] == [0.16, 0.32]
+
+
+def test_ctc_excludes_trailing_blanks_after_single_frame_repeat():
+    result = decode("▁no _ ▁no _ _ _")
+
+    assert result.text == "no no"
+    assert result.sentences[0].tokens[-1].end == pytest.approx(0.24)
