@@ -59,18 +59,11 @@ class MossFormer2SEModel(nn.Module):
             model: Loaded MossFormer2 model wrapper
         """
         super().__init__()
-        self._enable_fast_layer_norm()
         self.model = model if model is not None else MossFormer2SE(config)
         self.config = config
         self._istft_cache = ISTFTCache()
         self._window = None
         self._warmed_up = False
-
-    @staticmethod
-    def _enable_fast_layer_norm() -> None:
-        nn.LayerNorm.__call__ = lambda self, x: mx.fast.layer_norm(
-            x, self.weight, self.bias, self.eps
-        )
 
     def sanitize(self, weights):
         # Checkpoint keys are relative to the inner model.
@@ -121,8 +114,6 @@ class MossFormer2SEModel(nn.Module):
             precision = "fp32"
 
         print(f"Loading MossFormer2 SE 48K ({precision})...")
-
-        cls._enable_fast_layer_norm()
 
         config = MossFormer2SEConfig.from_dict(config_dict)
         model = MossFormer2SE(config)
