@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from mlx_audio.stt.eval.standard import (
     iter_standard_eval_samples,
     sample_from_standard_row,
@@ -36,6 +38,19 @@ def test_sample_from_standard_row_accepts_alias_columns():
     assert sample.utt_id == "utt"
     assert sample.audio_path == Path("/tmp/audio.wav")
     assert sample.reference_text == "hello"
+
+
+@pytest.mark.parametrize("column", ["utt_id", "id", "sample_id"])
+def test_sample_from_standard_row_accepts_zero_id(column):
+    sample = sample_from_standard_row({column: 0, "audio": "1.wav", "text": "hello"})
+
+    assert sample.utt_id == "0"
+
+
+@pytest.mark.parametrize("fields", [{}, {"id": None}, {"id": ""}])
+def test_sample_from_standard_row_rejects_missing_id(fields):
+    with pytest.raises(ValueError, match="missing an ID column"):
+        sample_from_standard_row({**fields, "audio": "1.wav", "text": "hello"})
 
 
 def test_iter_standard_eval_samples_maps_rows():

@@ -2,6 +2,12 @@
 
 This file acknowledges the original authors and contributors of models ported to mlx-audio.
 
+## Caramel-2 (Text-to-Speech)
+
+- **Original**: [Caramel-2](https://huggingface.co/naklecha/caramel-2) by [Cloudy](https://cloudy.so)
+- **Copyright**: 2026 Cloudy Softwares Inc.
+- **License**: [Apache 2.0](mlx_audio/tts/models/caramel/README.md#license)
+
 ## HunyuanVideo-Foley (Video-to-Audio)
 
 - **Original**: [Tencent-Hunyuan/HunyuanVideo-Foley](https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley)

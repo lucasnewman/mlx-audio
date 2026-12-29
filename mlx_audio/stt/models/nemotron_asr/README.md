@@ -56,7 +56,7 @@ CLI:
 
 ```bash
 python -m mlx_audio.stt.generate \
-    --model mlx-community/nemotron-3.5-asr-streaming-0.6b --audio speech.wav --format txt
+    --model mlx-community/nemotron-3.5-asr-streaming-0.6b --audio speech.wav --format txt --output-path transcript
 ```
 
 ## Speaker-masked transcription

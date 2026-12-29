@@ -327,17 +327,25 @@ class SAMAudio(nn.Module):
             loaded_keys.add(key)
 
         missing = {k for k in mlx_params.keys() - loaded_keys if "wm_model" not in k}
-        if strict and missing:
-            raise ValueError(
-                f"Missing {len(missing)} SAM-Audio parameters after load: "
-                f"{', '.join(sorted(missing)[:10])}"
+        if missing:
+            # A missing key that is in the checkpoint was skipped because its shape
+            # doesn't fit. List those first, they point to a config mismatch.
+            skipped = missing & weights.keys()
+            examples = [
+                f"{k} (expected {mlx_params[k].shape}, got {weights[k].shape})"
+                for k in sorted(skipped)
+            ] + sorted(missing - skipped)
+            message = (
+                f"Missing {len(missing)} SAM-Audio parameters after load "
+                f"({len(skipped)} with incompatible shapes): "
+                f"{', '.join(examples[:10])}{', ...' if len(examples) > 10 else ''}"
             )
-        if 0 < len(missing) < 50:
+            if strict:
+                raise ValueError(message)
+
             import warnings
 
-            warnings.warn(
-                f"Missing {len(missing)} parameters: {', '.join(sorted(missing)[:10])}..."
-            )
+            warnings.warn(message)
 
         return super().load_weights(new_weights, strict=strict)
 

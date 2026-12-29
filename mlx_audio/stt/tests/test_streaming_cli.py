@@ -53,6 +53,15 @@ class _UntimedFinalModel:
         )
 
 
+class _TextDeltaModel:
+    """Yields str deltas, as Voxtral Realtime does with stream=True."""
+
+    def generate(self, audio, *, stream=False, verbose=False):
+        assert stream
+        yield "Hello"
+        yield " world"
+
+
 def test_streaming_cli_groups_untimed_text_at_timed_boundary(tmp_path):
     output_path = tmp_path / "transcript"
 
@@ -126,11 +135,33 @@ def test_streaming_cli_preserves_untimed_final_text_in_json(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("output_format", ["txt", "json"])
+def test_streaming_cli_accepts_plain_text_deltas(tmp_path, output_format):
+    output_path = tmp_path / "transcript"
+
+    result = generate_transcription(
+        model=_TextDeltaModel(),
+        audio="ignored.wav",
+        output_path=str(output_path),
+        format=output_format,
+        stream=True,
+    )
+
+    assert result.text == "Hello world"
+    assert result.language is None
+    saved = output_path.with_suffix(f".{output_format}").read_text()
+    if output_format == "json":
+        assert json.loads(saved)["text"] == "Hello world"
+    else:
+        assert saved == "Hello world"
+
+
+@pytest.mark.parametrize("model_class", [_UntimedFinalModel, _TextDeltaModel])
 @pytest.mark.parametrize("output_format", ["srt", "vtt"])
-def test_streaming_cli_rejects_untimed_subtitles(tmp_path, output_format):
+def test_streaming_cli_rejects_untimed_subtitles(tmp_path, output_format, model_class):
     with pytest.raises(ValueError, match="untimed streaming text"):
         generate_transcription(
-            model=_UntimedFinalModel(),
+            model=model_class(),
             audio="ignored.wav",
             output_path=str(tmp_path / "transcript"),
             format=output_format,

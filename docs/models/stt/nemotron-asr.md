@@ -48,5 +48,5 @@ while not session.done:
 ```bash
 python -m mlx_audio.stt.generate \
   --model mlx-community/nemotron-labs-unified-asr-0.6b-8bit \
-  --audio speech.wav --format txt
+  --audio speech.wav --format txt --output-path transcript
 ```

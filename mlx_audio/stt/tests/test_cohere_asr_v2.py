@@ -371,10 +371,11 @@ def test_long_audio_aligns_each_chunk_before_decoding_next(monkeypatch, valid_fr
         return original(self, text, language, chunks)
 
     monkeypatch.setattr(ReferenceAligner, "align_across", record_alignment)
+    monkeypatch.setattr(mx, "clear_cache", lambda: events.append("clear"))
 
     # Two repeated labels require three CTC steps. At most one frame is valid.
     result = model.generate(mx.zeros(36 * 16000), word_timestamps=True, max_tokens=2)
-    assert events == ["features", "align", "features", "align"]
+    assert events == ["features", "align", "clear"] * 2
     assert result.text == "hello hello hello hello"
     assert result.unaligned_words == [{"text": "hello", "index": i} for i in range(4)]
     assert "too few" in result.alignment_error

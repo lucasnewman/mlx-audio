@@ -206,11 +206,11 @@ def test_new_reference_forms_bypass_model_batch_hooks(tmp_path):
         speech = SpeechRequest(
             model="test", input="Hi", ref_audio=ref_audio, ref_text=ref_text
         )
-        req = InferenceRequest(
-            endpoint_kind="tts", model_name="test", payload=SpeechTaskPayload(speech)
+        return InferenceRequest(
+            endpoint_kind="tts",
+            model_name="test",
+            payload=SpeechTaskPayload(speech, loaded_model=model),
         )
-        setattr(req, adapter._REQUEST_MODEL_ATTR, model)
-        return req
 
     for ref, text in [
         ([audio], "Hi"),

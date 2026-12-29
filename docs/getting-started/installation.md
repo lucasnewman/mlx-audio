@@ -110,7 +110,9 @@ pip install -e ".[dev,docs]"
 
 ## ffmpeg
 
-ffmpeg is required for saving audio in **MP3**, **FLAC**, **OGG**, **Opus**, or **Vorbis** format. WAV works without it.
+ffmpeg is required for saving audio in **MP3**, **FLAC**, **Ogg**, or **Opus** format. WAV works without it.
+
+In `audio_io.write()`, `format="vorbis"` is an alias for `format="ogg"`. Both write FLAC in Ogg. Neither encodes Vorbis.
 
 === "macOS (Homebrew)"
 

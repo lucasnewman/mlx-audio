@@ -1,8 +1,8 @@
 import argparse
 import asyncio
 import logging
-import re
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
@@ -731,7 +731,15 @@ class VoicePipeline:
 
     @staticmethod
     def _normalize_text_for_match(text: str) -> str:
-        return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+        """Keep the letters, marks and digits of any script, one space between words."""
+        chars = []
+        for char in unicodedata.normalize("NFC", text.casefold()):
+            # Classes 10 to 35 are the Hebrew and Arabic vowel signs. They are
+            # optional in writing, so a reply can have them and its echo not.
+            if 10 <= unicodedata.combining(char) <= 35:
+                continue
+            chars.append(char if unicodedata.category(char)[0] in "LMN" else " ")
+        return " ".join("".join(chars).split())
 
     def _barge_candidate_text_status(self, text: str) -> tuple[str, str]:
         candidate = self._normalize_text_for_match(text)

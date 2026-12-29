@@ -14,6 +14,7 @@ test class that skips cleanly when the model checkpoint is absent.
 """
 
 import os
+import tempfile
 import threading
 import time
 import unittest
@@ -21,6 +22,7 @@ import unittest
 import mlx.core as mx
 import numpy as np
 
+from mlx_audio.audio_io import write as audio_write
 from mlx_audio.stt.models.voxtral_realtime.audio import (
     compute_mel_filters,
     compute_mel_spectrogram,
@@ -33,6 +35,7 @@ from mlx_audio.stt.models.voxtral_realtime.streaming import (
     StreamingMel,
     VoxtralStreamingSession,
 )
+from mlx_audio.stt.tests.test_streaming_session import voxtral_model
 
 
 def _make_audio(n_samples: int, seed: int = 0) -> np.ndarray:
@@ -44,6 +47,29 @@ def _make_audio(n_samples: int, seed: int = 0) -> np.ndarray:
         + 0.05 * rng.standard_normal(n_samples)
     )
     return sig.astype(np.float32)
+
+
+class TestAudioFileLoading(unittest.TestCase):
+    def test_stereo_file_is_downmixed(self):
+        """A stereo file must keep its duration, not interleave its channels."""
+        model = voxtral_model()
+        mono = _make_audio(16000)
+        for rate in (16000, 48000):
+            with self.subTest(rate=rate), tempfile.TemporaryDirectory() as tmp:
+                audio = np.repeat(mono, rate // 16000)
+                mono_path = os.path.join(tmp, "mono.wav")
+                stereo_path = os.path.join(tmp, "stereo.wav")
+                audio_write(mono_path, audio, rate)
+                audio_write(stereo_path, np.stack([audio, audio], axis=1), rate)
+
+                expected = model._load_audio(mono_path)
+                loaded = model._load_audio(stereo_path)
+                self.assertEqual(loaded.shape, expected.shape)
+                np.testing.assert_allclose(loaded, expected, atol=1e-4)
+                self.assertEqual(
+                    model.generate(stereo_path).generation_tokens,
+                    model.generate(mono_path).generation_tokens,
+                )
 
 
 class TestStreamingAudioSource(unittest.TestCase):

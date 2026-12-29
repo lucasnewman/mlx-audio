@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+from mlx_audio.stt.models.whisper import Model
 from mlx_audio.stt.models.whisper.streaming import StreamingDecoder
 
 
@@ -64,7 +65,7 @@ def test_padding_defers_partial_token_until_final_chunk():
     final = decoder.decode_chunk(mx.zeros((101, 80)), is_last=True)
     assert final.tokens == [1, 2]
     assert (final.start_time, final.end_time) == (2.4, 3.01)
-    assert decoder._emitted_frames == [120, 150]
+    assert decoder._emitted_mel_ends == [242, 301]
 
 
 @pytest.mark.parametrize("length", [0, 1])
@@ -73,4 +74,50 @@ def test_final_chunk_shorter_than_encoder_stride(length):
     result = decoder.decode_chunk(mx.zeros((length, 80)), is_last=True)
 
     assert (result.start_time, result.end_time) == (0.0, length / 100)
-    assert decoder._emitted_frames == [0]
+    assert decoder._emitted_mel_ends == [length]
+
+
+@pytest.mark.parametrize(
+    "shape, chunk_duration, ends",
+    [
+        ((16080,), 1.0, [1.0]),
+        ((1, 16080), 1.0, [1.0]),
+        ((16080, 1), 1.0, [1.0]),
+        ((32320,), 0.505, [0.50, 1.01, 1.51, 2.02]),
+    ],
+)
+def test_streaming_preserves_complete_mel_frames(shape, chunk_duration, ends):
+    # Without alignment heads each token spans the incoming mel frames.
+    model = _decoder([(1, 0, None), (3, 0, None)] * len(ends)).model
+    model.dims.n_mels = 80
+    model.alignment_heads = None
+    audio = mx.zeros(shape)
+    results = list(
+        Model.generate_streaming(
+            model, audio, chunk_duration=chunk_duration, language="en"
+        )
+    )
+
+    assert [result.end_time for result in results] == ends
+    assert results[-1].is_final
+    assert results[-1].audio_position == audio.size / 16000
+    assert results[-1].progress == 1.0
+
+
+def test_stream_shorter_than_one_mel_frame():
+    model = _decoder([]).model
+    model.dims.n_mels = 80
+    (result,) = Model.generate_streaming(model, mx.zeros((80,)), language="en")
+
+    assert result.is_final
+    assert result.text == ""
+    assert result.audio_position == result.audio_duration == 0.005
+    assert result.language == "en"
+
+
+@pytest.mark.parametrize("shape", [(2, 16000), (1, 1, 16000)])
+def test_streaming_rejects_non_mono_waveforms(shape):
+    model = _decoder([]).model
+    model.dims.n_mels = 80
+    with pytest.raises(ValueError, match="Expected a mono waveform"):
+        list(Model.generate_streaming(model, mx.zeros(shape), language="en"))

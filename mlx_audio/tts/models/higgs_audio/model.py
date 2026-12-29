@@ -26,12 +26,7 @@ import numpy as np
 from ..base import GenerationResult
 from .config import HiggsAudioConfig
 from .higgs_audio import HiggsAudioModel
-from .serve import build_prompt, iter_overlap_add_pcm
-
-# Higgs v2 codec emits one frame per ~40 ms (24 kHz × 8× upsample × 240
-# patch). Used to convert the framework-level ``streaming_interval``
-# (seconds) into ``emit_every_frames`` for the overlap-add helper.
-_HIGGS_CODEC_FRAME_S = 0.04
+from .serve import _frames_for_interval, build_prompt, iter_overlap_add_pcm
 
 # Framework loader reads `module.ModelConfig.from_dict(config_json)`; aliasing
 # HiggsAudioConfig keeps a single source of truth.
@@ -303,7 +298,7 @@ class Model(HiggsAudioModel):
     ) -> Iterator[GenerationResult]:
         """Streaming path — overlap-add mid-generation, one ``GenerationResult`` per chunk."""
         sr = self._sample_rate
-        emit_every_frames = max(1, int(streaming_interval / _HIGGS_CODEC_FRAME_S))
+        emit_every_frames = _frames_for_interval(streaming_interval * 1000)
 
         chunks_iter = iter_overlap_add_pcm(
             model=self,

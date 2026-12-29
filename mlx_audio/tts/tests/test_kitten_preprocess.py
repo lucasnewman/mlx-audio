@@ -138,3 +138,54 @@ def test_negative_temperature_keeps_its_sign_in_pipeline():
     assert TextPreprocessor()("It is -5°C outside.") == (
         "it is negative five degrees celsius outside"
     )
+
+
+@pytest.mark.parametrize(
+    ("input_text", "expected"),
+    [
+        # Only the digits next to the unit used to be converted, so "1,200 km"
+        # became "1,two hundred kilometers" and then "onetwo hundred kilometers".
+        ("The trail is 1,200 km long.", "the trail is twelve hundred kilometers long"),
+        ("12,500kg", "twelve thousand five hundred kilograms"),
+        (
+            "-1,250.5 km",
+            "negative one thousand two hundred fifty point five kilometers",
+        ),
+        ("1,00,000 km", "one hundred thousand kilometers"),
+        ("our 1,000th customer", "our one thousandth customer"),
+        ("1,000-2,000 people", "one thousand to two thousand people"),
+        ("a 1,500K budget", "a fifteen hundred thousand budget"),
+        ("1/1,000", "one one thousandth"),
+        ("1,000e5", "one thousand times ten to the five"),
+        (
+            "1,234,567 people",
+            "one million two hundred thirty four thousand five hundred sixty seven people",
+        ),
+        # Commas that do not group digits are not part of a number.
+        ("pick 1,2,3 now", "pick one two three now"),
+        ("In 1995, 30 came", "in one thousand nine hundred ninety five thirty came"),
+    ],
+)
+def test_pipeline_reads_comma_grouped_numbers(input_text, expected):
+    assert TextPreprocessor()(input_text) == expected
+
+
+@pytest.mark.parametrize(
+    ("input_text", "expected"),
+    [
+        # A comma alone used to match as a number and raise ValueError.
+        ("We accept $, € and £.", "we accept and"),
+        ("Units are kg, % and m.", "units are kg and m"),
+        # Small floats used to reach int() in exponent form ("1e-05").
+        ("0.00001% of cases", "zero point zero zero zero zero one percent of cases"),
+        ("0.00005 ms", "zero point zero zero zero zero five milliseconds"),
+    ],
+)
+def test_pipeline_does_not_raise_on_symbols_or_small_floats(input_text, expected):
+    assert TextPreprocessor()(input_text) == expected
+
+
+def test_digits_attached_to_a_letter_stay_whole():
+    # These used to be split after the first digit ("x8six", "h1zero").
+    pp = TextPreprocessor(keep_punctuation=".")
+    assert pp("x86, H100 and v2.0") == "x86 h100 and v2.0"

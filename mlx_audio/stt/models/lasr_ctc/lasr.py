@@ -1,11 +1,15 @@
-import math
-from typing import Any, Dict, List, Optional, Tuple, Union
+import time
+from itertools import groupby
+from pathlib import Path
+from typing import Dict, Optional, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from mlx_audio.stt.models.base import STTOutput
 
+from .audio import LasrFeatureExtractor
 from .config import LasrEncoderConfig, ModelConfig
 
 
@@ -360,6 +364,18 @@ class LasrForCTC(nn.Module):
         self.config = config
         self.encoder = LasrEncoder(config.encoder_config)
         self.ctc_head = nn.Linear(config.encoder_config.hidden_size, config.vocab_size)
+        self._tokenizer = None
+        self._feature_extractor = None
+
+    @classmethod
+    def post_load_hook(cls, model: "LasrForCTC", model_path: Path) -> "LasrForCTC":
+        from transformers import AutoTokenizer
+
+        model._tokenizer = AutoTokenizer.from_pretrained(model_path)
+        model._feature_extractor = LasrFeatureExtractor.from_model_path(
+            model_path, feature_size=model.config.encoder_config.num_mel_bins
+        )
+        return model
 
     def __call__(self, input_features: mx.array) -> mx.array:
         hidden_states = self.encoder(input_features)
@@ -367,14 +383,72 @@ class LasrForCTC(nn.Module):
         return logits
 
     def decode(self, input_features: mx.array) -> STTOutput:
+        """Greedily decode one utterance of precomputed log-mel features."""
+        if self._tokenizer is None:
+            raise RuntimeError("Load MedASR with mlx_audio.stt.load() before decoding.")
+        if input_features.ndim != 3 or input_features.shape[0] != 1:
+            raise ValueError("Expected features shaped (1, frames, mel bins).")
+
+        # Both subsampling convolutions need a complete, unpadded window.
+        config = self.config.encoder_config
+        kernel = config.subsampling_conv_kernel_size
+        min_frames = kernel + (kernel - 1) * config.subsampling_conv_stride
+        if input_features.shape[1] < min_frames:
+            raise ValueError(f"MedASR requires at least {min_frames} audio frames.")
+
         logits = self(input_features)
-        logprobs = nn.log_softmax(logits, axis=-1)
+        predicted_ids = mx.argmax(logits[0], axis=-1).tolist()
+        blank_id = self._tokenizer.pad_token_id
+        if blank_id is None:
+            blank_id = getattr(
+                self._tokenizer, "blank_token_id", self.config.pad_token_id
+            )
 
-        # Greedy decode
-        tokens = mx.argmax(logprobs, axis=-1)
+        # Collapse once, before removing blanks, so A A blank A decodes as A A.
+        tokens = [token for token, _ in groupby(predicted_ids) if token != blank_id]
+        text = self._tokenizer.decode(
+            tokens, group_tokens=False, skip_special_tokens=True
+        )
+        return STTOutput(
+            text=text.strip(),
+            segments=[],
+            language="en",
+            generation_tokens=len(tokens),
+            total_tokens=len(tokens),
+        )
 
-        # Decode tokens to text (Requires tokenizer)
-        return STTOutput(text="", tokens=tokens)
+    def generate(
+        self,
+        audio: Union[str, Path, mx.array, np.ndarray],
+        *,
+        verbose: bool = False,
+        **kwargs,
+    ) -> STTOutput:
+        """Transcribe a file or a mono waveform at the checkpoint's sample rate."""
+        if self._feature_extractor is None:
+            raise RuntimeError(
+                "Load MedASR with mlx_audio.stt.load() before generation."
+            )
+
+        start = time.perf_counter()
+        if isinstance(audio, (str, Path)):
+            from mlx_audio.stt.utils import load_audio
+
+            audio = load_audio(str(audio), sr=self._feature_extractor.sampling_rate)
+        elif isinstance(audio, mx.array):
+            # NumPy cannot read MLX bfloat16 buffers directly.
+            audio = audio.astype(mx.float32)
+        elif not isinstance(audio, np.ndarray):
+            raise TypeError("Expected an audio path or a NumPy or MLX waveform.")
+
+        if verbose:
+            print("Extracting MedASR features and decoding speech...")
+        features = self._feature_extractor(audio)
+        result = self.decode(mx.array(features))
+        result.total_time = time.perf_counter() - start
+        if result.total_time > 0:
+            result.generation_tps = result.generation_tokens / result.total_time
+        return result
 
     @staticmethod
     def sanitize(weights: Dict[str, mx.array]) -> Dict[str, mx.array]:

@@ -1,6 +1,6 @@
 # Audio I/O Reference
 
-The `mlx_audio.audio_io` module provides functions for reading and writing audio files. It uses **miniaudio** for WAV decoding/encoding and **ffmpeg** for MP3, FLAC, OGG, Opus, Vorbis, and M4A/AAC formats.
+The `mlx_audio.audio_io` module provides functions for reading and writing audio files. It uses **miniaudio** for WAV decoding/encoding and **ffmpeg** for MP3, FLAC, Ogg, Opus, and M4A/AAC formats.
 
 ## Reading Audio
 
@@ -56,7 +56,7 @@ recognized or do not decode.
 | WAV | miniaudio | No external dependencies |
 | MP3 | ffmpeg | Requires ffmpeg |
 | FLAC | ffmpeg | Requires ffmpeg |
-| OGG | ffmpeg | Uses FLAC codec in OGG container |
+| Ogg | ffmpeg | `"vorbis"` is an alias for `"ogg"`. Both write FLAC in Ogg. Neither encodes Vorbis. |
 | Opus | ffmpeg | Requires ffmpeg |
 | PCM / Raw | native | Raw int16 bytes |
 

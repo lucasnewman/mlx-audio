@@ -1,6 +1,7 @@
 # Copyright (c) 2025, Prince Canuma and contributors (https://github.com/Blaizzy/mlx-audio)
 
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
 import numpy as np
@@ -494,7 +495,7 @@ class TestStreamingAPIContract(unittest.TestCase):
     def test_iter_overlap_add_pcm_is_public_helper(self):
         """The overlap-add streaming algorithm must live as a module-level
         helper so ``Model.generate(stream=True)`` and
-        ``HiggsAudioServer.generate_stream_overlap_add`` share one
+        ``HiggsAudioServer.generate_stream`` share one
         implementation."""
         from mlx_audio.tts.models.higgs_audio.serve import iter_overlap_add_pcm
 
@@ -520,8 +521,7 @@ class _FakeDecodingCodec:
 
     def decode(self, codes_TK: mx.array) -> mx.array:
         T = codes_TK.shape[0]
-        # Position-indexed ramp so successive decodes differ in the right tail
-        # — exercises the crossfade path rather than reducing it to a no-op.
+        # A position-indexed ramp makes skipped or duplicated samples visible.
         ramp = mx.arange(T * self._spf, dtype=mx.float32) * 1e-4
         return ramp.reshape(1, -1, 1)
 
@@ -529,7 +529,7 @@ class _FakeDecodingCodec:
 class TestStreamingIntegration(unittest.TestCase):
     """End-to-end exercise of ``iter_overlap_add_pcm`` with tiny weights and a
     fake codec. Verifies the streaming loop terminates with ``is_final=True``,
-    yields at least one chunk, and produces float32 1-D PCM."""
+    yields multiple chunks, and produces float32 1-D PCM."""
 
     def _tiny_setup(self):
         from mlx_audio.tts.models.higgs_audio.higgs_audio import HiggsAudioModel
@@ -545,10 +545,95 @@ class TestStreamingIntegration(unittest.TestCase):
         audio_out_mask = mx.zeros((1, T_prompt), dtype=mx.bool_)
         return cfg, model, codec, full_embeds, audio_out_mask
 
-    def test_streaming_terminates_with_final_chunk(self):
+    @patch("mlx_audio.tts.models.higgs_audio.higgs_audio.sample_audio")
+    def test_generate_stream_emits_during_sampling(self, sample):
+        from mlx_audio.tts.models.higgs_audio import HiggsAudioServer
+
+        cfg = _tiny_config()
+        server = HiggsAudioServer(
+            HiggsAudioModel(cfg), _FakeDecodingCodec(960), _FakeTokenizer(), cfg
+        )
+        sample.return_value = mx.ones((1, 1, cfg.audio_num_codebooks), dtype=mx.int32)
+        kwargs = dict(target_text="hello", max_new_frames=32, ras_win_len=None)
+        for options, interval in [({}, 16), ({"chunk_ms": 320}, 8)]:
+            with self.subTest(options=options):
+                sample.reset_mock()
+                stream = server.generate_stream(**kwargs, **options)
+                first = next(stream)
+                self.assertGreater(first.size, 0)
+                # The initial BOS frame does not call the sampler.
+                self.assertEqual(sample.call_count, interval - 1)
+                chunks = [first, *stream]
+                self.assertEqual(sample.call_count, kwargs["max_new_frames"])
+
+                legacy = list(
+                    server.generate_stream_overlap_add(
+                        **kwargs, emit_every_frames=interval
+                    )
+                )
+                self.assertEqual(len(chunks), len(legacy))
+                for actual, expected in zip(chunks, legacy):
+                    np.testing.assert_array_equal(actual, expected)
+
+    @patch("mlx_audio.tts.models.higgs_audio.higgs_audio.sample_audio")
+    def test_generate_stream_crossfades_into_final_chunk(self, sample):
+        from mlx_audio.tts.models.higgs_audio import HiggsAudioServer
+
+        cfg = _tiny_config()
+        codec = _FakeDecodingCodec(960)
+        server = HiggsAudioServer(HiggsAudioModel(cfg), codec, _FakeTokenizer(), cfg)
+        sample.return_value = mx.ones((1, 1, cfg.audio_num_codebooks), dtype=mx.int32)
+        # Make the two decodes disagree everywhere, including the held 40 ms.
+        with patch.object(
+            codec, "decode", side_effect=[mx.zeros(3 * 960), mx.ones(11 * 960)]
+        ):
+            first, last = server.generate_stream(
+                "hello", chunk_ms=320, max_new_frames=15, ras_win_len=None
+            )
+        np.testing.assert_array_equal(first, np.zeros(2 * 960))
+        np.testing.assert_allclose(last[:960], np.linspace(0, 1, 960))
+        self.assertEqual(last.size, 9 * 960)
+        self.assertEqual(last[-1], 0.0)
+
+    @patch("mlx_audio.tts.models.higgs_audio.higgs_audio.sample_audio")
+    def test_frame_limit_preserves_tail_and_final_flag(self, sample):
+        from mlx_audio.tts.models.higgs_audio import Model
+
+        cfg = _tiny_config()
+        model = Model(cfg)
+        model.tokenizer = _FakeTokenizer()
+        model.codec = _FakeDecodingCodec(960)  # 40 ms at 24 kHz
+        sample.return_value = mx.ones((1, 1, cfg.audio_num_codebooks), dtype=mx.int32)
+        # With the BOS frame, limits 15 and 31 land exactly on a 16-frame
+        # decode boundary. Also cover the adjacent limits and a short utterance.
+        for limit in (14, 15, 30, 31, 32):
+            with self.subTest(limit=limit):
+                kwargs = dict(text="hello", max_new_frames=limit, ras_win_len=None)
+                whole = next(model.generate(**kwargs))
+                chunks = list(
+                    model.generate(**kwargs, stream=True, streaming_interval=0.64)
+                )
+                pcm = np.concatenate([np.array(c.audio) for c in chunks])
+                np.testing.assert_allclose(pcm, np.array(whole.audio), rtol=1e-6)
+                self.assertEqual(
+                    [c.is_final_chunk for c in chunks],
+                    [False] * (len(chunks) - 1) + [True],
+                )
+                self.assertEqual(sum(c.token_count for c in chunks), limit + 1)
+
+    @patch("mlx_audio.tts.models.higgs_audio.higgs_audio.greedy_sample_audio")
+    def test_streaming_terminates_with_final_chunk(self, mock_greedy):
         from mlx_audio.tts.models.higgs_audio.serve import iter_overlap_add_pcm
 
         cfg, model, codec, full_embeds, audio_out_mask = self._tiny_setup()
+        # Random weights can predict EOS before any audio survives delay trimming.
+        # Allow several streaming emissions before ending all codebooks together.
+        eos_step = 16
+        shape = (1, 1, cfg.audio_num_codebooks)
+        audio = mx.ones(shape, dtype=mx.int32)
+        eos = mx.full(shape, cfg.audio_stream_eos_id, dtype=mx.int32)
+        mock_greedy.side_effect = [audio] * (eos_step - 1) + [eos]
+
         chunks = list(
             iter_overlap_add_pcm(
                 model=model,
@@ -562,7 +647,7 @@ class TestStreamingIntegration(unittest.TestCase):
                 top_k=None,
                 ras_win_len=None,
                 ras_max_repeat=2,
-                sampling_warmup_frames=20,  # full greedy → deterministic
+                sampling_warmup_frames=20,
                 emit_every_frames=4,
                 overlap_ms=4.0,
                 fade_in_ms=1.0,
@@ -571,7 +656,7 @@ class TestStreamingIntegration(unittest.TestCase):
             )
         )
 
-        self.assertGreater(len(chunks), 0, "streaming must yield at least one chunk")
+        self.assertGreater(len(chunks), 1, "expected audio before the final chunk")
         # Exactly one chunk should be marked final, and it must be the last.
         finals = [i for i, (_, meta) in enumerate(chunks) if meta["is_final"]]
         self.assertEqual(finals, [len(chunks) - 1])
@@ -586,6 +671,7 @@ class TestStreamingIntegration(unittest.TestCase):
         # cumulative generation progress).
         totals = [m["frames_total"] for _, m in chunks]
         self.assertEqual(totals, sorted(totals))
+        self.assertEqual(totals[-1], eos_step + 1)  # Includes the initial BOS frame.
 
 
 if __name__ == "__main__":
