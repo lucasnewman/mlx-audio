@@ -203,7 +203,9 @@ class ChatterboxPerthWatermarkTest(unittest.TestCase):
         )
 
         cb_t3 = SimpleNamespace(
-            hp=SimpleNamespace(start_text_token=1, stop_text_token=2),
+            hp=SimpleNamespace(
+                start_text_token=1, stop_text_token=2, stop_speech_token=6562
+            ),
             inference=lambda **_: mx.array([[10, 11, 12]], dtype=mx.int32),
         )
         cb_conds = Conditionals(
@@ -242,6 +244,39 @@ class ChatterboxPerthWatermarkTest(unittest.TestCase):
         )
         tb._conds = SimpleNamespace(t3=None, gen={})
         return ("chatterbox", cb), ("chatterbox_turbo", tb)
+
+    def test_multilingual_tail_is_cropped_before_watermark_and_metrics(self):
+        from mlx_audio.tts.models.chatterbox.config import ModelConfig
+        from mlx_audio.tts.models.chatterbox.s3tokenizer import S3_TOKEN_RATE
+
+        (_, model), _ = self._stubs()
+        width = model.sample_rate // S3_TOKEN_RATE
+        model.mtl_tokenizer = SimpleNamespace(
+            text_to_tokens=lambda *a, **kw: mx.array([[3, 4]], dtype=mx.int32)
+        )
+        model._watermarker = SimpleNamespace(
+            apply_watermark=MagicMock(side_effect=lambda wav, **kw: wav)
+        )
+        eos = model.t3.hp.stop_speech_token
+        for variant, tokens, samples, expected in (
+            ("v2", [10, 11, 12, eos], 3 * width, 2 * width),
+            ("v3", [10, 7000, 11, 12, eos], 3 * width, 2 * width),
+            ("v3", [10, eos], width, width),
+            ("v3", [10, 11, 12, eos], width, width),
+            ("v3", [10, 11, 12], 3 * width, 3 * width),
+            ("english", [10, 11, 12, eos], 3 * width, 3 * width),
+        ):
+            with self.subTest(variant=variant, tokens=tokens, samples=samples):
+                model.config = ModelConfig.from_dict({"t3_model": variant})
+                model.t3.inference = MagicMock(return_value=mx.array([[6561, *tokens]]))
+                audio = mx.arange(samples, dtype=mx.float32)
+                model.s3gen = MagicMock(return_value=audio[None, :])
+                result = next(model.generate("Hello."))
+                marked = model._watermarker.apply_watermark.call_args.args[0]
+                np.testing.assert_array_equal(marked, np.asarray(audio[:expected]))
+                self.assertEqual(result.samples, expected)
+                self.assertEqual(result.audio_samples["samples"], expected)
+                self.assertEqual(result.audio.shape, (expected,))
 
     def test_perth_watermark_applied_when_installed_and_optional(self):
         import sys
