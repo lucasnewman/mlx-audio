@@ -495,7 +495,8 @@ class TestAudioIOEdgeCases:
     def test_write_replaces_bytesio_contents(self, format, position):
         if format == "flac" and not FFMPEG_AVAILABLE:
             pytest.skip("ffmpeg not installed")
-        samples = np.array([7, 8], dtype=np.int16)
+        # FFmpeg 9.1 rejects an initial FLAC block smaller than 16 samples.
+        samples = np.arange(1024, dtype=np.int16)
         fresh = io.BytesIO()
         write(fresh, samples, 16000, format=format)
 
