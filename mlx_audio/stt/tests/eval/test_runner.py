@@ -395,6 +395,38 @@ def test_run_seed_tts_eval_rejects_invalid_dataset_batch_size(tmp_path):
         raise AssertionError("Expected invalid dataset_batch_size failure")
 
 
+class SilentModel:
+    def generate(self, audio_path):
+        return FakeOutput(text="")
+
+
+def test_silence_transcribed_as_silence_has_no_errors(tmp_path):
+    samples = [
+        STTEvalSample("quiet", tmp_path / "quiet.wav", ""),
+        STTEvalSample("room", tmp_path / "room.wav", "..."),
+    ]
+    for resume in (False, True):
+        result = run_stt_wer_eval(
+            SilentModel(),
+            samples,
+            tmp_path,
+            dataset_name="silence",
+            skip_existing=resume,
+        )
+        assert (result["wer_micro"], result["wer_macro"]) == (0, 0)
+        assert result["num_samples"] == 2
+    assert "WER micro: 0.000%" in (tmp_path / "summary.txt").read_text()
+
+
+def test_empty_output_is_rejected_when_any_reference_has_words(tmp_path):
+    samples = [
+        STTEvalSample("quiet", tmp_path / "quiet.wav", ""),
+        STTEvalSample("speech", tmp_path / "speech.wav", "hello world"),
+    ]
+    with pytest.raises(RuntimeError, match="hypotheses were empty"):
+        run_stt_wer_eval(SilentModel(), samples, tmp_path, dataset_name="mixed")
+
+
 def test_run_seed_tts_eval_rejects_empty_hypotheses(tmp_path):
     audio_path = tmp_path / "sample.wav"
     audio_path.write_bytes(b"not a real wav")

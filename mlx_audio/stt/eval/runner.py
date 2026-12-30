@@ -143,7 +143,10 @@ def run_stt_wer_eval(
     if not records:
         raise RuntimeError("No Seed-TTS samples were evaluated.")
 
-    if all(not record.get("hypothesis_normalized", "") for record in records):
+    # When no reference has words, as with silence, empty output is correct.
+    if any(record.get("reference_normalized", "") for record in records) and all(
+        not record.get("hypothesis_normalized", "") for record in records
+    ):
         raise RuntimeError("All model hypotheses were empty.")
 
     aggregates = aggregate_wer(wer_results)
