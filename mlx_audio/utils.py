@@ -95,6 +95,7 @@ DEFAULT_ALLOW_PATTERNS = [
     "*.model",
     "*.tiktoken",
     "*.txt",
+    "*.tsv",
     "*.jinja",
     "*.jsonl",
     "*.yaml",
