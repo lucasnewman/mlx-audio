@@ -14,7 +14,7 @@ from mlx_audio.server import app, model_provider
 def speak(monkeypatch):
     with TestClient(app, raise_server_exceptions=False) as client:
 
-        def post(generate, stream):
+        def post(generate, stream, response_format="pcm"):
             model = SimpleNamespace(generate=generate)
             monkeypatch.setattr(model_provider, "load_model", lambda name: model)
             return client.post(
@@ -22,7 +22,7 @@ def speak(monkeypatch):
                 json={
                     "model": "test",
                     "input": "Hello",
-                    "response_format": "pcm",
+                    "response_format": response_format,
                     "stream": stream,
                 },
             )
@@ -35,6 +35,18 @@ def test_speech_without_audio_returns_error(speak, stream):
     response = speak(lambda text, **kwargs: iter(()), stream)
     assert response.status_code == 400
     assert response.json() == {"detail": "No audio generated"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("response_format", ["pcm", "wav"])
+def test_speech_with_zero_samples_returns_error(speak, stream, response_format):
+    def generate(text, **kwargs):
+        yield SimpleNamespace(audio=np.empty(0, dtype=np.float32), sample_rate=24000)
+
+    response = speak(generate, stream, response_format)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "No audio generated"}
+    assert "content-disposition" not in response.headers
 
 
 @pytest.mark.parametrize("stream", [False, True])

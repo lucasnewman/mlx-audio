@@ -883,16 +883,17 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             for result in results:
                 if request.cancel_event.is_set():
                     break
+                # Empty final markers can encode as a header without audio.
+                if result.audio.size == 0:
+                    continue
 
                 if speech_request.stream:
-                    # An empty final chunk would encode as a header without audio.
-                    if result.audio.size > 0:
-                        self._emit_audio(
-                            request,
-                            speech_request,
-                            result.audio,
-                            result.sample_rate,
-                        )
+                    self._emit_audio(
+                        request,
+                        speech_request,
+                        result.audio,
+                        result.sample_rate,
+                    )
                 else:
                     audio_chunks.append(promote_bfloat16_audio(result.audio))
                     if sample_rate is None:
@@ -972,7 +973,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             if sequence_idx < 0 or sequence_idx >= len(requests):
                 continue
             request = requests[sequence_idx]
-            if request.cancel_event.is_set():
+            if request.cancel_event.is_set() or result.audio.size == 0:
                 continue
             audio_chunks_by_sequence[sequence_idx].append(
                 promote_bfloat16_audio(result.audio)

@@ -2364,6 +2364,32 @@ def test_tts_run_batch_joins_bfloat16_chunks():
         assert request.result_queue.get_nowait().kind == "done"
 
 
+def test_tts_run_batch_rejects_only_sequences_without_samples():
+    samples = np.array([100, -200], dtype=np.int16)
+
+    def batch_generate(texts):
+        yield SimpleNamespace(audio=samples, sample_rate=16000, sequence_idx=1)
+        for idx in range(len(texts)):
+            yield SimpleNamespace(
+                audio=mx.zeros((0,)), sample_rate=16000, sequence_idx=idx
+            )
+
+    model = SimpleNamespace(batch_generate=batch_generate)
+    requests = [_tts_inference_request(model, response_format="pcm") for _ in range(2)]
+    server.TTSExecutionAdapter().run_batch(requests)
+
+    empty, valid = requests
+    failure = empty.result_queue.get_nowait()
+    assert failure.kind == "error"
+    assert failure.error.status_code == 400
+    assert failure.error.detail == "No audio generated"
+    assert empty.result_queue.get_nowait().kind == "done"
+    chunk = valid.result_queue.get_nowait()
+    assert chunk.kind == "data"
+    assert chunk.payload == samples.tobytes()
+    assert valid.result_queue.get_nowait().kind == "done"
+
+
 def test_tts_run_batch_uses_generate_config():
     from mlx_audio.server import TTSExecutionAdapter
 
