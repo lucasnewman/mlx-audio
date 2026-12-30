@@ -33,6 +33,13 @@ def _prefer(candidate: tuple[int, int, int, int], best: tuple[int, int, int, int
     )
 
 
+def _rate(edits: int, reference_tokens: int) -> float:
+    """Edits per reference word, or 1.0 for any edits when there are none."""
+    if reference_tokens == 0:
+        return 0.0 if edits == 0 else 1.0
+    return edits / reference_tokens
+
+
 def compute_wer(
     reference: str | Iterable[str], hypothesis: str | Iterable[str]
 ) -> WERResult:
@@ -73,18 +80,13 @@ def compute_wer(
         previous = current
 
     edits, substitutions, deletions, insertions = previous[m]
-    if n == 0:
-        wer = 0.0 if edits == 0 else 1.0
-    else:
-        wer = edits / n
-
     return WERResult(
         substitutions=substitutions,
         deletions=deletions,
         insertions=insertions,
         reference_tokens=n,
         hypothesis_tokens=m,
-        wer=wer,
+        wer=_rate(edits, n),
     )
 
 
@@ -95,15 +97,14 @@ def aggregate_wer(results: Iterable[WERResult]) -> dict:
     total_dels = sum(result.deletions for result in results)
     total_ins = sum(result.insertions for result in results)
     total_edits = total_subs + total_dels + total_ins
-    wer_micro = total_edits / total_ref if total_ref else 0.0
     wer_macro = sum(result.wer for result in results) / len(results) if results else 0.0
 
     return {
-        "wer_micro": wer_micro,
+        "wer_micro": _rate(total_edits, total_ref),
         "wer_macro": wer_macro,
-        "substitution_rate": total_subs / total_ref if total_ref else 0.0,
-        "deletion_rate": total_dels / total_ref if total_ref else 0.0,
-        "insertion_rate": total_ins / total_ref if total_ref else 0.0,
+        "substitution_rate": _rate(total_subs, total_ref),
+        "deletion_rate": _rate(total_dels, total_ref),
+        "insertion_rate": _rate(total_ins, total_ref),
         "total_reference_tokens": total_ref,
         "total_hypothesis_tokens": sum(result.hypothesis_tokens for result in results),
         "total_substitutions": total_subs,
