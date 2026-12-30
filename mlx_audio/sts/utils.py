@@ -38,6 +38,9 @@ MODEL_REMAPPING = {
     "nemotron_reuse": "nemotron_reuse",
     "sam_audio": "sam_audio",
     "samaudio": "sam_audio",
+    "stem_fission": "stem_fission",
+    "stem-fission": "stem_fission",
+    "stemfission": "stem_fission",
 }
 
 
@@ -175,6 +178,7 @@ def load_model(
         "mossformer2_se",
         "deepfilternet",
         "sam_audio",
+        "stem_fission",
         "nemotron_voicechat",
         "nemotron_reuse",
     }:

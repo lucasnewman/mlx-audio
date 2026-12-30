@@ -34,6 +34,10 @@ _LAZY_EXPORTS = {
     "MelRoFormer": "mel_roformer",
     "MelRoFormerConfig": "mel_roformer",
     "MelRoFormerResult": "mel_roformer",
+    # Stem Fission
+    "StemFission": "stem_fission",
+    "StemFissionConfig": "stem_fission",
+    "StemFissionResult": "stem_fission",
 }
 
 _SUBPACKAGES = frozenset(_LAZY_EXPORTS.values())
