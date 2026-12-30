@@ -13,11 +13,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_audio.stt.models.base import STTOutput
-from mlx_audio.stt.utils import (
-    _filter_generate_kwargs,
-    is_tinyasr_source,
-    load_model,
-)
+from mlx_audio.stt.utils import _filter_generate_kwargs, is_tinyasr_source, load_model
 
 
 def parse_args(argv: Optional[List[str]] = None):
