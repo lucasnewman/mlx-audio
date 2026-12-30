@@ -174,6 +174,50 @@ def test_run_stt_wer_eval_preserves_samples_after_limit(tmp_path):
     assert [sample.utt_id for sample in samples] == ["B", "C"]
 
 
+def test_resume_with_shared_utterance_id(tmp_path):
+    samples = list(
+        iter_standard_eval_samples(
+            [
+                {"id": 1699, "path": "first.wav", "text": "hello world"},
+                {"id": 1699, "path": "second.wav", "text": "hello"},
+            ]
+        )
+    )
+    model = FakeModel()
+    run_stt_wer_eval(model, samples, tmp_path, dataset_name="custom", limit=1)
+
+    for expected_skips in (1, 2):
+        summary = run_stt_wer_eval(
+            model, samples, tmp_path, dataset_name="custom", skip_existing=True
+        )
+        assert summary["num_skipped"] == expected_skips
+        assert summary["total_edits"] == 1
+
+    predictions = (tmp_path / "predictions.jsonl").read_text().splitlines()
+    assert [json.loads(line)["audio_path"] for line in predictions] == [
+        "first.wav",
+        "second.wav",
+    ]
+
+
+def test_resume_after_audio_cache_dir_changes(tmp_path):
+    model = FakeModel()
+    for cache_dir in ("first", "second"):
+        sample = SeedTTSSample(
+            utt_id="utt",
+            audio_path=tmp_path / cache_dir / "utt.wav",
+            reference_text="hello world",
+            source_path="en/wavs/utt.wav",
+        )
+        summary = run_stt_wer_eval(
+            model, [sample], tmp_path, dataset_name="seed-tts", skip_existing=True
+        )
+
+    assert summary["num_skipped"] == 1
+    assert len(model.calls) == 1
+    assert len((tmp_path / "predictions.jsonl").read_text().splitlines()) == 1
+
+
 def test_run_stt_wer_eval_accepts_explicit_metrics(tmp_path):
     audio_path = tmp_path / "sample.wav"
     audio_path.write_bytes(b"not a real wav")
