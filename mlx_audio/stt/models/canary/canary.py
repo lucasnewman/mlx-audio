@@ -233,7 +233,7 @@ class Model(nn.Module):
         duration = (
             audio.shape[1] * self.config.preprocessor.hop_length / sr
             if audio.ndim == 3
-            else audio.shape[-1] / sr
+            else audio.size / sr
         )
         mel = self._preprocess_audio(audio)
         if mel.dtype != dtype:
