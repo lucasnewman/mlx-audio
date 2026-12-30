@@ -21,6 +21,7 @@ from mlx_audio.tts.models.libra_tts import Model, ModelConfig
 from mlx_audio.tts.models.libra_tts.libra_tts import (
     LowRankEmbedding,
     LowRankLinear,
+    _gumbel_argmax,
     end_run_on,
     trim_end_blip,
 )
@@ -529,6 +530,13 @@ class TestLibraTTS(unittest.TestCase):
         ctrl_start = len(style_ids) + 3
         self.assertEqual(int(ps.codec_ids[ctrl_start + 2]), 42)  # fr
         self.assertEqual(int(ps.codec_ids[ctrl_start + 4]), 46)  # jon
+
+    def test_gumbel_sampling_respects_mask_when_draw_rounds_to_one(self):
+        # On the first frame of generate(seed=12303), token 2735 draws 1.0.
+        seed = mx.array([(12303 * 1000003) & 0x7FFFFFFF], dtype=mx.uint32)
+        logits = mx.where(mx.arange(3072)[None, :] < 2048, 0.0, -mx.inf)
+        code = _gumbel_argmax(logits, seed, frame=mx.array([0]), group=0)
+        self.assertLess(code.item(), 2048)
 
     def test_zero_temperature_uses_greedy_codes_after_masking(self):
         m = load(self.model_dir, strict=True)

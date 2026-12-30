@@ -55,6 +55,8 @@ def _gumbel_argmax(
     )
     h = _fmix32(_fmix32(h[:, None] ^ tok[None, :]) + _u32(0x6A09E667))
     u = ((h >> 8).astype(mx.float32) + 0.5) / float(1 << 24)
+    # The largest draw rounds to 1.0 in float32, making masked scores NaN.
+    u = mx.minimum(u, 1.0 - 2**-24)
     return mx.argmax(x - mx.log(-mx.log(u)), axis=-1)
 
 
