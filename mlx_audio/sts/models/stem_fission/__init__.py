@@ -9,7 +9,7 @@ from .config import (
     SeparatorConfig,
     StemFissionConfig,
 )
-from .model import Model, StemFission, StemFissionResult
+from .model import Model, StemFission
 
 __all__ = [
     "MODELS",
@@ -20,5 +20,4 @@ __all__ = [
     "SeparatorConfig",
     "StemFission",
     "StemFissionConfig",
-    "StemFissionResult",
 ]

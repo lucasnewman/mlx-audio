@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
 
@@ -21,16 +20,6 @@ from .config import CHANNELS, CHUNK_LENGTH, QUALITY, SAMPLE_RATE, ModelConfig
 from .convert import _separator_group_key, sanitize_array, sanitize_key
 from .encoder import AudioEncoder
 from .separator import Separator
-
-
-@dataclass
-class StemFissionResult:
-    """Result returned by :meth:`Model.separate` (channels-first ``[2, samples]`` stems)."""
-
-    stems: dict[str, mx.array]
-    sample_rate: int
-    duration_seconds: float
-    processing_time_seconds: float
 
 
 class Model(nn.Module):

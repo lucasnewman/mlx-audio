@@ -39,10 +39,18 @@ result = model.generate("song.wav", quality="medium")
 # result.audios maps stem name -> [samples, 2] stereo mx.array at input sample rate
 ```
 
-For Meta's channels-first `[2, samples]` API (and skipping unused separators for ~2.7× faster vocals-only extraction on `v1-Large`):
+`generate` returns an `STSOutput` and accepts a file path or a samples-first array with a `sample_rate`. For a channels-first array, use `separate`. Both methods accept normalized floating-point samples or integer PCM.
+
+On `v1-Large`, requesting only `vocals` skips the drums and bass separators. Requesting `other` runs all three separators to compute the residual.
 
 ```python
-stems = model.separate(waveform_2xN, sample_rate, stems=["vocals", "other"], quality="medium")
+from mlx_audio import audio_io
+from mlx_audio.sts.models.stem_fission import StemFission
+
+model = StemFission.from_pretrained("vanch007/stem-fission-v1-Large-mlx-fp16")
+audio, sample_rate = audio_io.read("song.wav", dtype="float32", always_2d=True)
+stems = model.separate(audio.T, sample_rate, stems=["vocals"], quality="medium")
+vocals = stems["vocals"]  # [2, samples]
 ```
 
 ## Convert Official Weights

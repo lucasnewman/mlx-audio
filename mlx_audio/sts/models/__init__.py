@@ -37,7 +37,6 @@ _LAZY_EXPORTS = {
     # Stem Fission
     "StemFission": "stem_fission",
     "StemFissionConfig": "stem_fission",
-    "StemFissionResult": "stem_fission",
 }
 
 _SUBPACKAGES = frozenset(_LAZY_EXPORTS.values())
