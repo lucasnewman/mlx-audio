@@ -92,6 +92,30 @@ def test_cached_decoder_matches_full_sequence():
         )
 
 
+@pytest.mark.parametrize(
+    "budget, eos, expected",
+    [(0, 3, []), (1, 3, [1]), (3, 4, [1, 2, 3]), (8, 3, [1, 2]), (8, 1, [])],
+)
+def test_chunk_decode_stops_at_eos_or_budget(monkeypatch, budget, eos, expected):
+    model = Model(tiny_config())
+    model.config.eos_token_id = eos
+    prompt = [8, 9]
+    inputs = []
+
+    def decode(self, ids, memory, valid, cache):
+        inputs.append(ids[0].tolist())
+        logits = mx.zeros((1, ids.shape[1], self.config.vocab_size))
+        logits[0, -1, len(inputs)] = 1
+        return logits
+
+    monkeypatch.setattr(Model, "decode", decode)
+    assert model._decode_chunk(prompt, None, None, budget) == expected
+    assert min(budget, eos) <= len(inputs) <= min(budget, eos + 1)
+    if inputs:
+        assert inputs[0] == prompt
+        assert inputs[1:] == [[i] for i in range(1, len(inputs))]
+
+
 def test_ctc_alignment_requires_blank_between_repeated_labels():
     logits = np.full((5, 3), -10.0)
     logits[np.arange(5), [2, 0, 2, 0, 2]] = 10.0
@@ -374,7 +398,13 @@ def test_long_audio_aligns_each_chunk_before_decoding_next(monkeypatch, valid_fr
     monkeypatch.setattr(mx, "clear_cache", lambda: events.append("clear"))
 
     # Two repeated labels require three CTC steps. At most one frame is valid.
-    result = model.generate(mx.zeros(36 * 16000), word_timestamps=True, max_tokens=2)
+    # Two minima tie and the final 100 ms window is outside the search range.
+    audio = mx.ones(36 * 16000)
+    audio[31 * 16000 : 31 * 16000 + 1600] = 0.5
+    audio[33 * 16000 : 33 * 16000 + 1600] = 0.5
+    audio[35 * 16000 - 1600 : 35 * 16000] = 0
+    result = model.generate(audio, word_timestamps=True, max_tokens=2)
+    assert [(s["start"], s["end"]) for s in result.segments] == [(0, 31), (31, 36)]
     assert events == ["features", "align", "clear"] * 2
     assert result.text == "hello hello hello hello"
     assert result.unaligned_words == [{"text": "hello", "index": i} for i in range(4)]
