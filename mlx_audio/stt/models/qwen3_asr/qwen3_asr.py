@@ -999,6 +999,24 @@ class Qwen3ASRModel(nn.Module):
         supported = getattr(config, "support_languages", None)
         return normalize_language(language, supported)
 
+    def _is_truncated_language_header(self, text: str) -> bool:
+        """Only discard buffered text that could still form a known header."""
+        keyword, _, suffix = text.partition(" ")
+        if keyword != "language" or "<asr_text>" in suffix:
+            return False
+        if not suffix:
+            return True
+
+        config = getattr(self, "config", None)
+        supported = (
+            getattr(config, "support_languages", None) or _LANGUAGE_CODES.values()
+        )
+        suffix = suffix.lower()
+        return any(
+            f"{name.lower()}<asr_text>".startswith(suffix)
+            for name in (*supported, "None")
+        )
+
     def extract_language(
         self,
         text: str,
@@ -1776,7 +1794,7 @@ class Qwen3ASRModel(nn.Module):
                 )
 
             detokenizer.finalize()
-            if reading_header and detokenizer.text.startswith("language "):
+            if reading_header and self._is_truncated_language_header(detokenizer.text):
                 token_count = 0
             elif text := detokenizer.last_segment:
                 yield StreamingResult(
