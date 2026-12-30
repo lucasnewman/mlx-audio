@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import sys
 import time
 from collections import deque
@@ -127,6 +128,7 @@ def run_session(
     input_device=None,
     output_device=None,
     playback_buffer=0.1,
+    debug=False,
 ):
     """Play and capture audio until ``frame.done`` or Ctrl-C.
 
@@ -171,6 +173,15 @@ def run_session(
         print(frame.text, end="", flush=True)
 
     try:
+        if debug:
+            mic, speaker = stream.device
+            print(
+                f"[audio] input={mic} {sd.query_devices(mic, 'input')['name']!r} "
+                f"output={speaker} {sd.query_devices(speaker, 'output')['name']!r} "
+                f"rate={stream.samplerate:g}Hz mono buffer={playback_buffer * 1000:.0f}ms",
+                file=sys.stderr,
+                flush=True,
+            )
         print("Preparing the conversation…", file=sys.stderr, flush=True)
         warmup = getattr(session, "warmup", None)
         if callable(warmup):
@@ -186,10 +197,21 @@ def run_session(
             flush=True,
         )
         stream.start()
+        if debug:
+            last_input = time.monotonic()
         while not frame.done:
             audio = bridge.receive(stream)
             if audio is not None:
                 session.feed(audio)
+                if debug:
+                    last_input = time.monotonic()
+            elif debug and time.monotonic() - last_input >= 2:
+                print(
+                    "[mic] No samples received for 2 seconds. Check the input device.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                last_input = time.monotonic()
             pending = None
             while session.frames_ready and not frame.done:
                 frame = session.step_async()
@@ -453,10 +475,31 @@ def run_live(
     input_device=None,
     output_device=None,
     playback_buffer=None,
+    debug=False,
+    silence_gate=True,
+    silence_threshold_db=None,
+    on_delegation=None,
     session_kwargs=None,
 ):
-    """Load a supported live STS model and connect its session to audio devices."""
+    """Connect a live STS model to audio devices.
+
+    For LLaDA, on_delegation receives a completed task as a string in a
+    background thread. It can return a short result, None, or an awaitable
+    resolving to either. Only the model's spoken response is played.
+    """
+    if on_delegation is not None:
+        session_kwargs = {**(session_kwargs or {}), "on_delegation": on_delegation}
+    llada_options = (
+        debug
+        or not silence_gate
+        or silence_threshold_db is not None
+        or "on_delegation" in (session_kwargs or {})
+    )
     if _is_fish(model):
+        if llada_options:
+            raise ValueError(
+                "Debug, silence gate and delegation options require LLaDA3.0-Live"
+            )
         return _run_fish(
             model,
             vad_model,
@@ -484,7 +527,12 @@ def run_live(
         if ref_audio is not None:
             raise ValueError("LLaDA3.0-Live uses a built-in voice")
         session = LiveSession(
-            model, system_prompt=system_prompt, **(session_kwargs or {})
+            model,
+            system_prompt=system_prompt,
+            debug=debug,
+            silence_gate=silence_gate,
+            silence_threshold_db=silence_threshold_db,
+            **(session_kwargs or {}),
         )
         return run_session(
             session,
@@ -492,6 +540,11 @@ def run_live(
             input_device=input_device,
             output_device=output_device,
             playback_buffer=0.35 if playback_buffer is None else playback_buffer,
+            debug=debug,
+        )
+    if llada_options:
+        raise ValueError(
+            "Debug, silence gate and delegation options require LLaDA3.0-Live"
         )
     if getattr(model, "model_type", None) != "haru":
         raise ValueError(
@@ -535,6 +588,19 @@ def _positive_int(value):
     if result < 1:
         raise argparse.ArgumentTypeError("must be a positive integer")
     return result
+
+
+def _delegation_callback(value):
+    module, _, name = value.partition(":")
+    if not module or not name.isidentifier():
+        raise argparse.ArgumentTypeError("expected MODULE:FUNCTION")
+    try:
+        callback = getattr(importlib.import_module(module), name)
+    except (ImportError, AttributeError, ValueError, TypeError) as error:
+        raise argparse.ArgumentTypeError(f"Cannot load {value}: {error}") from error
+    if not callable(callback):
+        raise argparse.ArgumentTypeError(f"{value} is not callable")
+    return callback
 
 
 def parse_args(argv=None):
@@ -584,6 +650,30 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--list-devices", action="store_true", help="List audio devices and exit"
+    )
+    llada = parser.add_argument_group("LLaDA3.0-Live")
+    llada.add_argument(
+        "--debug",
+        action="store_true",
+        help="Log devices, levels, model decisions, delegation text and timing to stderr",
+    )
+    llada.add_argument(
+        "--on-delegation",
+        type=_delegation_callback,
+        metavar="MODULE:FUNCTION",
+        help="Run a trusted Python callback on completed LLaDA task requests",
+    )
+    gate = llada.add_mutually_exclusive_group()
+    gate.add_argument(
+        "--silence-threshold-db",
+        type=float,
+        help="Use a fixed microphone threshold in dBFS (-72 to -6, default: adaptive from -40)",
+    )
+    gate.add_argument(
+        "--no-silence-gate",
+        action="store_false",
+        dest="silence_gate",
+        help="Pass background noise through to the Thinker",
     )
     parser.add_argument("--input-device", type=_device, help="Microphone index or name")
     parser.add_argument("--output-device", type=_device, help="Speaker index or name")

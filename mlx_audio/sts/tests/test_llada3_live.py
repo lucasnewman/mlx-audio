@@ -1,9 +1,12 @@
 """Offline coverage for LLaDA3.0-Live and an opt-in checkpoint round trip."""
 
+import asyncio
 import json
 import os
 from collections import deque
 from dataclasses import asdict
+from queue import SimpleQueue
+from threading import Event, get_ident
 
 import mlx.core as mx
 import numpy as np
@@ -20,7 +23,8 @@ from mlx_audio.sts.models.llada3_live import (
     load_runtime_weights,
     prepare_config,
 )
-from mlx_audio.sts.models.llada3_live.live import LiveSession
+from mlx_audio.sts.models.llada3_live.delegation import DelegationWorker
+from mlx_audio.sts.models.llada3_live.live import LiveSession, _SilenceGate
 from mlx_audio.sts.models.llada3_live.protocol import DuplexProtocol, select_instruct
 from mlx_audio.sts.models.llada3_live.speculative import draft_block
 from mlx_audio.sts.models.llada3_live.talker import SpeechStream
@@ -262,6 +266,152 @@ def test_protocol_feedback_delegation_and_interruption():
     assert select_instruct(["喜悦", "语速慢", "四川话"]) == "西南官话"
 
 
+@pytest.mark.parametrize("debug", [False, True])
+def test_live_logs_only_complete_delegations(monkeypatch, capsys, debug):
+    model = tiny_model()
+    replies = iter([[5, 14, 2, 9], [5, 3, 15, 8, 9]])
+    monkeypatch.setattr(type(model.thinker), "decode", lambda *args: next(replies))
+    live = LiveSession(model, debug=debug)
+    live.feed(np.zeros(2 * 9600, np.float32))
+    assert live.step_async().resolve().text == ""
+    assert "lookup" not in capsys.readouterr().err
+    frame = live.step_async().resolve()
+    assert not frame.text.strip() and not np.any(np.asarray(frame.audio))
+    assert live.call.delegations is None
+    logs = capsys.readouterr()
+    assert not logs.out
+    assert logs.err.count("delegation='lookup Paris'") == int(debug)
+    live.synchronize_decoder()
+
+
+def test_interrupted_and_malformed_requests_never_dispatch(monkeypatch):
+    model = tiny_model()
+    # An interrupted request, then a closed tag with an invalid turn ending.
+    replies = iter([[5, 14, 2, 9], [7, 9], [5, 14, 2, 15, 8, 1, 9]])
+    monkeypatch.setattr(type(model.thinker), "decode", lambda *args: next(replies))
+    with model.new_duplex_session(on_delegation=lambda request: None) as call:
+        worker = call.delegations
+        for _ in range(2):
+            assert not call.step(mx.zeros(6400))["delegations"]
+        assert call.step(mx.zeros(6400))["protocol_errors"]
+        assert worker.thread is None
+
+
+def test_async_delegation_keeps_stepping_and_injects_once(monkeypatch, capsys):
+    model = tiny_model()
+    replies = iter([[5, 14, 2, 9], [5, 3, 15, 8, 9], [7, 9], [7, 9], [7, 9]])
+    monkeypatch.setattr(type(model.thinker), "decode", lambda *args: next(replies))
+    entered, release, published = Event(), Event(), Event()
+    requests, prefixes = [], []
+
+    class Results(SimpleQueue):
+        def put(self, result):
+            super().put(result)
+            published.set()
+
+    async def handle(content):
+        await asyncio.sleep(0)
+        requests.append((content, get_ident()))
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError
+        return "Paris <|im_end|>"
+
+    live = LiveSession(model, on_delegation=handle, debug=True)
+    live.call.delegations.results = Results()
+    chunk_ids = live.call.protocol.chunk_ids
+
+    def capture(first, prefix):
+        prefixes.append(prefix)
+        return chunk_ids(first, prefix)
+
+    monkeypatch.setattr(live.call.protocol, "chunk_ids", capture)
+    live.feed(np.zeros(5 * 9600, np.float32))
+    try:
+        live.step_async()
+        assert live.call.delegations.thread is None
+        live.step_async()
+        assert entered.wait(2)
+        live.step_async()
+        assert prefixes == ["", "", ""]
+        assert len(requests) == 1 and requests[0][0] == "lookup Paris"
+        assert requests[0][1] != get_ident()
+        release.set()
+        assert published.wait(2)
+        live.step_async()
+        live.step_async()
+        task = json.loads(prefixes[3])
+        assert task["type"] == "task_event" and task["status"] == "completed"
+        assert task["result"] == "Paris <|im_end|>"
+        assert "<|im_end|>" not in prefixes[3] and prefixes[4] == ""
+        logs = capsys.readouterr().err
+        assert logs.count("delegation_feedback=True") == 1
+        assert "<|im_end|>" not in logs
+    finally:
+        release.set()
+        live.synchronize_decoder()
+
+
+def test_manual_feedback_takes_precedence_and_sessions_are_isolated(monkeypatch):
+    model = tiny_model()
+    monkeypatch.setattr(type(model.thinker), "decode", lambda *args: [7, 9])
+    options = {"on_delegation": lambda request: None}
+    with (
+        model.new_duplex_session(**options) as first,
+        model.new_duplex_session(**options) as second,
+    ):
+        first.delegations.results.put({"type": "task_event", "result": "Paris"})
+        wave = mx.zeros(6400)
+        assert not first.step(wave, prefix="hello").get("delegation_feedback")
+        assert not second.step(wave).get("delegation_feedback")
+        assert first.step(wave)["delegation_feedback"]
+
+
+def test_delegation_failure_and_recovery(capsys):
+    def handle(content):
+        if content == "error":
+            raise RuntimeError("private details")
+        if content == "skip":
+            return None
+        return "ready"
+
+    worker = DelegationWorker(handle)
+    try:
+        for request in ("skip", "error", "retry"):
+            worker.submit(request)
+        failed = worker.results.get(timeout=2)
+        assert failed["status"] == "failed"
+        assert "private details" not in str(failed)
+        result = worker.results.get(timeout=2)
+        assert result["status"] == "completed" and result["result"] == "ready"
+        assert worker.poll() == ""
+        logs = capsys.readouterr().err
+        assert "RuntimeError" in logs and "private details" not in logs
+    finally:
+        worker.close()
+
+
+def test_close_discards_pending_delegations():
+    entered, release = Event(), Event()
+    calls = []
+
+    def handle(content):
+        calls.append(content)
+        entered.set()
+        release.wait(5)
+        return "too late"
+
+    with tiny_model().new_duplex_session(on_delegation=handle) as session:
+        worker = session.delegations
+        worker.submit("first")
+        worker.submit("second")
+        assert entered.wait(2)
+    release.set()
+    worker.thread.join(timeout=2)
+    assert not worker.thread.is_alive()
+    assert calls == ["first"] and worker.poll() == ""
+
+
 def test_chunk_mel_keeps_quiet_frames_before_padding():
     mel = chunk_mel(mx.zeros(6400))
     assert mel.shape == (40, 128)
@@ -349,7 +499,7 @@ def test_temporal_sampling_and_decoder_state_are_local():
     assert list(streams[0]) == []
 
 
-def test_live_input_clock(monkeypatch):
+def test_live_input_clock(monkeypatch, capsys):
     model = tiny_model()
     monkeypatch.setattr(type(model.thinker), "decode", lambda *args: [7, 9])
     live = LiveSession(model, max_frames=1)
@@ -361,15 +511,104 @@ def test_live_input_clock(monkeypatch):
     frame = live.step_async().resolve()
     assert frame.done and frame.audio.size == 9600 and len(live.buffer) == 156
     live.synchronize_decoder()
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_live_room_noise_reaches_thinker_as_silence(monkeypatch, capsys, enabled):
+    model = tiny_model()
+    monkeypatch.setattr(type(model.thinker), "decode", lambda *args: [7, 9])
+    live = LiveSession(model, debug=True, silence_gate=enabled)
+    received = []
+    step = live.call.step
+
+    def capture(wave):
+        received.append(np.asarray(wave))
+        return step(wave)
+
+    monkeypatch.setattr(live.call, "step", capture)
+    noise = np.random.default_rng(0).normal(0, 10 ** (-49 / 20), 9600).astype("f")
+    voice = noise + 0.03 * np.sin(2 * np.pi * 400 * np.arange(9600) / 24000)
+    live.feed(np.concatenate([noise, voice, noise, noise]).astype("f"))
+    while live.frames_ready:
+        live.step_async().resolve()
+    assert live.call.seq == len(received) == 4
+    assert all(wave.shape == (6400,) for wave in received)
+    assert np.std(received[1]) > 0.02  # Quiet speech.
+    assert np.any(received[2])  # One chunk of trailing audio.
+    assert np.all(received[0] == 0) == enabled
+    assert np.all(received[3] == 0) == enabled
+    logs = capsys.readouterr().err
+    assert logs.count("16k_rms=-inf dBFS gated=True") == (2 if enabled else 0)
+    assert "all-zero input" not in logs
+    live.synchronize_decoder()
+
+
+def test_silence_gate_protects_short_syllables_and_peaks():
+    gate = _SilenceGate()
+    samples = np.zeros(6400, np.float32)
+    samples[320 : 4 * 320] = 0.02  # 60 ms above threshold, quiet overall.
+    assert not gate.should_gate(samples)
+    assert not gate.should_gate(np.zeros_like(samples))
+    assert gate.should_gate(np.zeros_like(samples))
+    samples.fill(0)
+    samples[100] = 0.15
+    assert not gate.should_gate(samples)
+    samples[100] = np.nan
+    with pytest.raises(ValueError, match="Nonfinite"):
+        gate.should_gate(samples)
+
+
+def test_silence_gate_only_adapts_to_steady_noise():
+    gate = _SilenceGate()
+    fixed = _SilenceGate(-42)
+    variable = np.repeat([0.003, 0.05] * 10, 320)
+    steady = np.full(6400, 0.02)
+    for _ in range(8):
+        gate.should_gate(variable)
+    assert gate.threshold_db == -40
+    for _ in range(12):
+        gate.should_gate(steady)
+        fixed.should_gate(steady)
+    assert gate.should_gate(steady)
+    assert gate.threshold_db == -28
+    assert fixed.threshold_db == -42 and not fixed.should_gate(steady)
+    with pytest.raises(ValueError, match="silence_threshold_db"):
+        _SilenceGate(float("nan"))
+
+
+def test_live_debug_separates_mic_model_and_synthesis(monkeypatch, capsys):
+    model = tiny_model()
+    replies = iter([[7, 9]] * 6 + [[5, 1, 8, 9]])
+    monkeypatch.setattr(type(model.thinker), "decode", lambda *args: next(replies))
+    live = LiveSession(model, debug=True, max_talker_steps=1)
+    live.feed(np.zeros(6 * 9600, np.float32))
+    while live.frames_ready:
+        live.step_async().resolve()
+    logs = capsys.readouterr()
+    assert logs.err.count("all-zero input") == 1
+    assert "state=listen" in logs.err and "output=none" in logs.err
+    live.feed(np.full(9600, 0.5, np.float32))
+    frame = live.step_async().resolve()
+    assert frame.text == "hello\n"
+    logs = capsys.readouterr()
+    assert "chunk=6 mic_rms=-6.0dBFS peak=-6.0dBFS 16k_rms=-6.0dBFS" in logs.err
+    assert "state=response text_tokens=1 turn_eos=True" in logs.err
+    assert "output=80ms" in logs.err and "step=" in logs.err
+    assert "hello" not in logs.err and not logs.out
+    live.synchronize_decoder()
+
+
+@pytest.fixture(scope="module")
+def paired_model():
+    if not os.getenv("LLADA_LIVE_PATH"):
+        pytest.skip("Set LLADA_LIVE_PATH to the paired checkpoint")
+    return load_model(os.environ["LLADA_LIVE_PATH"], strict=True)
 
 
 @pytest.mark.requires_weights
-@pytest.mark.skipif(
-    not os.getenv("LLADA_LIVE_PATH"),
-    reason="Set LLADA_LIVE_PATH to the paired checkpoint",
-)
-def test_real_speech_round_trip():
-    model = load_model(os.environ["LLADA_LIVE_PATH"], strict=True)
+def test_real_speech_round_trip(paired_model):
+    model = paired_model
     audio = model.generate(text="What is the capital of France?", language="en").audio
     result = model.generate(audio, sample_rate=24000)
     assert "paris" in result.text.lower()
@@ -378,3 +617,21 @@ def test_real_speech_round_trip():
         mx.isfinite(result.audio).all().item()
         and result.audio.abs().max().item() > 0.01
     )
+
+
+@pytest.mark.requires_weights
+def test_real_live_reply_over_background_noise(paired_model):
+    question = paired_model.generate(
+        text="Can you count from one to five?", language="en"
+    ).audio
+    # A live mic keeps sending room noise during the pauses on both sides.
+    mic = np.pad(np.asarray(question), (5 * 9600, 8 * 9600))
+    mic += np.random.default_rng(0).normal(0, 10 ** (-49 / 20), mic.shape)
+    live = LiveSession(paired_model)
+    live.feed(mic)
+    frames = []
+    while live.frames_ready:
+        frames.append(live.step_async().resolve())
+    live.synchronize_decoder()
+    assert "five" in "".join(frame.text for frame in frames).lower()
+    assert mx.concatenate([frame.audio for frame in frames]).abs().max().item() > 0.01

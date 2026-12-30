@@ -278,6 +278,29 @@ def test_live_loop_preserves_audio_order_and_drains(audio_driver, capsys, frames
     assert "[audio]" not in logs.err and "[mic]" not in logs.err
 
 
+def test_debug_reports_opened_devices_and_missing_input(
+    audio_driver, monkeypatch, capsys
+):
+    receive = live._LiveAudio.receive
+    stalled = True
+
+    def simulate_stall(self, stream, **kwargs):
+        nonlocal stalled
+        if stalled:
+            stalled = False
+            return None
+        return receive(self, stream, **kwargs)
+
+    monkeypatch.setattr(live._LiveAudio, "receive", simulate_stall)
+    clock = iter([0, 2])
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: next(clock, 2)))
+    live.run_session(FakeSession(), 1000, debug=True)
+    logs = capsys.readouterr()
+    assert "[audio] input=2 'Test input 2' output=3 'Test output 3'" in logs.err
+    assert "No samples received" in logs.err
+    assert logs.out == "frame0 frame1 frame2 \n"
+
+
 @pytest.mark.parametrize("failure", ["start", "step", "decode", "interrupt"])
 def test_live_loop_closes_devices_on_failure(audio_driver, failure):
     session = FakeSession(fail=failure)
@@ -330,6 +353,70 @@ def test_cli_reads_prompt_and_passes_options(tmp_path, monkeypatch):
         "meanflow_steps": 4,
     }
     assert captured["ref_audio"] == "voice.wav"
+
+
+@pytest.mark.parametrize(
+    ("args", "threshold"),
+    [
+        ([], -40),
+        (["--silence-threshold-db", "-45"], -45),
+        (["--no-silence-gate"], None),
+    ],
+)
+def test_llada_debug_cli(monkeypatch, args, threshold):
+    from mlx_audio.sts import utils
+
+    model = SimpleNamespace(
+        model_type="llada3_live",
+        sample_rate=24000,
+        config=SimpleNamespace(talker=True),
+        new_duplex_session=lambda system_prompt: None,
+    )
+    monkeypatch.setattr(utils, "load_model", lambda path, strict: model)
+
+    def run(session, sample_rate, **options):
+        assert session.debug and options["debug"]
+        assert options["input_device"] == 4
+        if threshold is None:
+            assert session.gate is None
+        else:
+            assert session.gate.threshold_db == threshold
+            assert session.gate.automatic == (not args)
+        return live.LiveStats(1, 0)
+
+    monkeypatch.setattr(live, "run_session", run)
+    live.main(["--model", "local/model", "--debug", "--input-device", "4", *args])
+
+
+def test_llada_cli_loads_delegation_callback(tmp_path, monkeypatch):
+    from mlx_audio.sts import utils
+
+    (tmp_path / "flight_demo.py").write_text(
+        "def handle(request):\n    return 'Found ' + request\n", encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    model = SimpleNamespace(
+        model_type="llada3_live",
+        sample_rate=24000,
+        config=SimpleNamespace(talker=True),
+        new_duplex_session=lambda **kwargs: SimpleNamespace(**kwargs),
+    )
+    monkeypatch.setattr(utils, "load_model", lambda path, strict: model)
+
+    def run(session, sample_rate, **options):
+        assert not session.debug
+        assert session.call.on_delegation("flight") == "Found flight"
+        return live.LiveStats(1, 0)
+
+    monkeypatch.setattr(live, "run_session", run)
+    live.main(["--model", "local/model", "--on-delegation", "flight_demo:handle"])
+
+
+@pytest.mark.parametrize("value", ["missing_function", "sys:version", "sys:missing"])
+def test_cli_rejects_invalid_delegation_callback(value):
+    with pytest.raises(SystemExit) as exc:
+        live.parse_args(["--on-delegation", value])
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "1.5"])

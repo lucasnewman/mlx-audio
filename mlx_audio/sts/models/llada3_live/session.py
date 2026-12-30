@@ -4,6 +4,7 @@ from collections import deque
 
 import mlx.core as mx
 
+from .delegation import DelegationCallback, DelegationWorker
 from .protocol import DuplexProtocol, select_instruct, session_prompt
 from .talker import SpeechStream, language_name
 
@@ -29,6 +30,7 @@ class DuplexSession:
         top_k=None,
         top_p=None,
         max_talker_steps=None,
+        on_delegation: DelegationCallback | None = None,
     ):
         if mode not in ("ar", "self_spec"):
             raise ValueError("Expected mode 'ar' or 'self_spec'")
@@ -48,6 +50,9 @@ class DuplexSession:
             "max_talker_steps": max_talker_steps,
         }
         self.speech = None
+        self.delegations = (
+            DelegationWorker(on_delegation) if on_delegation is not None else None
+        )
         self.speech_limited = False
         self.attributes = []
         self.seq = 0
@@ -79,7 +84,18 @@ class DuplexSession:
         wave = mx.array(audio, dtype=mx.float32)
         if wave.shape != (CHUNK_SAMPLES,) or not mx.all(mx.isfinite(wave)).item():
             raise ValueError("Expected exactly 6400 finite samples at 16 kHz")
-        ids, start = self.protocol.chunk_ids(self.seq == 0, prefix)
+        # Let a spoken acknowledgement finish before prompting a new reply.
+        # Explicit feedback takes precedence and leaves queued results intact.
+        feedback = ""
+        if (
+            self.delegations is not None
+            and not prefix
+            and self.speech is None
+            and not self.protocol.active
+            and not self.protocol.depth
+        ):
+            feedback = self.delegations.poll()
+        ids, start = self.protocol.chunk_ids(self.seq == 0, prefix or feedback)
         if self.length + len(ids) + self.reserve > self.capacity:
             raise ValueError("Context exhausted. Open a new session")
         try:
@@ -92,10 +108,16 @@ class DuplexSession:
             self.length += len(ids) + len(tokens)
             event = self.protocol.parse(tokens)
             event.update(seq=self.seq, cache_tokens=self.length, audio=None)
+            if feedback:
+                event["delegation_feedback"] = True
             self.seq += 1
             if event["protocol_errors"]:
                 self.close()
-            elif not self.text_only:
+                return event
+            if self.delegations is not None:
+                for request in event["delegations"]:
+                    self.delegations.submit(request["content"])
+            if not self.text_only:
                 self._route(event)
                 event["audio"] = self.read_audio(5)
             return event
@@ -147,6 +169,9 @@ class DuplexSession:
         return mx.concatenate(frames) if frames else None
 
     def close(self):
+        if self.delegations is not None:
+            self.delegations.close()
+            self.delegations = None
         self.speech = self.cache = None
         self.history.clear()
 

@@ -15,6 +15,35 @@ Keep speaking during playback to interrupt. Press Ctrl-C to end the call.
 python -m mlx_audio.sts.live --model inclusionAI/LLaDA3.0-Live
 ```
 
+The Thinker can keep listening indefinitely if it hears room noise between
+words. The live CLI adapts the [upstream microphone gate](https://github.com/inclusionAI/LLaDA3.0-Live/blob/HEAD/web/audio_input.py)
+to raw microphone levels. It starts at −40 dBFS, adjusts to steady background
+noise and keeps one 400 ms chunk after speech to preserve word endings. It
+sends digital silence for quiet chunks so the conversation clock keeps running.
+Direct calls to `step()` and recorded-file generation use the supplied audio unchanged.
+
+### Troubleshoot microphone input
+
+Add `--debug` to show the opened devices and one line per 400 ms on stderr.
+Use `python -m mlx_audio.sts.live --list-devices` to find another microphone,
+then select it with `--input-device INDEX`.
+
+- `mic_rms` measures the raw microphone. If it stays at `-inf` during speech,
+  check the device, mute and microphone permission.
+- `16k_rms` measures what reaches the Thinker. Expect `gated=False` during speech
+  and `gated=True` with `16k_rms=-inf` during pauses. If quiet speech gets
+  gated, try a lower fixed threshold like `--silence-threshold-db -45`. If
+  room noise keeps getting through, try `--silence-threshold-db -35`.
+  Use `--no-silence-gate` to compare with raw input.
+- `state=listen` can also occur in silence. A growing `cache` means the Thinker
+  is processing chunks. Watch for `state=response` and `text_tokens` after you pause.
+- `delegation=` shows the complete background request once its closing tag arrives.
+  A request can span several chunks with `text_tokens=0`. Debug logs can contain
+  sensitive request details.
+- `output` shows the duration and level of synthesized audio before silence
+  padding. If there is output but you hear nothing, check `--output-device`.
+  Repeated `step` times above 400 ms mean inference is falling behind capture.
+
 ## Answer a recorded question
 
 ```bash
@@ -67,12 +96,46 @@ cancels pending synthesis. Continue sending audio after `turn_eos` while the
 Talker finishes speaking. For offline playback, `call.read_audio()` drains
 the remaining speech after the text turn ends.
 
-`event["delegations"]` contains completed requests as dictionaries with a
-`content` field. The model keeps task text out of the audio and never runs
-external actions. Applications can validate requests and send results with
-`call.step(chunk, prefix=feedback)`. Set `system_prompt="para"` for the
-checkpoint's expressive speech preset, `"gui"` for delegation, or supply a
-custom prompt. Some GUI turns contain only a delegation.
+## Handle background requests
+
+The default prompt lets the model acknowledge a request aloud and then
+delegate it in natural language. The `gui` preset can delegate without
+speaking. The `para` preset is for expressive speech. Each completed request
+appears in `event["delegations"]` as a dictionary with a `content` field.
+Without a callback, no task runs.
+
+Pass a regular or async Python function as `on_delegation` to `run_live` or
+`model.new_duplex_session`. The function receives the request string. Return a
+short text result for the model to speak about, or `None` to skip feedback.
+From the repository root, try the [mock flight lookup](../../../../examples/llada3_live_delegation.py)
+and ask for the fastest flight from San Francisco to New York.
+
+```bash
+python -m mlx_audio.sts.live --model inclusionAI/LLaDA3.0-Live \
+    --debug --on-delegation examples.llada3_live_delegation:handle
+```
+
+The CLI imports the named Python function. Use a trusted module. The same
+callback works directly in Python.
+
+```python
+from examples.llada3_live_delegation import handle
+from mlx_audio.sts.live import run_live
+
+run_live("inclusionAI/LLaDA3.0-Live", on_delegation=handle, debug=True)
+```
+
+Each session runs callbacks in order on a background thread. Keep supplying
+audio during the lookup. The session wraps each result as a `task_event`
+and adds it to a later audio chunk after the current reply finishes.
+`delegation_feedback=True` marks that chunk in debug logs. If a callback
+raises, the model gets a failure event without exception details. Closing
+the session discards pending requests and ignores late results. An in-flight
+callback may still finish, so set timeouts on external services.
+
+Validate model-generated requests before acting on them, especially dates,
+names and numbers. If your application handles `event["delegations"]` itself,
+omit the callback and use `call.step(chunk, prefix=feedback)` to send feedback.
 
 ## Synthesize text
 
