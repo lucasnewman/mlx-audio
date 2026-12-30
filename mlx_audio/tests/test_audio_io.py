@@ -490,6 +490,22 @@ class TestAudioIOFormats:
 class TestAudioIOEdgeCases:
     """Test edge cases and error handling."""
 
+    @pytest.mark.parametrize("format", ["pcm", "wav", "flac"])
+    @pytest.mark.parametrize("position", [0, 4])
+    def test_write_replaces_bytesio_contents(self, format, position):
+        if format == "flac" and not FFMPEG_AVAILABLE:
+            pytest.skip("ffmpeg not installed")
+        samples = np.array([7, 8], dtype=np.int16)
+        fresh = io.BytesIO()
+        write(fresh, samples, 16000, format=format)
+
+        reused = io.BytesIO(b"\xff" * 16384)
+        reused.seek(position)
+        write(reused, samples, 16000, format=format)
+
+        assert reused.tell() == 0
+        assert reused.read() == fresh.getvalue()
+
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_clipping(self, tmp_path):
         """Test that values outside [-1, 1] are clipped."""

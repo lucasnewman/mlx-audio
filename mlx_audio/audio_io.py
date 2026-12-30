@@ -574,6 +574,14 @@ def _get_ffmpeg_path() -> str:
     return ffmpeg_path
 
 
+def _write_bytesio(output: io.BytesIO, data: bytes) -> None:
+    """Replace the entire recording, as opening a path in wb mode does."""
+    output.seek(0)
+    output.write(data)
+    output.truncate()
+    output.seek(0)
+
+
 def _encode_ffmpeg(
     data: np.ndarray,
     samplerate: int,
@@ -642,8 +650,7 @@ def _encode_ffmpeg(
         )
         if result.returncode != 0:
             raise RuntimeError(f"ffmpeg failed: {result.stderr.decode()}")
-        output.write(result.stdout)
-        output.seek(0)
+        _write_bytesio(output, result.stdout)
     else:
         cmd.append(str(output))
         result = subprocess.run(
@@ -664,7 +671,8 @@ def write(
     """Write audio data to a file.
 
     Args:
-        file: Path to the output file or a BytesIO object.
+        file: Path to the output file or a BytesIO object. A BytesIO is
+            overwritten and rewound to the start.
         data: Mono samples or (samples, channels) audio. Integer arrays use
               their dtype's full PCM range. Python integer lists and tuples
               contain signed 16-bit PCM sample values.
@@ -739,8 +747,7 @@ def write(
         pcm_bytes = samples_flat.tobytes()
 
         if isinstance(file, io.BytesIO):
-            file.write(pcm_bytes)
-            file.seek(0)
+            _write_bytesio(file, pcm_bytes)
         else:
             with open(file, "wb") as f:
                 f.write(pcm_bytes)
@@ -773,8 +780,7 @@ def write(
             try:
                 miniaudio.wav_write_file(tmp_path, sound)
                 with open(tmp_path, "rb") as f:
-                    file.write(f.read())
-                file.seek(0)
+                    _write_bytesio(file, f.read())
             finally:
                 import os
 
