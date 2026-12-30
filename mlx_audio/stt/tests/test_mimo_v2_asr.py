@@ -246,7 +246,9 @@ def test_log_mel_spectrogram_uses_periodic_hann_window():
         )
         return np.log(np.maximum(magnitude @ filters.T, 1e-7)).T
 
-    actual = np.asarray(log_mel_spectrogram(mx.array(audio)))
+    # Metal can use TF32 for the mel projection, exceeding the window check's tolerance.
+    with mx.stream(mx.cpu):
+        actual = np.asarray(log_mel_spectrogram(mx.array(audio)))
 
     n = np.arange(n_fft)
     periodic = 0.5 - 0.5 * np.cos(2 * np.pi * n / n_fft)
