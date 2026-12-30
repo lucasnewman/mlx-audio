@@ -341,6 +341,49 @@ def test_timestamp_rules_track_each_batch_row_after_prefix(monkeypatch):
 def test_clip_timestamps_decode_only_requested_audio(
     monkeypatch, clips, tokens, expected
 ):
+    result, _ = _decode_clips(monkeypatch, clips, [tokens] * len(expected))
+
+    assert [(s["start"], s["end"]) for s in result.segments] == expected
+
+
+@pytest.mark.parametrize(
+    "completed",
+    [
+        # The second segment starts exactly at the clip end.
+        [100, 5, 110, 110, 6, 119],
+        # A gap puts the second start beyond the clip end.
+        [100, 5, 106, 112, 6, 119],
+        # Both starts are in the padding.
+        [111, 5, 115, 115, 6, 119],
+    ],
+)
+def test_clip_preserves_text_and_prompt_when_timestamps_collapse(
+    monkeypatch, completed
+):
+    result, prompts = _decode_clips(monkeypatch, "1,1.2,2,3", [completed, [7]])
+
+    assert result.text == "567"
+    assert prompts == [[], completed]
+    assert [(s["start"], s["end"], s["text"]) for s in result.segments] == [
+        (1.0, 1.2, "56"),
+        (2.0, 3.0, "7"),
+    ]
+
+
+def test_clip_merges_only_completed_text_in_padding(monkeypatch):
+    # Keep the first boundary, merge the next two segments, and ignore unfinished 8.
+    tokens = [100, 5, 105, 105, 6, 112, 112, 7, 118, 118, 8]
+    result, prompts = _decode_clips(monkeypatch, "0,0.2,1,2", [tokens, [9]])
+
+    assert prompts == [[], tokens[:-2]]
+    assert [(s["start"], s["end"], s["text"]) for s in result.segments] == [
+        (0.0, 0.1, "5"),
+        (0.1, 0.2, "67"),
+        (1.0, 2.0, "9"),
+    ]
+
+
+def _decode_clips(monkeypatch, clips, outputs):
     from mlx_audio.stt.models.whisper.decoding import DecodingResult
     from mlx_audio.stt.models.whisper.whisper import Model, ModelDimensions
 
@@ -357,15 +400,17 @@ def test_clip_timestamps_decode_only_requested_audio(
         n_text_layer=1,
     )
     tokenizer = SimpleNamespace(
-        eot=99, timestamp_begin=100, decode=lambda tokens: "".join(map(str, tokens))
+        eot=99,
+        timestamp_begin=100,
+        decode=lambda tokens: "".join(str(t) for t in tokens if t < 99),
     )
 
-    calls = 0
+    prompts = []
 
     def decode(self, mel, options):
-        nonlocal calls
-        calls += 1
-        assert calls <= len(expected), "decoded another window past the clip boundary"
+        assert len(prompts) < len(outputs), "decoded past the clip boundary"
+        tokens = outputs[len(prompts)]
+        prompts.append(options.prompt)
         return DecodingResult(
             audio_features=None,
             language="en",
@@ -383,5 +428,4 @@ def test_clip_timestamps_decode_only_requested_audio(
     monkeypatch.setattr(Model, "decode", decode)
 
     result = Model(dims).generate(None, language="en", clip_timestamps=clips)
-
-    assert [(s["start"], s["end"]) for s in result.segments] == expected
+    return result, prompts

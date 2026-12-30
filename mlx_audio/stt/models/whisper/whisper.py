@@ -1240,22 +1240,34 @@ class Model(nn.Module):
                         True,
                     ]
 
-                    consecutive = np.where(
-                        np.logical_and(timestamp_tokens[:-1], timestamp_tokens[1:])
-                    )[0]
-                    consecutive += 1
-                    if len(consecutive) > 0:
-                        # if the output contains two consecutive timestamp tokens
-                        slices = consecutive.tolist()
-                        if single_timestamp_ending:
-                            slices.append(len(tokens))
+                    # Each timestamp pair marks the start of a new segment.
+                    boundaries = (
+                        np.flatnonzero(timestamp_tokens[:-1] & timestamp_tokens[1:]) + 1
+                    )
+                    if boundaries.size:
+                        if not single_timestamp_ending:
+                            # Leave unfinished text for the next window.
+                            tokens = tokens[: boundaries[-1]]
+                            boundaries = boundaries[:-1]
 
-                        last_slice = 0
-                        for current_slice in slices:
-                            sliced_tokens = tokens[last_slice:current_slice]
+                        if not word_timestamps:
+                            # Keep text starting in padding with the preceding segment.
+                            # Word alignment can recover these boundaries independently.
+                            starts = tokens[boundaries] - tokenizer.timestamp_begin
+                            boundaries = boundaries[
+                                starts * input_stride < segment_size
+                            ]
+
+                        for sliced_tokens in np.split(tokens, boundaries):
                             start_timestamp_pos = (
                                 sliced_tokens[0].item() - tokenizer.timestamp_begin
                             )
+                            if (
+                                not word_timestamps
+                                and start_timestamp_pos * input_stride >= segment_size
+                            ):
+                                # No predicted start fits. Use the entire unpadded window.
+                                start_timestamp_pos = 0
                             end_timestamp_pos = (
                                 sliced_tokens[-1].item() - tokenizer.timestamp_begin
                             )
@@ -1269,19 +1281,13 @@ class Model(nn.Module):
                                     result=result,
                                 )
                             )
-                            last_slice = current_slice
 
                         if single_timestamp_ending:
                             # single timestamp at the end means no speech after the last timestamp.
                             seek += segment_size
                         else:
-                            # otherwise, ignore the unfinished segment and seek to the last timestamp
-                            last_timestamp_pos = (
-                                tokens[last_slice - 1].item()
-                                - tokenizer.timestamp_begin
-                            )
                             # A timestamp in the padding must not skip the next clip.
-                            seek += min(last_timestamp_pos * input_stride, segment_size)
+                            seek += min(end_timestamp_pos * input_stride, segment_size)
                     else:
                         duration = segment_duration
                         timestamps = tokens[timestamp_tokens.nonzero()[0]]
