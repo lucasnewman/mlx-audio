@@ -517,6 +517,10 @@ class TestLibraTTS(unittest.TestCase):
         for text, expected in (
             ("Add 1 1/2 tsp. of salt.", "Add 1 and one half teaspoons of salt."),
             ("Add 1-1/2 tbsp. oil", "Add 1 and one half tablespoons oil"),
+            ("1 tsp. + 1-1/2 cups", "1 teaspoon + 1 and one half cups"),
+            ("1-1/2 tsp. + 1 tsp.", "1 and one half teaspoons + 1 teaspoon"),
+            ("1-1/2-inch screws", "1 and one half-inch screws"),
+            ("1 1/2 = 1.5", "1 and one half = 1.5"),
             ("2 1/4 cup milk", "2 and one quarter cup milk"),
             ("1-1 1/2 cups", "1-1 and one half cups"),
             ("5 3/4 inches wide", "5 and three quarters inches wide"),
@@ -530,6 +534,22 @@ class TestLibraTTS(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assertEqual(normalize_v2(text, "en"), expected)
+
+    def test_mixed_numbers_preserve_subtraction(self):
+        for text, expected in (
+            ("1-1/2 = 0.5", "1-one half = 0.5"),
+            ("0.5=1-1/2", "0.5=1-one half"),
+            ("(3-1/2) × 4", "(3-one half) × 4"),
+            ("2-1/2-1/4", "2-one half-one quarter"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(normalize_v2(text, "en"), expected)
+
+    def test_fraction_after_iso_date_is_not_a_mixed_number(self):
+        self.assertEqual(
+            normalize_v2("By 2026-03-01 3/4 of the work was done.", "en"),
+            "By 2026-03-01 three quarters of the work was done.",
+        )
 
     def test_prompt_layout_plain_and_styled(self):
         cfg = self.model.config
