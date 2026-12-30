@@ -1,9 +1,12 @@
+import json
 from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
+from mlx_audio.stt import load
 from mlx_audio.stt.models.whisper import timing, whisper
 from mlx_audio.stt.models.whisper.decoding import DecodingResult
 from mlx_audio.stt.models.whisper.whisper import AudioEncoder, Model, ModelDimensions
@@ -110,3 +113,40 @@ def test_generate_reuses_audio_features_for_word_timestamps(monkeypatch, dtype):
     assert [
         [word["word"] for word in segment["words"]] for segment in result.segments
     ] == [[" hello"], [" hello"]]
+
+
+def test_load_npz_alignment_heads(tmp_path, monkeypatch):
+    dims = ModelDimensions(8, 6, 16, 2, 1, 64, 40, 16, 2, 2)
+    weights = dict(tree_flatten(Model(dims).parameters()))
+    heads = [[0, 1], [1, 0]]
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "whisper", **vars(dims)})
+    )
+    mx.savez(
+        str(tmp_path / "weights.npz"),
+        alignment_heads=mx.array(heads, dtype=mx.int64),
+        **weights,
+    )
+    monkeypatch.setattr(whisper, "_load_processor", lambda *args: None)
+
+    model = load(tmp_path, strict=True)
+    assert model.alignment_heads.tolist() == heads
+    assert mx.issubdtype(model.alignment_heads.dtype, mx.integer)
+
+    # Explicit generation settings still take precedence.
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"alignment_heads": [[0, 0]]})
+    )
+    assert load(tmp_path).alignment_heads.tolist() == [[0, 0]]
+
+
+@pytest.mark.parametrize(
+    "heads", [[], [0, 1], [[0.5, 1]], [[-1, 0]], [[2, 0]], [[0, 2]]]
+)
+def test_invalid_checkpoint_alignment_heads_keep_defaults(heads):
+    model = Model(ModelDimensions(8, 6, 16, 2, 1, 64, 40, 16, 2, 2))
+    default = model.alignment_heads
+    with pytest.warns(UserWarning, match="alignment_heads"):
+        weights = model.sanitize({"alignment_heads": mx.array(heads)})
+    assert "alignment_heads" not in weights
+    assert model.alignment_heads is default

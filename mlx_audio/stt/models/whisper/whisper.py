@@ -682,6 +682,23 @@ class Model(nn.Module):
                 " alignment_head information"
             )
 
+    def _load_alignment_heads(self, value: mx.array):
+        # Exclude malformed pairs before they can index the cross-attention maps.
+        if (
+            value.ndim == 2
+            and value.shape[0] > 0
+            and value.shape[1] == 2
+            and mx.issubdtype(value.dtype, mx.integer)
+            and all(
+                0 <= layer < self.dims.n_text_layer
+                and 0 <= head < self.dims.n_text_head
+                for layer, head in value.tolist()
+            )
+        ):
+            self._alignment_heads = value
+        else:
+            warnings.warn("Ignoring invalid alignment_heads in Whisper weights")
+
     def sanitize(self, weights: dict) -> dict:
         """Sanitize weights for MLX compatibility.
 
@@ -743,6 +760,11 @@ class Model(nn.Module):
                 if "conv1.weight" in k or "conv2.weight" in k:
                     if v.ndim == 3:
                         v = v.transpose(0, 2, 1)
+
+            # Legacy weights.npz stores timestamp metadata alongside parameters.
+            if k == "alignment_heads":
+                self._load_alignment_heads(v)
+                continue
 
             # Convert to model dtype
             if v.dtype != self.dtype and v.dtype != mx.uint32:
