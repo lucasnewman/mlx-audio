@@ -24,7 +24,7 @@ class AudioFeatureExtractor(nn.Module):
 
     def __call__(self, audio: mx.array) -> mx.array:
         audio = audio.reshape(-1).astype(mx.float32)
-        window = hanning(self.n_fft)
+        window = hanning(self.n_fft, periodic=True)
         freqs = stft(audio, window=window, n_fft=self.n_fft, hop_length=self.hop_length)
         magnitudes = freqs[:-1, :].abs().square()
         filters = mel_filters(
