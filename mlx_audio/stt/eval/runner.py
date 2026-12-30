@@ -10,6 +10,7 @@ from typing import Any, Iterable, Optional, TypeVar, Union
 import mlx.nn as nn
 from tqdm import tqdm
 
+from mlx_audio import audio_io
 from mlx_audio.stt.utils import _filter_generate_kwargs, load_model
 
 from .normalize import normalize_for_wer
@@ -295,16 +296,9 @@ def _wer_result_from_record(record: dict[str, Any]) -> WERResult:
 
 
 def _audio_duration_seconds(path: Path) -> Optional[float]:
-    import miniaudio
-
     try:
-        try:
-            info = miniaudio.get_file_info(str(path))
-        except miniaudio.DecodeError:
-            # Cached WAV files can lack a file extension.
-            info = miniaudio.wav_get_file_info(str(path))
-        return info.num_frames / info.sample_rate if info.num_frames else None
-    except (miniaudio.MiniaudioError, OSError, ValueError, ZeroDivisionError):
+        return audio_io.info(path).duration or None
+    except (OSError, RuntimeError, ValueError):
         return None
 
 

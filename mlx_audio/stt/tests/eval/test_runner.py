@@ -30,18 +30,27 @@ class FakeModel:
         return FakeOutput(text="hello world")
 
 
-@pytest.mark.parametrize("suffix", ["wav", "flac"])
-def test_rtf_includes_all_audio_when_resuming(tmp_path, suffix):
+@pytest.mark.parametrize(
+    "filename, fmt",
+    [
+        ("stereo.wav", "wav"),
+        ("stereo.flac", "flac"),
+        ("cached", "flac"),
+        ("stereo.ogg", "ogg"),
+    ],
+)
+def test_rtf_includes_all_audio_when_resuming(tmp_path, filename, fmt):
     pcm = tmp_path / "pcm"
-    stereo = tmp_path / f"stereo.{suffix}"
-    wavfile.write(pcm, 8000, np.zeros(8000, dtype=np.int16))
+    stereo = tmp_path / filename
+    write(pcm, np.zeros(8000, dtype=np.int16), 8000, format="wav")
     audio = np.zeros((32000, 2), dtype=np.float32)
-    if suffix == "flac":
-        if not shutil.which("ffmpeg"):
-            pytest.skip("ffmpeg required to encode FLAC")
-        write(stereo, audio, 16000, format="flac")
-    else:
+    if fmt == "wav":
+        # The shared writer converts float input to 16-bit PCM.
         wavfile.write(stereo, 16000, audio)
+    else:
+        if not shutil.which("ffmpeg"):
+            pytest.skip(f"ffmpeg required to encode {fmt}")
+        write(stereo, audio, 16000, format=fmt)
 
     samples = [STTEvalSample(p.name, p, "hello world") for p in (pcm, stereo)]
     model = FakeModel()
@@ -56,12 +65,13 @@ def test_rtf_includes_all_audio_when_resuming(tmp_path, suffix):
 
 def test_rtf_is_unavailable_when_one_duration_is_unknown(tmp_path):
     pcm = tmp_path / "pcm.wav"
-    wavfile.write(pcm, 8000, np.zeros(8000, dtype=np.int16))
+    write(pcm, np.zeros(8000, dtype=np.int16), 8000)
     samples = [
         STTEvalSample("one", pcm, "hello world"),
         STTEvalSample("two", tmp_path / "missing.wav", "hello world"),
     ]
     result = run_stt_wer_eval(FakeModel(), samples, tmp_path, dataset_name="mixed")
+    assert result["total_audio_duration_sec"] == 1.0
     assert result["rtf"] is None
     assert "RTF" not in (tmp_path / "summary.txt").read_text()
 
