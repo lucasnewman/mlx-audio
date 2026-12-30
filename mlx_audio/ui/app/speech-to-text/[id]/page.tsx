@@ -25,6 +25,7 @@ export default function TranscriptViewerPage() {
   const params = useParams()
   const router = useRouter()
   const fileId = params.id as string
+  const isExample = fileId === "1"
   const [activeTab, setActiveTab] = useState<"view" | "edit">("view")
   const [isPlaying, setIsPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
@@ -39,16 +40,16 @@ export default function TranscriptViewerPage() {
     },
   ])
 
-  const [transcript, setTranscript] = useState<TranscriptSegment[]>([
+  const [transcript, setTranscript] = useState<TranscriptSegment[]>(isExample ? [
     {
       speakerId: 0,
       startTime: 0,
       endTime: 8,
       text: "... and the music. Shout out to Lucas Newman, Ivan Fioravanti, Andre, and Cheek Him for their amazing contributions to MLX Audio [laughs].",
     },
-  ])
+  ] : [])
 
-  const [fileName, setFileName] = useState("shoutout_000.mp3")
+  const [fileName, setFileName] = useState(isExample ? "shoutout_000.mp3" : "")
   const [language, setLanguage] = useState("English")
   const [date, setDate] = useState("yesterday")
   const [isExportDropdownOpen, setIsExportDropdownOpen] = useState(false)
@@ -180,6 +181,8 @@ export default function TranscriptViewerPage() {
             endTime: data.duration ?? 8,
             text: data.text
           }])
+        } else {
+          setTranscript([])
         }
       } catch (e) {
         console.error("Error parsing stored transcription:", e)
