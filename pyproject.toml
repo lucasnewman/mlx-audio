@@ -176,6 +176,7 @@ mlx_audio = [
     "tts/**/*.json",
     "tts/static/**/*",
     "ui/package.json",
+    "ui/.eslintrc.json",
     "ui/components.json",
     "ui/tsconfig.json",
     "ui/*.config.mjs",
