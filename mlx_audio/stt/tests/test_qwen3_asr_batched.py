@@ -85,6 +85,85 @@ class TestRopeSafe(unittest.TestCase):
         )
 
 
+class TestTokenLogprobs(unittest.TestCase):
+    def test_sequential_scores_follow_selected_tokens_and_language_prefix(self):
+        model = _make_minimal_model()
+        model._tokenizer.decode = Mock(return_value="language English<asr_text>Hi")
+        model.stream_generate = Mock(
+            return_value=[(1, mx.array([-0.2, -1.5])), (0, mx.array([-0.5, -0.9]))]
+        )
+        audio = np.zeros(16000)
+        plain = model.generate(audio)
+        self.assertNotIn("token_logprobs", plain.segments[0])
+        result = model.generate(audio, return_logprobs=True)
+        self.assertEqual(result.text, plain.text)
+        self.assertEqual(result.text, "Hi")
+        segment = result.segments[0]
+        self.assertEqual(segment["token_ids"], [1, 0])
+        self.assertEqual(segment["token_logprobs"], [-1.5, -0.5])
+        self.assertEqual(segment["avg_logprob"], -1.0)
+        self.assertEqual(segment["min_logprob"], -1.5)
+
+    def test_reduced_precision_scores_are_normalized_without_resampling(self):
+        model = _make_minimal_model()
+        for dtype in (mx.float16, mx.bfloat16):
+            with self.subTest(dtype=dtype):
+                # A large common offset can round the log normalizer to the max.
+                logits = mx.array([64, 60], dtype=dtype)
+                scores = logits - mx.logsumexp(logits)
+                model.stream_generate = Mock(return_value=[(0, scores)])
+                result = model.generate(np.zeros(16000), return_logprobs=True)
+                self.assertEqual(result.segments[0]["token_ids"], [0])
+                self.assertAlmostEqual(
+                    result.segments[0]["avg_logprob"], -np.logaddexp(0, -4), places=6
+                )
+
+    def test_batch_scores_follow_each_row_until_eos_or_token_limit(self):
+        model = _make_minimal_model()
+        # Alternate logits across rows and steps. The sampler deliberately
+        # picks some non-argmax tokens and runs one step ahead of the output.
+        model._eos_token_ids = lambda: {2}
+        model.lm_head = lambda hidden: mx.array(
+            [[[1.0, 2.0, -100]], [[3.0, 1.0, -100]]]
+        )[: hidden.shape[0]]
+        model._forward_with_embeds = lambda embeds, cache: mx.array(
+            [[[3.0, 0.0, -100]], [[0.0, 4.0, -100]]]
+        )[: embeds.shape[0]]
+        choices = iter([[0, 1], [1, 2], [0, 0], [2], [0]])
+        with patch(
+            "mlx_audio.lm.sample_utils.make_sampler",
+            return_value=lambda probs: mx.array(next(choices)),
+        ):
+            result = model.generate(
+                np.zeros(48000),
+                language="English",
+                chunk_duration=1,
+                batch_size=2,
+                max_tokens=2,
+                return_logprobs=True,
+            )
+
+        first, second, empty = result.segments
+        self.assertEqual(result.generation_tokens, 3)
+        self.assertEqual(first["token_ids"], [0, 1])
+        self.assertEqual(second["token_ids"], [1])
+        np.testing.assert_allclose(
+            first["token_logprobs"], -np.logaddexp(0, [1, 3]), rtol=1e-6
+        )
+        np.testing.assert_allclose(
+            second["token_logprobs"], [-np.logaddexp(0, 2)], rtol=1e-6
+        )
+        self.assertEqual(empty["token_logprobs"], [])
+        self.assertIsNone(empty["avg_logprob"])
+        self.assertIsNone(empty["min_logprob"])
+
+    def test_streaming_scores_use_low_level_api(self):
+        with self.assertRaisesRegex(ValueError, "stream_generate"):
+            _make_minimal_model().generate(
+                np.zeros(16000), stream=True, return_logprobs=True
+            )
+
+
 class TestBatchedGeneration(unittest.TestCase):
     def make_minimal_model(self):
         return _make_minimal_model()

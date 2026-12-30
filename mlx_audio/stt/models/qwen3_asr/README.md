@@ -56,6 +56,39 @@ for segment in result.segments:
     print(f"[{segment['start']:.2f}s - {segment['end']:.2f}s] {segment['text']}")
 ```
 
+### Token log probabilities
+
+To inspect a transcription, request the log probability of each selected token.
+For example, place an English recording at `audio.wav` and run the following.
+
+```python
+from mlx_audio.stt import load
+
+model = load("mlx-community/Qwen3-ASR-0.6B-4bit")
+result = model.generate("audio.wav", language="English", return_logprobs=True)
+for segment in result.segments:
+    print(segment["text"], segment["avg_logprob"], segment["min_logprob"])
+    for token, score in zip(segment["token_ids"], segment["token_logprobs"]):
+        print(token, score)
+```
+
+Each score is a natural log probability after logits processing and before
+sampling. When the sequential decoder returns half-precision scores, the
+report normalizes them in float32 without changing which tokens are chosen.
+A segment with no generated tokens has empty lists and `None` for
+both summaries. Token IDs exclude the end token and include the language
+prefix when the model detects the language automatically. The displayed text
+omits that prefix. For streaming access to the full distribution, use
+`model.stream_generate()`.
+
+To save the same scores in `output.json`, pass the option through the CLI.
+
+```bash
+python -m mlx_audio.stt.generate --model mlx-community/Qwen3-ASR-0.6B-4bit \
+    --audio audio.wav --language English --output-path output --format json \
+    --gen-kwargs '{"return_logprobs": true}'
+```
+
 ### Multiple-input Transcription
 
 ```python
