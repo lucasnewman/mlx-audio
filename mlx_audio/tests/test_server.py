@@ -293,6 +293,80 @@ def test_add_model(client, mock_model_provider):
     mock_model_provider.load_model.assert_called_once_with("test_model")
 
 
+def test_preloaded_model_runs_on_its_loading_thread(client, monkeypatch, model_cache):
+    provider, loader, _ = model_cache
+    monkeypatch.setattr(server, "model_provider", provider)
+
+    threads = []
+
+    def load(name):
+        threads.append(threading.current_thread())
+
+        def generate(audio):
+            threads.append(threading.current_thread())
+            return {"text": "hello"}
+
+        return SimpleNamespace(generate=generate)
+
+    loader.side_effect = load
+    assert client.post("/v1/models?model_name=probe").status_code == 200
+    result = client.post(
+        "/v1/audio/transcriptions",
+        files={"file": ("clip.wav", _make_transcription_audio_buffer(), "audio/wav")},
+        data={"model": "probe"},
+    )
+    assert result.status_code == 200
+    assert result.json()["text"] == "hello"
+    loader.assert_called_once_with("probe")
+    load_thread, inference_thread = threads
+    assert load_thread is inference_thread
+
+
+def test_add_missing_model(client, mock_model_provider):
+    mock_model_provider.load_model.side_effect = _hf_repo_not_found("missing")
+    response = client.post("/v1/models?model_name=missing")
+    assert response.status_code == 404
+    assert "missing" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("operation", ["preload", "voices"])
+async def test_server_responds_during_model_lookup(
+    operation, mock_model_provider, monkeypatch, tmp_path
+):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+
+    def lookup(*args, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        return tmp_path
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        if operation == "preload":
+            mock_model_provider.load_model.side_effect = lookup
+            request = client.post("/v1/models?model_name=probe")
+        else:
+            monkeypatch.setattr("huggingface_hub.snapshot_download", lookup)
+            (tmp_path / "voices").mkdir()
+            (tmp_path / "voices" / "sample.safetensors").touch()
+            request = client.get("/v1/audio/voices?model=probe")
+
+        pending = asyncio.create_task(request)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert (await client.get("/")).status_code == 200
+            assert not pending.done()
+        finally:
+            release.set()
+            response = await pending
+        assert response.status_code == 200
+        if operation == "voices":
+            assert response.json()["data"] == [{"id": "sample", "name": "sample"}]
+
+
 def test_remove_model_success(client, mock_model_provider):
     # Test that the remove_model endpoint returns a 204 status code
     mock_model_provider.remove_model = AsyncMock(return_value=True)
