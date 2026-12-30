@@ -481,6 +481,12 @@ class STTExecutionAdapter(BaseModelExecutionAdapter):
                 exclude={"model", "seed"}, exclude_none=True
             )
             signature = inspect.signature(stt_model.generate)
+            if (
+                "prompt" in gen_kwargs
+                and "prompt" not in signature.parameters
+                and "initial_prompt" in signature.parameters
+            ):
+                gen_kwargs["initial_prompt"] = gen_kwargs.pop("prompt")
             accepts_extra_kwargs = any(
                 param.kind == inspect.Parameter.VAR_KEYWORD
                 for param in signature.parameters.values()
