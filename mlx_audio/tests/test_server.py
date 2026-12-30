@@ -523,6 +523,70 @@ def test_tts_speech_load_failure_returns_500(client, mock_model_provider):
     assert "some-model" in body["detail"]
 
 
+@pytest.fixture
+def speak(mock_model_provider):
+    with TestClient(app, raise_server_exceptions=False) as client:
+
+        def post(generate, stream, response_format="pcm"):
+            mock_model_provider.load_model.return_value = SimpleNamespace(
+                generate=generate
+            )
+            return client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "test",
+                    "input": "Hello",
+                    "response_format": response_format,
+                    "stream": stream,
+                },
+            )
+
+        yield post
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_speech_without_audio_returns_error(speak, stream):
+    response = speak(lambda text, **kwargs: iter(()), stream)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "No audio generated"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("response_format", ["pcm", "wav"])
+def test_speech_with_zero_samples_returns_error(speak, stream, response_format):
+    def generate(text, **kwargs):
+        yield MockAudioResult(np.empty(0, dtype=np.float32), 24000)
+
+    response = speak(generate, stream, response_format)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "No audio generated"}
+    assert "content-disposition" not in response.headers
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_speech_failure_before_first_chunk_returns_error(speak, stream):
+    def generate(text, **kwargs):
+        raise RuntimeError("decoder failed")
+
+    response = speak(generate, stream)
+    assert response.status_code == 500
+    assert "content-disposition" not in response.headers
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_speech_preserves_first_and_subsequent_audio(speak, stream):
+    def generate(text, **kwargs):
+        for samples in ([100, -200], [300, -400]):
+            yield MockAudioResult(np.array(samples, dtype=np.int16), 24000)
+
+    response = speak(generate, stream)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/pcm"
+    assert (
+        response.content == np.array([100, -200, 300, -400], dtype=np.int16).tobytes()
+    )
+
+
 def test_stt_transcriptions_bad_model_returns_404(client, mock_model_provider):
     """Same silent-200 hazard applies to the default ndjson streaming response."""
 
@@ -1876,6 +1940,34 @@ def _http_scope(version="2.4"):
 
 
 @pytest.mark.parametrize("version", ["2.3", "2.4"])
+async def test_disconnect_before_first_audio_cancels_inference(monkeypatch, version):
+    waiting = asyncio.Event()
+    broker = MagicMock()
+    handle = broker.submit.return_value
+
+    async def wait_for_audio(handle):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    async def disconnect():
+        await waiting.wait()
+        return {"type": "http.disconnect"}
+
+    monkeypatch.setattr(server, "_preflight_model_load", AsyncMock())
+    monkeypatch.setattr(server, "get_inference_broker", lambda: broker)
+    monkeypatch.setattr(server, "_next_inference_chunk", wait_for_audio)
+    send = AsyncMock()
+    async with asyncio.timeout(5):
+        response = await server.tts_speech(
+            server.SpeechRequest(model="test", input="Hello", stream=True),
+        )
+        await response(_http_scope(version), disconnect, send)
+
+    handle.cancel.assert_called_once()
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("version", ["2.3", "2.4"])
 @pytest.mark.parametrize("after_first", [False, True])
 async def test_disconnect_while_waiting_for_inference(
     monkeypatch, version, after_first
@@ -2394,6 +2486,32 @@ def test_tts_run_batch_joins_bfloat16_chunks():
             sign * np.repeat([8191, 16383], 8),
         )
         assert request.result_queue.get_nowait().kind == "done"
+
+
+def test_tts_run_batch_rejects_only_sequences_without_samples():
+    samples = np.array([100, -200], dtype=np.int16)
+
+    def batch_generate(texts):
+        yield SimpleNamespace(audio=samples, sample_rate=16000, sequence_idx=1)
+        for idx in range(len(texts)):
+            yield SimpleNamespace(
+                audio=mx.zeros((0,)), sample_rate=16000, sequence_idx=idx
+            )
+
+    model = SimpleNamespace(batch_generate=batch_generate)
+    requests = [_tts_inference_request(model, response_format="pcm") for _ in range(2)]
+    server.TTSExecutionAdapter().run_batch(requests)
+
+    empty, valid = requests
+    failure = empty.result_queue.get_nowait()
+    assert failure.kind == "error"
+    assert failure.error.status_code == 400
+    assert failure.error.detail == "No audio generated"
+    assert empty.result_queue.get_nowait().kind == "done"
+    chunk = valid.result_queue.get_nowait()
+    assert chunk.kind == "data"
+    assert chunk.payload == samples.tobytes()
+    assert valid.result_queue.get_nowait().kind == "done"
 
 
 def test_tts_run_batch_uses_generate_config():
