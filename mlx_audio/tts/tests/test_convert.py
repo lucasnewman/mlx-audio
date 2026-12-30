@@ -281,5 +281,27 @@ class TestConvert(unittest.TestCase):
         )
 
 
+class TestTTSSupportingFiles(unittest.TestCase):
+    def test_default_copy_preserves_root_and_nested_files(self):
+        import tempfile
+
+        import mlx.nn as nn
+
+        from mlx_audio.tts.utils import convert as convert_tts
+
+        with tempfile.TemporaryDirectory() as td:
+            source, dest = Path(td) / "source", Path(td) / "dest"
+            (source / "voices").mkdir(parents=True)
+            (source / "vocab.txt").write_text("hello")
+            (source / "voices/nina.safetensors").write_bytes(b"voice")
+            with patch(
+                "mlx_audio.tts.utils.fetch_from_hub", return_value=(nn.Linear(2, 2), {})
+            ):
+                convert_tts(hf_path=str(source), mlx_path=str(dest))
+
+            self.assertEqual((dest / "vocab.txt").read_text(), "hello")
+            self.assertEqual((dest / "voices/nina.safetensors").read_bytes(), b"voice")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -428,9 +428,6 @@ def copy_supporting_files(source: Path, destination: Path) -> None:
 class Model(nn.Module):
     """Libra-TTS 0.3B multilingual TTS model with bundled causal 12 Hz codec decoder."""
 
-    # Converted checkpoints hold the codec in model.safetensors.
-    merged_weight_files = ("codec.safetensors",)
-
     def __init__(self, config: ModelConfig | Dict[str, Any]):
         super().__init__()
         if isinstance(config, dict):

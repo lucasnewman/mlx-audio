@@ -430,15 +430,36 @@ class TestLibraTTS(unittest.TestCase):
                 self.assertGreater(result.samples, 0)
                 self.assertTrue(np.isfinite(np.asarray(result.audio)).all())
 
-    def test_tts_convert_preserves_decoder_when_quantizing_with_dtype(self):
+    def test_quantized_converters_use_libra_supporting_files(self):
         with tempfile.TemporaryDirectory() as td:
-            convert_tts(
-                hf_path=str(self.model_dir), mlx_path=td, quantize=True, dtype="float16"
-            )
-            self.assertFalse((Path(td) / "codec.safetensors").exists())
-            model = load(Path(td), strict=True)
-            self.assertEqual(model.decoder.head.pre_conv.w.dtype, mx.float32)
-            self.assertGreater(next(model.generate("Hello.", max_tokens=4)).samples, 0)
+            source = Path(td) / "source"
+            source.mkdir()
+            cfg = _tiny_config_dict()
+            cfg["talker"]["hidden"] = 64  # Make fc1 eligible for quantization.
+            _build_raw_checkpoint(source, cfg)
+            (source / "unrelated.txt").write_text("skip me")
+            lexicon = Path("frontend/en_lexicon.tsv")
+
+            for converter in (convert, convert_tts):
+                with self.subTest(converter=converter.__module__):
+                    dest = Path(td) / converter.__module__
+                    converter(
+                        hf_path=str(source),
+                        mlx_path=str(dest),
+                        quantize=True,
+                        dtype="float16",
+                    )
+                    self.assertFalse((dest / "codec.safetensors").exists())
+                    self.assertFalse((dest / "unrelated.txt").exists())
+                    self.assertEqual(
+                        (dest / lexicon).read_bytes(), (source / lexicon).read_bytes()
+                    )
+                    model = load(dest, strict=True)
+                    self.assertIsInstance(model.fc1, nn.QuantizedLinear)
+                    self.assertEqual(model.decoder.head.pre_conv.w.dtype, mx.float32)
+                    self.assertGreater(
+                        next(model.generate("Hello.", max_tokens=4)).samples, 0
+                    )
 
     def test_quantization_predicate_quantizes_linears_and_skips_codec(self):
         # Build a tiny model whose linear dims are divisible by 64 for nn.quantize

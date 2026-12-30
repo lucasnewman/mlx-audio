@@ -1,6 +1,7 @@
 import glob
 import logging
 import shutil
+import sys
 from pathlib import Path
 from textwrap import dedent
 from typing import Any, List, Optional, Tuple, Union
@@ -310,10 +311,22 @@ def convert(
     # Ensure the destination directory for MLX model exists before copying files
     mlx_path.mkdir(parents=True, exist_ok=True)
 
-    # Source weight files that the model merges into model.safetensors
-    merged = set(getattr(model, "merged_weight_files", ()))
+    # Use the same package hook as mlx_audio.convert on the model we loaded.
+    module = sys.modules.get(type(model).__module__)
+    package = sys.modules.get(module.__package__) if module else None
+    copy_files = getattr(package, "copy_supporting_files", _copy_supporting_files)
+    copy_files(model_path, mlx_path)
 
-    # Copy Python and JSON files from the model path to the MLX path
+    save_model(mlx_path, model, donate_model=True)
+
+    save_config(config, config_path=mlx_path / "config.json")
+
+    if upload_repo is not None:
+        upload_to_hub(mlx_path, upload_repo, hf_path)
+
+
+def _copy_supporting_files(model_path: Path, mlx_path: Path) -> None:
+    """Copy root and nested assets for models without a package-specific copier."""
     for pattern in [
         "*.py",
         "*.json",
@@ -325,25 +338,7 @@ def convert(
         "*.tsv",
         "*.jinja",
     ]:
-        files = glob.glob(str(model_path / pattern))
-        for file in files:
-            if Path(file).name not in merged:
-                shutil.copy(file, mlx_path)
-
-        # Check files in subdirectories up to two levels deep
-        subdir_files = glob.glob(str(model_path / "**" / pattern), recursive=True)
-        for file in subdir_files:
-            rel_path = Path(file).relative_to(model_path)
-            if str(rel_path) in merged:
-                continue
-            # Create subdirectories if they don't exist
-            dest_dir = mlx_path / rel_path.parent
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy(file, dest_dir)
-
-    save_model(mlx_path, model, donate_model=True)
-
-    save_config(config, config_path=mlx_path / "config.json")
-
-    if upload_repo is not None:
-        upload_to_hub(mlx_path, upload_repo, hf_path)
+        for relative in glob.glob(f"**/{pattern}", root_dir=model_path, recursive=True):
+            dest = mlx_path / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(model_path / relative, dest)
