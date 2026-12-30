@@ -384,7 +384,7 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
     model_type = model_type_from_config(config)
     if model_type in {"pocket_tts", "gradium_phonon_tts"}:
         return Domain.TTS
-    if model_type in {"mimo_audio", "mt_sidon"}:
+    if model_type in {"mimo_audio", "mt_sidon", "llada3_live", "llada3_live_talker"}:
         return Domain.STS
     model_identifier = _get_model_identifier(config)
 

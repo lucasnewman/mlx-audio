@@ -478,9 +478,24 @@ def run_live(
     if isinstance(model, (str, Path)):
         print(f"Loading {model}…", file=sys.stderr, flush=True)
         model = load_model(model, strict=True)
+    if getattr(model, "model_type", None) == "llada3_live":
+        from mlx_audio.sts.models.llada3_live.live import LiveSession
+
+        if ref_audio is not None:
+            raise ValueError("LLaDA3.0-Live uses a built-in voice")
+        session = LiveSession(
+            model, system_prompt=system_prompt, **(session_kwargs or {})
+        )
+        return run_session(
+            session,
+            model.sample_rate,
+            input_device=input_device,
+            output_device=output_device,
+            playback_buffer=0.35 if playback_buffer is None else playback_buffer,
+        )
     if getattr(model, "model_type", None) != "haru":
         raise ValueError(
-            "The live STS CLI supports Haru and Fish Realtime1-Mini Thinker"
+            "The live STS CLI supports Haru, LLaDA3.0-Live and Fish Realtime1-Mini Thinker"
         )
 
     from mlx_audio.sts.models.haru import DuplexConfig
@@ -524,7 +539,7 @@ def _positive_int(value):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Talk to Haru or Fish Realtime1-Mini with S2 Pro"
+        description="Talk to Haru, LLaDA3.0-Live or Fish Realtime1-Mini with S2 Pro"
     )
     parser.add_argument(
         "--model", default="higurashi-ai/Haru-4B", help="Model ID or local checkpoint"
@@ -575,7 +590,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--playback-buffer",
         type=float,
-        help="Initial playback cushion in seconds (Haru: 0.1, Fish: 0.45, maximum: 0.5)",
+        help="Initial playback cushion in seconds (Haru: 0.1, LLaDA: 0.35, Fish: 0.45, maximum: 0.5)",
     )
     generation = parser.add_argument_group("Session options")
     generation.add_argument(
@@ -585,7 +600,7 @@ def parse_args(argv=None):
         "--max-frames",
         type=int,
         default=argparse.SUPPRESS,
-        help="Limit Haru output frames or Fish 320 ms input packets",
+        help="Limit Haru output frames, LLaDA 400 ms chunks or Fish 320 ms input packets",
     )
     generation.add_argument(
         "--steps",
