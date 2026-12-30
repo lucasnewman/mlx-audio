@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple, Union
 
@@ -61,6 +62,20 @@ _MINIAUDIO_FORMATS = ("wav", "mp3", "flac", "vorbis")
 # How far _detect_format looks past an ID3v2 tag: tags in a row, bytes of padding.
 _MAX_ID3_TAGS = 8
 _MAX_ID3_PADDING = 1 << 16
+
+
+@dataclass(frozen=True)
+class AudioInfo:
+    """Native layout and length of the audio track selected by read()."""
+
+    sample_rate: int
+    nchannels: int
+    num_frames: int
+
+    @property
+    def duration(self) -> float:
+        """Duration in seconds."""
+        return self.num_frames / self.sample_rate
 
 
 def _detect_format_from_bytes(data: bytes) -> Optional[str]:
@@ -132,7 +147,8 @@ def _decode_ffmpeg(
     nchannels: Optional[int] = None,
     duration: Optional[float] = None,
     input_format: Optional[str] = None,
-) -> Tuple[np.ndarray, int, int]:
+    info_only: bool = False,
+) -> Union[Tuple[np.ndarray, int, int], AudioInfo]:
     """Decode audio using ffmpeg (for formats not supported by miniaudio like M4A).
 
     Args:
@@ -141,9 +157,11 @@ def _decode_ffmpeg(
         nchannels: Optional target channel count. Preserves the input channels when omitted.
         duration: Optional number of seconds to decode from the start.
         input_format: Optional demuxer hint when automatic probing fails.
+        info_only: Count frames without retaining the decoded samples.
 
     Returns:
-        Tuple of (samples as int16 numpy array, sample_rate, nchannels).
+        Tuple of (samples as int16 numpy array, sample_rate, nchannels)
+        or AudioInfo when info_only is set.
 
     Raises:
         RuntimeError: If ffmpeg is not found or decoding fails.
@@ -181,6 +199,7 @@ def _decode_ffmpeg(
                 nchannels=nchannels,
                 duration=duration,
                 input_format=input_format,
+                info_only=info_only,
             )
         finally:
             os.unlink(tmp_path)
@@ -252,12 +271,34 @@ def _decode_ffmpeg(
             # them to the sample count, so the cut lands on the frame count.
             decode_cmd += ["-af", "asetpts=N/SR/TB", "-t", f"{seconds:.6f}"]
         decode_cmd.append("pipe:1")
+        if info_only:
+            # Container timestamps can include gaps or reset between chained
+            # Ogg streams. Count the same PCM frames read() would return.
+            with subprocess.Popen(
+                decode_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as process:
+                size = 0
+                while chunk := process.stdout.read(65536):
+                    size += len(chunk)
+            if not size:
+                continue
+            if process.returncode:
+                raise RuntimeError("ffmpeg failed while counting audio frames")
+            return AudioInfo(
+                output_sample_rate, output_nchannels, size // (2 * output_nchannels)
+            )
+
         decode_result = subprocess.run(
             decode_cmd, stdin=subprocess.DEVNULL, capture_output=True
         )
         if decode_result.stdout:
             break
 
+    if info_only:
+        raise RuntimeError("ffmpeg decoded no audio samples")
     if decode_result.returncode != 0:
         raise RuntimeError(f"ffmpeg decoding failed: {decode_result.stderr.decode()}")
     # ffmpeg can exit with status 0 without writing any audio.
@@ -347,6 +388,102 @@ def _decode_miniaudio_resampled(
         pcm_stream.close()
 
 
+def _with_format(file, operation):
+    """Select a decoder for read() and info(), retrying with the extension."""
+    # The first bytes name the format. The extension is the fallback.
+    fallback = None
+    if isinstance(file, (str, Path)):
+        ext = Path(file).suffix.lstrip(".").lower()
+        if ext in _FFMPEG_FORMATS + _MINIAUDIO_FORMATS:
+            fallback = ext
+        try:
+            with open(file, "rb") as f:
+                fmt = _detect_format(f, after_id3=fallback or "mp3")
+        except OSError:
+            fmt = None
+        fmt = fmt or ext
+    elif isinstance(file, io.BytesIO):
+        file.seek(0)
+        fmt = _detect_format(file)
+        file.seek(0)
+        if fmt is None:
+            raise ValueError("Unable to detect audio format from bytes")
+        file = file.read()
+        if file.startswith(b"ID3"):
+            fallback = "mp3"
+    else:
+        raise TypeError(f"Unsupported file type: {type(file)}")
+
+    if fallback is None or _backend(fallback) == _backend(fmt):
+        return operation(file, fmt)
+
+    import miniaudio
+
+    decode_errors = (RuntimeError, miniaudio.DecodeError)
+    try:
+        return operation(file, fmt)
+    except decode_errors as error:
+        try:
+            return operation(file, fallback)
+        except decode_errors:
+            raise error from None
+
+
+def _miniaudio_info(input_data: Union[str, Path, bytes], decoder: str) -> AudioInfo:
+    import miniaudio
+
+    if isinstance(input_data, bytes):
+        get_info = {
+            "wav": miniaudio.wav_get_info,
+            "mp3": miniaudio.mp3_get_info,
+            "flac": miniaudio.flac_get_info,
+        }[decoder]
+        metadata = get_info(input_data)
+    else:
+        get_info = {
+            "wav": miniaudio.wav_get_file_info,
+            "mp3": miniaudio.mp3_get_file_info,
+            "flac": miniaudio.flac_get_file_info,
+        }.get(decoder, miniaudio.get_file_info)
+        metadata = get_info(str(input_data))
+    return AudioInfo(metadata.sample_rate, metadata.nchannels, metadata.num_frames)
+
+
+def info(file: Union[str, Path, io.BytesIO]) -> AudioInfo:
+    """Get the native sample rate, channel count, frame count and duration.
+
+    Uses the same format detection and track selection as read(). Files with
+    a known frame count use miniaudio metadata. For streams with no declared
+    length and ffmpeg inputs, count decoded frames in bounded memory.
+    """
+    import miniaudio
+
+    def probe(input_data, fmt):
+        decoder = _backend(fmt)
+        if decoder == "ffmpeg":
+            return _decode_ffmpeg(
+                input_data, input_format="ogg" if fmt == "ogg" else None, info_only=True
+            )
+
+        metadata = _miniaudio_info(input_data, decoder)
+        if metadata.num_frames:
+            return metadata
+
+        # FLAC written to a non-seekable stream can omit the sample count.
+        rate, channels = metadata.sample_rate, metadata.nchannels
+        stream = _stream_miniaudio(input_data, rate, channels)
+        try:
+            frames = sum(len(chunk) for chunk in stream) // channels
+        finally:
+            stream.close()
+        return AudioInfo(rate, channels, frames)
+
+    try:
+        return _with_format(file, probe)
+    except (miniaudio.MiniaudioError, ZeroDivisionError) as error:
+        raise RuntimeError(f"Cannot read audio information: {error}") from error
+
+
 def read(
     file: Union[str, Path, io.BytesIO],
     always_2d: bool = False,
@@ -382,51 +519,16 @@ def read(
     if duration is not None and not (duration > 0 and math.isfinite(duration)):
         raise ValueError(f"duration must be a positive finite number, got {duration}")
 
-    # The first bytes name the format. The extension is the fallback.
-    fallback = None
-    if isinstance(file, (str, Path)):
-        ext = Path(file).suffix.lstrip(".").lower()
-        if ext in _FFMPEG_FORMATS + _MINIAUDIO_FORMATS:
-            fallback = ext
-        try:
-            with open(file, "rb") as f:
-                fmt = _detect_format(f, after_id3=fallback or "mp3")
-        except OSError:
-            fmt = None
-        fmt = fmt or ext
-    elif isinstance(file, io.BytesIO):
-        file.seek(0)
-        fmt = _detect_format(file)
-        file.seek(0)
-        if fmt is None:
-            raise ValueError("Unable to detect audio format from bytes")
-        if file.read(3) == b"ID3":
-            fallback = "mp3"
-    else:
-        raise TypeError(f"Unsupported file type: {type(file)}")
-
-    def decode(as_format):
+    def decode(input_data, fmt):
         return _read_as(
-            file, as_format, always_2d, dtype, sample_rate, nchannels, duration
+            input_data, fmt, always_2d, dtype, sample_rate, nchannels, duration
         )
 
-    if fallback is None or _backend(fallback) == _backend(fmt):
-        return decode(fmt)
-
-    import miniaudio
-
-    decode_errors = (RuntimeError, miniaudio.DecodeError)
-    try:
-        return decode(fmt)
-    except decode_errors as error:
-        try:
-            return decode(fallback)
-        except decode_errors:
-            raise error from None
+    return _with_format(file, decode)
 
 
 def _read_as(
-    file: Union[str, Path, io.BytesIO],
+    input_data: Union[str, Path, bytes],
     fmt: str,
     always_2d: bool,
     dtype: str,
@@ -438,11 +540,6 @@ def _read_as(
     decoder = _backend(fmt)
     samples_are_normalized = False
     if decoder == "ffmpeg":
-        if isinstance(file, io.BytesIO):
-            file.seek(0)
-            input_data = file.read()
-        else:
-            input_data = file
         samples, sample_rate, nchannels = _decode_ffmpeg(
             input_data,
             sample_rate=sample_rate,
@@ -454,25 +551,7 @@ def _read_as(
         # Use miniaudio for other formats
         import miniaudio
 
-        # Get file info to preserve original sample rate and channels.
-        if isinstance(file, io.BytesIO):
-            file.seek(0)
-            miniaudio_input = file.read()
-            get_info = {
-                "wav": miniaudio.wav_get_info,
-                "mp3": miniaudio.mp3_get_info,
-                "flac": miniaudio.flac_get_info,
-            }[decoder]
-            info = get_info(miniaudio_input)
-        else:
-            miniaudio_input = file
-            get_info = {
-                "wav": miniaudio.wav_get_file_info,
-                "mp3": miniaudio.mp3_get_file_info,
-                "flac": miniaudio.flac_get_file_info,
-            }.get(decoder, miniaudio.get_file_info)
-            info = get_info(str(file))
-
+        info = _miniaudio_info(input_data, decoder)
         output_nchannels = nchannels or info.nchannels
         output_sample_rate = sample_rate or info.sample_rate
         max_frames = None
@@ -480,7 +559,7 @@ def _read_as(
             max_frames = round(duration * output_sample_rate)
         if sample_rate is not None and sample_rate != info.sample_rate:
             samples = _decode_miniaudio_resampled(
-                miniaudio_input,
+                input_data,
                 info.sample_rate,
                 info.num_frames,
                 sample_rate,
@@ -491,20 +570,20 @@ def _read_as(
             samples_are_normalized = True
         elif max_frames is not None:
             samples = _decode_miniaudio_head(
-                miniaudio_input, output_sample_rate, output_nchannels, max_frames
+                input_data, output_sample_rate, output_nchannels, max_frames
             )
             sample_rate = output_sample_rate
             nchannels = output_nchannels
         else:
-            if isinstance(miniaudio_input, bytes):
+            if isinstance(input_data, bytes):
                 decoded = miniaudio.decode(
-                    miniaudio_input,
+                    input_data,
                     nchannels=output_nchannels,
                     sample_rate=sample_rate or info.sample_rate,
                 )
             else:
                 decoded = miniaudio.decode_file(
-                    str(miniaudio_input),
+                    str(input_data),
                     nchannels=output_nchannels,
                     sample_rate=sample_rate or info.sample_rate,
                 )

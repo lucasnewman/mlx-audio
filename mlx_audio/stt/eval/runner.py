@@ -3,14 +3,16 @@ from __future__ import annotations
 import inspect
 import itertools
 import json
+import shutil
 import time
-import wave
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Iterable, Optional, TypeVar, Union
 
 import mlx.nn as nn
 from tqdm import tqdm
 
+from mlx_audio import audio_io
 from mlx_audio.stt.utils import _filter_generate_kwargs, load_model
 
 from .normalize import normalize_for_wer
@@ -24,6 +26,7 @@ from .wer import WERResult, aggregate_wer, compute_wer
 
 T = TypeVar("T")
 SUPPORTED_METRICS = ("wer",)
+_PredictionIndex = dict[tuple[str, str], tuple[int, dict[str, Any]]]
 
 
 def run_stt_wer_eval(
@@ -58,8 +61,12 @@ def run_stt_wer_eval(
     call_kwargs = _resolve_generate_kwargs(
         model_obj, language, generate_kwargs, verbose
     )
-    existing = _load_existing_predictions(predictions_path) if skip_existing else {}
+    existing: _PredictionIndex = {}
+    needs_newline = False
+    if skip_existing and predictions_path.exists():
+        existing, needs_newline = _load_existing_predictions(predictions_path)
 
+    recovered: dict[int, dict[str, Any]] = {}
     records: list[dict[str, Any]] = []
     wer_results: list[WERResult] = []
     skipped = 0
@@ -82,7 +89,13 @@ def run_stt_wer_eval(
             for sample in batch:
                 key = (sample.utt_id, sample.source_path or str(sample.audio_path))
                 if key in existing:
-                    record = existing[key]
+                    line_number, record = existing[key]
+                    if not record.get("audio_duration_sec"):
+                        # The same source may now live in a different cache.
+                        duration = _audio_duration_seconds(sample.audio_path)
+                        if duration is not None:
+                            record["audio_duration_sec"] = duration
+                            recovered[line_number] = record
                     records.append(record)
                     wer_results.append(_wer_result_from_record(record))
                     total_wall_time += float(record.get("wall_time_sec", 0.0) or 0.0)
@@ -115,10 +128,13 @@ def run_stt_wer_eval(
                     "hypothesis_normalized": hypothesis_normalized,
                     **wer_result.to_dict(),
                     "wall_time_sec": wall_time,
-                    "audio_duration_sec": _wav_duration_seconds(sample.audio_path),
+                    "audio_duration_sec": _audio_duration_seconds(sample.audio_path),
                     "metadata": dict(sample.metadata),
                 }
                 records.append(record)
+                if needs_newline:
+                    predictions_file.write("\n")
+                    needs_newline = False
                 predictions_file.write(json.dumps(record, ensure_ascii=False) + "\n")
             predictions_file.flush()
     finally:
@@ -131,11 +147,10 @@ def run_stt_wer_eval(
         raise RuntimeError("All model hypotheses were empty.")
 
     aggregates = aggregate_wer(wer_results)
-    audio_duration_total = sum(
-        float(record["audio_duration_sec"])
-        for record in records
-        if record.get("audio_duration_sec") is not None
-    )
+    durations = [float(record.get("audio_duration_sec") or 0) for record in records]
+    audio_duration_total = sum(durations)
+    # Wall time covers every utterance, including resumed predictions.
+    rtf = total_wall_time / audio_duration_total if min(durations) > 0 else None
     summary = {
         "model": str(model_id),
         "dataset_name": dataset_name,
@@ -150,11 +165,13 @@ def run_stt_wer_eval(
         **aggregates,
         "total_wall_time_sec": total_wall_time,
         "total_audio_duration_sec": audio_duration_total,
-        "rtf": total_wall_time / audio_duration_total if audio_duration_total else None,
+        "rtf": rtf,
     }
     if summary_metadata:
         summary.update(summary_metadata)
 
+    if recovered:
+        _update_prediction_durations(predictions_path, recovered)
     _write_summary(output_path, summary)
     return summary
 
@@ -268,21 +285,36 @@ def _extract_text(result: Any) -> str:
 
 def _load_existing_predictions(
     predictions_path: Path,
-) -> dict[tuple[str, str], dict[str, Any]]:
-    if not predictions_path.exists():
-        return {}
-
-    records: dict[tuple[str, str], dict[str, Any]] = {}
-    with open(predictions_path, "r", encoding="utf-8") as predictions_file:
-        for line in predictions_file:
+) -> tuple[_PredictionIndex, bool]:
+    """Index cached rows and check whether the first append needs a separator."""
+    records: _PredictionIndex = {}
+    line = b""
+    with predictions_path.open("rb") as predictions_file:
+        for line_number, line in enumerate(predictions_file):
             if not line.strip():
                 continue
             record = json.loads(line)
             utt_id = record.get("utt_id")
             source = record.get("source_path") or record.get("audio_path")
             if utt_id and source:
-                records[(str(utt_id), source)] = record
-    return records
+                records[(str(utt_id), source)] = (line_number, record)
+    return records, bool(line) and not line.endswith(b"\n")
+
+
+def _update_prediction_durations(
+    path: Path, recovered: dict[int, dict[str, Any]]
+) -> None:
+    """Atomically patch only recovered rows, including on a partial resume."""
+    with TemporaryDirectory(dir=path.parent) as directory:
+        updated = Path(directory) / path.name
+        with path.open("rb") as source, updated.open("wb") as target:
+            for line_number, line in enumerate(source):
+                if line_number in recovered:
+                    record = recovered[line_number]
+                    line = json.dumps(record, ensure_ascii=False).encode() + b"\n"
+                target.write(line)
+        shutil.copymode(path, updated)
+        updated.replace(path)
 
 
 def _wer_result_from_record(record: dict[str, Any]) -> WERResult:
@@ -296,13 +328,10 @@ def _wer_result_from_record(record: dict[str, Any]) -> WERResult:
     )
 
 
-def _wav_duration_seconds(path: Path) -> Optional[float]:
+def _audio_duration_seconds(path: Path) -> Optional[float]:
     try:
-        with wave.open(str(path), "rb") as wav_file:
-            frames = wav_file.getnframes()
-            sample_rate = wav_file.getframerate()
-            return frames / sample_rate if sample_rate else None
-    except Exception:
+        return audio_io.info(path).duration or None
+    except (OSError, RuntimeError, ValueError):
         return None
 
 

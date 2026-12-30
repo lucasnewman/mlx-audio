@@ -1,9 +1,13 @@
 import json
+import shutil
 from dataclasses import dataclass
 from unittest.mock import patch
 
+import numpy as np
 import pytest
+from scipy.io import wavfile
 
+from mlx_audio.audio_io import write
 from mlx_audio.stt.eval.runner import _batched, run_seed_tts_eval, run_stt_wer_eval
 from mlx_audio.stt.eval.schema import STTEvalSample
 from mlx_audio.stt.eval.seed_tts import SeedTTSSample
@@ -24,6 +28,95 @@ class FakeModel:
             {"audio_path": audio_path, "language": language, "temperature": temperature}
         )
         return FakeOutput(text="hello world")
+
+
+@pytest.mark.parametrize(
+    "filename, fmt",
+    [
+        ("stereo.wav", "wav"),
+        ("stereo.flac", "flac"),
+        ("cached", "flac"),
+        ("stereo.ogg", "ogg"),
+    ],
+)
+def test_rtf_includes_all_audio_when_resuming(tmp_path, filename, fmt):
+    pcm = tmp_path / "pcm"
+    stereo = tmp_path / filename
+    write(pcm, np.zeros(8000, dtype=np.int16), 8000, format="wav")
+    audio = np.zeros((32000, 2), dtype=np.float32)
+    if fmt == "wav":
+        # The shared writer converts float input to 16-bit PCM.
+        wavfile.write(stereo, 16000, audio)
+    else:
+        if not shutil.which("ffmpeg"):
+            pytest.skip(f"ffmpeg required to encode {fmt}")
+        write(stereo, audio, 16000, format=fmt)
+
+    samples = [STTEvalSample(p.name, p, "hello world") for p in (pcm, stereo)]
+    model = FakeModel()
+    for resume in (False, True):
+        result = run_stt_wer_eval(
+            model, samples, tmp_path, dataset_name="mixed", skip_existing=resume
+        )
+        assert result["total_audio_duration_sec"] == 3.0
+        assert result["rtf"] == result["total_wall_time_sec"] / 3.0
+    assert len(model.calls) == 2
+
+
+def test_rtf_is_unavailable_when_one_duration_is_unknown(tmp_path):
+    pcm = tmp_path / "pcm.wav"
+    write(pcm, np.zeros(8000, dtype=np.int16), 8000)
+    samples = [
+        STTEvalSample("one", pcm, "hello world"),
+        STTEvalSample("two", tmp_path / "missing.wav", "hello world"),
+    ]
+    result = run_stt_wer_eval(FakeModel(), samples, tmp_path, dataset_name="mixed")
+    assert result["total_audio_duration_sec"] == 1.0
+    assert result["rtf"] is None
+    assert "RTF" not in (tmp_path / "summary.txt").read_text()
+
+
+@pytest.mark.parametrize("fmt", ["wav", "flac"])
+def test_resume_recovers_missing_duration_from_current_cache(tmp_path, fmt):
+    if fmt == "flac" and not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg required to encode FLAC")
+
+    model = FakeModel()
+    predictions = tmp_path / "predictions.jsonl"
+    original = STTEvalSample("utt", tmp_path / "old", "hello world", "source")
+    other = STTEvalSample("utt", tmp_path / "other.wav", "other")
+    # Older runs could transcribe a file without determining its duration.
+    run_stt_wer_eval(model, [other, original], tmp_path, dataset_name="mixed")
+    # A final JSON record need not have a trailing newline.
+    predictions.write_bytes(predictions.read_bytes().rstrip(b"\n"))
+    untouched, cached = predictions.read_text().splitlines()
+    cached = json.loads(cached)
+    assert cached["audio_duration_sec"] is None
+
+    moved = STTEvalSample("utt", tmp_path / f"new.{fmt}", "hello world", "source")
+    fresh = STTEvalSample("fresh", tmp_path / "fresh.wav", "hello world")
+    write(moved.audio_path, np.zeros(32000, dtype=np.int16), 16000)
+    write(fresh.audio_path, np.zeros(8000, dtype=np.int16), 8000)
+    samples = [moved, fresh]
+    result = run_stt_wer_eval(
+        model, samples, tmp_path, dataset_name="mixed", skip_existing=True
+    )
+    assert result["num_skipped"] == 1
+    assert result["total_audio_duration_sec"] == 3.0
+    assert result["rtf"] == result["total_wall_time_sec"] / 3.0
+    first, repaired, appended = predictions.read_text().splitlines()
+    assert first == untouched
+    assert json.loads(repaired) == {**cached, "audio_duration_sec": 2.0}
+    assert json.loads(appended)["utt_id"] == "fresh"
+
+    with patch("mlx_audio.stt.eval.runner.audio_io.info") as probe:
+        resumed = run_stt_wer_eval(
+            model, samples, tmp_path, dataset_name="mixed", skip_existing=True
+        )
+        probe.assert_not_called()
+    assert resumed["num_skipped"] == 2
+    assert resumed["rtf"] == result["rtf"]
+    assert len(model.calls) == 3
 
 
 def test_run_seed_tts_eval_with_fake_model(tmp_path):
