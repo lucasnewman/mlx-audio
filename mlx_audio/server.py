@@ -1660,7 +1660,9 @@ def _resample_pcm16_to_rate(
     return np.interp(dst_x, src_x, samples).astype(np.float32)
 
 
-def _split_realtime_append(samples: np.ndarray, vad_samples: np.ndarray):
+def _split_realtime_append(
+    samples: np.ndarray, vad_samples: np.ndarray, pending_samples: int
+):
     """Split one append into duration-aligned model/VAD chunks.
 
     The VAD consumes at most one frame per chunk, so turn boundaries inside a
@@ -1674,8 +1676,10 @@ def _split_realtime_append(samples: np.ndarray, vad_samples: np.ndarray):
         return
 
     sample_pos = 0
-    for vad_pos in range(0, vad_samples.size, VAD_FRAME_SIZE):
-        vad_end = min(vad_pos + VAD_FRAME_SIZE, vad_samples.size)
+    # The first frame may have started in the previous append.
+    for frame_start in range(-pending_samples, vad_samples.size, VAD_FRAME_SIZE):
+        vad_pos = max(0, frame_start)
+        vad_end = min(frame_start + VAD_FRAME_SIZE, vad_samples.size)
         if vad_end == vad_samples.size:
             sample_end = samples.size
         else:
@@ -2041,7 +2045,7 @@ async def realtime_ws(websocket: WebSocket):
                 )
 
                 for model_chunk, vad_chunk in _split_realtime_append(
-                    samples, vad_samples
+                    samples, vad_samples, turn_detector.pending_samples
                 ):
                     async with REALTIME_INFERENCE_LOCK:
                         # Inline (see drain_deltas): VAD MLX must share the

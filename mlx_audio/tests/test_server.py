@@ -1117,12 +1117,13 @@ def test_realtime_ws_server_vad_feeds_final_chunk_before_commit(
     np.testing.assert_allclose(fed, expected, rtol=0, atol=1e-7)
 
 
-def test_realtime_ws_server_vad_separates_turns_in_one_append(
-    client, mock_model_provider, monkeypatch
+@pytest.mark.parametrize(
+    "packet_size, silence_frames", [(None, 7), (320, 5), (1948, 5)]
+)
+def test_realtime_ws_server_vad_separates_turns(
+    client, mock_model_provider, monkeypatch, packet_size, silence_frames
 ):
-    """A large append can contain two complete turns. Each turn must feed only
-    its own audio to its own streaming session, even when both boundaries are
-    detected while processing that one client append."""
+    """Each turn gets its own audio even when packets split VAD frames."""
     import base64
 
     from mlx_audio.realtime_vad import VAD_FRAME_SIZE
@@ -1136,13 +1137,13 @@ def test_realtime_ws_server_vad_separates_turns_in_one_append(
             return session
 
     mock_model_provider.load_model = MagicMock(return_value=_MultiSessionModel())
-    probs = [0.9] * 4 + [0.0] * 7 + [0.9] * 4 + [0.0] * 5
+    probs = [0.9] * 4 + [0.0] * silence_frames + [0.9] * 4 + [0.0] * 5
     monkeypatch.setattr(
         "mlx_audio.server._load_realtime_vad_model",
         lambda name: _FakeVadModel(probs),
     )
 
-    frames = 20
+    frames = len(probs)
     pcm16 = np.arange(frames * VAD_FRAME_SIZE, dtype=np.int16)
     with client.websocket_connect("/v1/realtime?model=fake-stt") as ws:
         assert ws.receive_json()["type"] == "session.created"
@@ -1163,12 +1164,15 @@ def test_realtime_ws_server_vad_separates_turns_in_one_append(
             }
         )
         assert ws.receive_json()["type"] == "session.updated"
-        ws.send_json(
-            {
-                "type": "input_audio_buffer.append",
-                "audio": base64.b64encode(pcm16.tobytes()).decode(),
-            }
-        )
+        size = packet_size or len(pcm16)
+        for start in range(0, len(pcm16), size):
+            packet = pcm16[start : start + size]
+            ws.send_json(
+                {
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(packet.tobytes()).decode(),
+                }
+            )
         completed = 0
         while completed < 2:
             evt = ws.receive_json()
