@@ -504,6 +504,21 @@ class TestLibraTTS(unittest.TestCase):
                 self.assertEqual(normalize_v2(number, lang), expected)
                 self.assertEqual(normalize_v2("987-654-3210", lang), expected)
 
+    def test_one_is_shortened_before_thousands_and_millions(self):
+        for lang, text, expected in (
+            ("es", "21.000 personas", "veintiún mil personas"),
+            ("es", "31.000 casas", "treinta y un mil casas"),
+            ("es", "101.500 €", "ciento un mil quinientos €"),
+            ("es", "21.000.000 de euros", "veintiún millones de euros"),
+            ("es", "1.021", "mil veintiuno"),
+            ("es", "1.000", "mil"),
+            ("de", "101.000 Euro", "einhunderteintausend Euro"),
+            ("de", "1.000 Euro", "eintausend Euro"),
+            ("de", "1.001", "eintausendeins"),
+        ):
+            with self.subTest(lang=lang, text=text):
+                self.assertEqual(normalize_v2(text, lang), expected)
+
     def test_yuan_and_yen_rules_only_expand_whole_amounts(self):
         for lang, unit in (("zh", "元"), ("ja", "円")):
             with self.subTest(lang=lang):
