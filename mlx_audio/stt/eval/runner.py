@@ -23,7 +23,7 @@ from .seed_tts import (
 from .wer import WERResult, aggregate_wer, compute_wer
 
 T = TypeVar("T")
-SUPPORTED_METRICS = ("wer",)
+SUPPORTED_METRICS = ("wer", "cer")
 
 
 def run_stt_wer_eval(
@@ -152,6 +152,8 @@ def run_stt_wer_eval(
         "total_audio_duration_sec": audio_duration_total,
         "rtf": total_wall_time / audio_duration_total if audio_duration_total else None,
     }
+    if "cer" in metrics:
+        summary.update(_write_character_scores(output_path, records))
     if summary_metadata:
         summary.update(summary_metadata)
 
@@ -218,7 +220,7 @@ def _validate_metrics(metrics: Optional[Iterable[str]]) -> list[str]:
         requested = ", ".join(unsupported)
         raise ValueError(f"Unsupported metric(s): {requested}. Supported: {supported}.")
 
-    return list(dict.fromkeys(normalized))
+    return list(dict.fromkeys(["wer", *normalized]))
 
 
 def _batched(iterable: Iterable[T], batch_size: int) -> Iterator[list[T]]:
@@ -306,6 +308,38 @@ def _wav_duration_seconds(path: Path) -> Optional[float]:
         return None
 
 
+def _write_character_scores(
+    output_path: Path, records: list[dict[str, Any]]
+) -> dict[str, float]:
+    # A separate report also covers predictions cached before CER was requested.
+    total_edits = total_chars = 0
+    sum_rates = 0.0
+    with (output_path / "cer.jsonl").open("w", encoding="utf-8") as report:
+        for record in records:
+            reference = record["reference_normalized"]
+            hypothesis = record["hypothesis_normalized"]
+            # Pass characters to the existing scorer to avoid splitting on spaces.
+            score = compute_wer(iter(reference), iter(hypothesis))
+            rate = score.edits / max(len(reference), 1)
+            total_edits += score.edits
+            total_chars += len(reference)
+            sum_rates += rate
+            row = {
+                "utt_id": record["utt_id"],
+                "source_path": record.get("source_path") or record["audio_path"],
+                "reference_characters": len(reference),
+                "substitutions": score.substitutions,
+                "deletions": score.deletions,
+                "insertions": score.insertions,
+                "cer": rate,
+            }
+            report.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return {
+        "cer_micro": total_edits / max(total_chars, 1),
+        "cer_macro": sum_rates / len(records),
+    }
+
+
 def _write_summary(output_path: Path, summary: dict[str, Any]) -> None:
     with open(output_path / "summary.json", "w", encoding="utf-8") as summary_file:
         json.dump(summary, summary_file, ensure_ascii=False, indent=2)
@@ -328,5 +362,8 @@ def _write_summary(output_path: Path, summary: dict[str, Any]) -> None:
             f"{summary['deletion_rate'] * 100:.3f}% / "
             f"{summary['insertion_rate'] * 100:.3f}%\n"
         )
+        if "cer_micro" in summary:
+            summary_file.write(f"CER micro: {summary['cer_micro'] * 100:.3f}%\n")
+            summary_file.write(f"CER macro: {summary['cer_macro'] * 100:.3f}%\n")
         if summary["rtf"] is not None:
             summary_file.write(f"RTF: {summary['rtf']:.3f}\n")

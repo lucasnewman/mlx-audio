@@ -37,11 +37,15 @@ def test_compute_wer_insertion():
         ("a b", "", (0, 2, 0)),
         # Two substitutions tie with a deletion and an insertion.
         ("a b", "b a", (2, 0, 0)),
+        ("x a b x", "x b a x", (2, 0, 0)),
+        ("x x", "x x x", (0, 0, 1)),
     ],
 )
 def test_compute_wer_alignment_counts(reference, hypothesis, counts):
     result = compute_wer(reference, hypothesis)
     assert (result.substitutions, result.deletions, result.insertions) == counts
+    assert result.reference_tokens == len(reference.split())
+    assert result.hypothesis_tokens == len(hypothesis.split())
 
 
 def test_aggregate_wer_reports_micro_and_macro():

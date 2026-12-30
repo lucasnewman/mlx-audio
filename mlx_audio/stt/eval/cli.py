@@ -74,8 +74,9 @@ def parse_args(argv: Optional[list[str]] = None):
         "--metrics",
         nargs="+",
         default=["wer"],
+        type=str.lower,
         choices=SUPPORTED_METRICS,
-        help="Metrics to compute. Currently supported: wer.",
+        help="WER is always reported. Add cer to also score character errors.",
     )
     parser.add_argument(
         "--verbose", action="store_true", help="Pass verbose=True when supported."

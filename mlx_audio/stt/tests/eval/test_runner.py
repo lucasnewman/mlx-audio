@@ -51,6 +51,8 @@ def test_run_seed_tts_eval_with_fake_model(tmp_path):
     assert summary["num_samples"] == 1
     assert summary["language"] == "en"
     assert summary["metrics"] == ["wer"]
+    assert "cer_micro" not in summary
+    assert not (tmp_path / "out" / "cer.jsonl").exists()
     assert summary["wer_micro"] == 0.0
     assert fake_model.calls == [
         {
@@ -238,6 +240,88 @@ def test_run_stt_wer_eval_accepts_explicit_metrics(tmp_path):
     assert summary["metrics"] == ["wer"]
 
 
+def test_character_scores_include_cached_predictions(tmp_path):
+    class Model:
+        def generate(self, audio):
+            return {"a": "你好世介", "b": "ab", "c": ""}[audio]
+
+    samples = list(
+        iter_standard_eval_samples(
+            [
+                {"id": 1, "path": "a", "text": "你好世界！"},
+                {"id": 1, "path": "b", "text": "A   b"},
+                {"id": 2, "path": "c", "text": "ok"},
+            ]
+        )
+    )
+    model = Model()
+    run_stt_wer_eval(model, samples, tmp_path, dataset_name="mixed")
+    cache = tmp_path / "predictions.jsonl"
+    original = cache.read_bytes()
+    summary = run_stt_wer_eval(
+        model,
+        samples,
+        tmp_path,
+        dataset_name="mixed",
+        skip_existing=True,
+        metrics=["CER", "wer", "cer"],
+    )
+    assert summary["metrics"] == ["wer", "cer"]
+    assert summary["num_skipped"] == 3
+    assert cache.read_bytes() == original
+    assert summary["cer_micro"] == pytest.approx(4 / 9)
+    assert summary["cer_macro"] == pytest.approx((1 / 4 + 1 / 3 + 1) / 3)
+    lines = (tmp_path / "cer.jsonl").read_text().splitlines()
+    rows = [json.loads(line) for line in lines]
+    assert [r["source_path"] for r in rows] == ["a", "b", "c"]
+    assert [r["cer"] for r in rows] == [1 / 4, 1 / 3, 1.0]
+    assert "CER micro: 44.444%" in (tmp_path / "summary.txt").read_text()
+
+
+def test_character_insertions_on_empty_references(tmp_path):
+    model = FakeModel()
+    samples = [
+        STTEvalSample("a", tmp_path / "a.wav", ""),
+        STTEvalSample("b", tmp_path / "b.wav", "..."),
+    ]
+    run_stt_wer_eval(model, samples[:1], tmp_path, dataset_name="silence")
+    summary = run_stt_wer_eval(
+        model,
+        samples,
+        tmp_path,
+        dataset_name="silence",
+        skip_existing=True,
+        metrics=["cer"],
+    )
+    assert summary["num_skipped"] == 1
+    assert len(model.calls) == 2
+    assert summary["cer_micro"] == 2 * len("hello world")
+    assert summary["cer_macro"] == len("hello world")
+    rows = [
+        json.loads(line) for line in (tmp_path / "cer.jsonl").read_text().splitlines()
+    ]
+    assert [row["insertions"] for row in rows] == [11, 11]
+    assert rows[0]["source_path"] == str(samples[0].audio_path)
+
+
+def test_cli_adds_character_error_rate_to_wer(tmp_path, capsys):
+    from mlx_audio.stt.eval.cli import main
+
+    sample = STTEvalSample("utt", tmp_path / "sample.wav", "Hello, world!")
+    with (
+        patch("mlx_audio.stt.eval.runner.load_model", return_value=FakeModel()),
+        patch(
+            "mlx_audio.stt.eval.runner.iter_seed_tts_english_samples",
+            return_value=[sample],
+        ),
+    ):
+        main(["--output-dir", str(tmp_path), "--metrics", "CER"])
+
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["metrics"] == ["wer", "cer"]
+    assert summary["cer_micro"] == summary["wer_micro"] == 0.0
+
+
 def test_run_stt_wer_eval_rejects_unsupported_metrics(tmp_path):
     try:
         run_stt_wer_eval(
@@ -245,7 +329,7 @@ def test_run_stt_wer_eval_rejects_unsupported_metrics(tmp_path):
             samples=[],
             output_dir=tmp_path / "out",
             dataset_name="custom",
-            metrics=["cer"],
+            metrics=["bleu"],
         )
     except ValueError as exc:
         assert "Unsupported metric" in str(exc)
