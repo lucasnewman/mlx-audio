@@ -18,6 +18,7 @@ from tokenizers import models, pre_tokenizers
 from mlx_audio.convert import Domain, convert, get_model_type
 from mlx_audio.registry import classify_model
 from mlx_audio.tts.models.libra_tts import Model, ModelConfig
+from mlx_audio.tts.models.libra_tts.frontend import normalize_v2
 from mlx_audio.tts.models.libra_tts.libra_tts import (
     LowRankEmbedding,
     LowRankLinear,
@@ -493,6 +494,15 @@ class TestLibraTTS(unittest.TestCase):
         self.assertIsInstance(m.codec_emb, nn.Embedding)
         self.assertEqual(m.decoder.head.cb_first.dtype, mx.float32)
         self.assertEqual(m.decoder.body.blocks[0].tw_a.dtype, mx.float16)
+
+    def test_phone_numbers_with_native_digits(self):
+        for lang, number, expected in (
+            ("hi", "९८७-६५४-३२१०", "नौ आठ सात, छह पाँच चार, तीन दो एक शून्य"),
+            ("ur", "۹۸۷-۶۵۴-۳۲۱۰", "نو آٹھ سات, چھ پانچ چار, تین دو ایک صفر"),
+        ):
+            with self.subTest(lang=lang):
+                self.assertEqual(normalize_v2(number, lang), expected)
+                self.assertEqual(normalize_v2("987-654-3210", lang), expected)
 
     def test_prompt_layout_plain_and_styled(self):
         cfg = self.model.config

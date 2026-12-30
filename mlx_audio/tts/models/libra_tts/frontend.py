@@ -738,7 +738,7 @@ _V2_RANGE_TO: Dict[str, str] = {
 def _spell_digits(s: str, lang: str) -> str:
     digs = _V2_DIGITS[lang]
     sep = "" if lang == "zh" else ("・" if lang == "ja" else " ")
-    return sep.join(digs[int(c)] for c in s if "0" <= c <= "9")
+    return sep.join(digs[int(c)] for c in s if c.isdecimal())
 
 
 # --- Pure-stdlib cardinal spellers for case-/gender-invariant integers (0 .. 999,999,999) ---
