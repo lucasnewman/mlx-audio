@@ -310,6 +310,9 @@ def convert(
     # Ensure the destination directory for MLX model exists before copying files
     mlx_path.mkdir(parents=True, exist_ok=True)
 
+    # Source weight files that the model merges into model.safetensors
+    merged = set(getattr(model, "merged_weight_files", ()))
+
     # Copy Python and JSON files from the model path to the MLX path
     for pattern in [
         "*.py",
@@ -324,12 +327,15 @@ def convert(
     ]:
         files = glob.glob(str(model_path / pattern))
         for file in files:
-            shutil.copy(file, mlx_path)
+            if Path(file).name not in merged:
+                shutil.copy(file, mlx_path)
 
         # Check files in subdirectories up to two levels deep
         subdir_files = glob.glob(str(model_path / "**" / pattern), recursive=True)
         for file in subdir_files:
             rel_path = Path(file).relative_to(model_path)
+            if str(rel_path) in merged:
+                continue
             # Create subdirectories if they don't exist
             dest_dir = mlx_path / rel_path.parent
             dest_dir.mkdir(parents=True, exist_ok=True)

@@ -435,6 +435,7 @@ class TestLibraTTS(unittest.TestCase):
             convert_tts(
                 hf_path=str(self.model_dir), mlx_path=td, quantize=True, dtype="float16"
             )
+            self.assertFalse((Path(td) / "codec.safetensors").exists())
             model = load(Path(td), strict=True)
             self.assertEqual(model.decoder.head.pre_conv.w.dtype, mx.float32)
             self.assertGreater(next(model.generate("Hello.", max_tokens=4)).samples, 0)
