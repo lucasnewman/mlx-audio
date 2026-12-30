@@ -103,3 +103,11 @@ def test_detection_survives_missing_optional_dependencies(monkeypatch, tmp_path)
         domain,
         "literal",
     )
+
+
+def test_phonon_asr_still_resolves_by_name():
+    path = Path("FermionResearch/Phonon-1")
+    config = {"model_type": "phonon", "config_schema": "fermion.phonon/1"}
+    domain = convert.detect_model_domain(config, path)
+    assert domain == convert.Domain.STT
+    assert convert.get_model_type(config, path, domain) == "phonon"

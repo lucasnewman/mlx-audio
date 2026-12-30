@@ -381,7 +381,10 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
     2. Config key matching
     3. Path pattern matching
     """
-    if model_type_from_config(config) in {"mimo_audio", "mt_sidon"}:
+    model_type = model_type_from_config(config)
+    if model_type in {"pocket_tts", "gradium_phonon_tts"}:
+        return Domain.TTS
+    if model_type in {"mimo_audio", "mt_sidon"}:
         return Domain.STS
     model_identifier = _get_model_identifier(config)
 
@@ -408,6 +411,8 @@ def get_model_type(config: dict, model_path: Path, domain: Domain) -> str:
     """Determine the specific model type within a domain."""
     # Check both model_type and name fields
     model_type = (model_type_from_config(config) or "").lower()
+    if domain == Domain.TTS and model_type == "gradium_phonon_tts":
+        return "pocket_tts"
     model_name = config.get("name", "").lower()
     class_name = config.get("_class_name", "").lower()
 
@@ -706,8 +711,11 @@ def convert(
     if prepare_config is not None:
         config = prepare_config(config, model_path)
 
+    config_for_model = config
+    if domain == Domain.TTS and model_type == "pocket_tts":
+        config_for_model = {**config, "model_path": str(model_path)}
     model_config = (
-        model_class.ModelConfig.from_dict(config)
+        model_class.ModelConfig.from_dict(config_for_model)
         if hasattr(model_class, "ModelConfig")
         else config
     )
