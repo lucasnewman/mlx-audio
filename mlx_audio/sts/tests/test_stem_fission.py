@@ -242,6 +242,22 @@ class TestModules:
 
 
 class TestPipelineAndCLI:
+    @pytest.mark.parametrize(
+        "pcm",
+        [
+            np.array([-32768, -8192, 0, 16384], dtype=np.int16),
+            np.array([0, 96, 128, 192], dtype=np.uint8),
+            np.array([-(2**31), -(2**29), 0, 2**30], dtype=np.int32),
+        ],
+    )
+    def test_integer_pcm_matches_normalized_audio(self, pcm):
+        model = _make_stub_model(_Identity)
+        expected = np.tile([-1.0, -0.25, 0.0, 0.5], (2, 1))
+        separated = model.separate(pcm[None, :], SAMPLE_RATE)["a"]
+        generated = model.generate(mx.array(pcm), sample_rate=SAMPLE_RATE).audios["a"]
+        np.testing.assert_array_equal(np.asarray(separated), expected)
+        np.testing.assert_array_equal(np.asarray(generated), expected.T)
+
     def test_overlapping_chunks_reconstruct_song(self):
         rng = np.random.default_rng(0)
         for extend_edges in (True, False):

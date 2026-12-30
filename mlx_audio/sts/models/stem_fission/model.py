@@ -226,7 +226,8 @@ class Model(nn.Module):
     ) -> dict[str, mx.array]:
         """Separate a channels-first waveform ``[channels, samples]`` into stereo ``[2, samples]`` stems.
 
-        Matches Meta FAIR Stem Fission's Python API. Mono input is duplicated to stereo.
+        Mono input is duplicated to stereo. Integer PCM is scaled to full-scale
+        floating point, with unsigned samples centered at the dtype midpoint.
         """
         selected, passes, overlap = self._resolve_stems_and_quality(stems, quality)
         arr = waveform if isinstance(waveform, mx.array) else mx.array(waveform)
@@ -236,7 +237,13 @@ class Model(nn.Module):
             )
         if sample_rate <= 0:
             raise ValueError(f"sample_rate must be positive, got {sample_rate}")
-        arr = arr.astype(mx.float32)
+        if mx.issubdtype(arr.dtype, mx.integer):
+            # Scale before the STFT so its coefficients fit in float16.
+            scale = float(1 << (arr.itemsize * 8 - 1))
+            offset = scale if mx.issubdtype(arr.dtype, mx.unsignedinteger) else 0.0
+            arr = (arr.astype(mx.float32) - offset) / scale
+        else:
+            arr = arr.astype(mx.float32)
         if arr.shape[0] == 1:
             arr = mx.concatenate((arr, arr), axis=0)
 
@@ -300,7 +307,6 @@ class Model(nn.Module):
                     "A positive integer sample_rate is required for arrays"
                 )
             arr = audio if isinstance(audio, mx.array) else mx.array(audio)
-            arr = arr.astype(mx.float32)
             if arr.ndim == 1:
                 waveform = arr[None, :]
             elif arr.ndim == 2:
