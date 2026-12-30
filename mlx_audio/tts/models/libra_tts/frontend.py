@@ -843,7 +843,8 @@ def _de_int(n: int) -> str:
         return f"{h_w}hundert" + (_de_int(r) if r else "")
     if n < 10**6:
         q, r = divmod(n, 1000)
-        q_w = "ein" if q == 1 else _de_int(q)
+        # "eins" loses its s before "tausend": einhunderteintausend
+        q_w = _de_int(q).removesuffix("s") if q % 100 == 1 else _de_int(q)
         return f"{q_w}tausend" + (_de_int(r) if r else "")
     q, r = divmod(n, 10**6)
     q_w = "eine Million" if q == 1 else f"{_de_int(q)} Millionen"
@@ -1031,12 +1032,18 @@ def _es_int(n: int) -> str:
     if n < 1000:
         h, r = divmod(n, 100)
         return hunds[h] + (f" {_es_int(r)}" if r else "")
+
+    def _short_uno(q: int) -> str:
+        # "uno" becomes "un" before "mil" and "millones": veintiún mil, treinta y un mil
+        w = _es_int(q)
+        return re.sub(r"uno$", "un", w.replace("veintiuno", "veintiún"))
+
     if n < 10**6:
         q, r = divmod(n, 1000)
-        base = "mil" if q == 1 else f"{_es_int(q)} mil"
+        base = "mil" if q == 1 else f"{_short_uno(q)} mil"
         return base + (f" {_es_int(r)}" if r else "")
     q, r = divmod(n, 10**6)
-    base = "un millón" if q == 1 else f"{_es_int(q)} millones"
+    base = "un millón" if q == 1 else f"{_short_uno(q)} millones"
     return base + (f" {_es_int(r)}" if r else "")
 
 
