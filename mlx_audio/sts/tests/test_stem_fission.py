@@ -9,6 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
 from mlx_audio import audio_io
 from mlx_audio.registry import classify_model, model_type_from_config
@@ -58,24 +59,6 @@ VARIANTS = {
     ),
     "band_bias": SeparatorConfig(stems=1, value_gain=True, band_bias=True, **SEP_BASE),
 }
-
-
-def _count_params(module: nn.Module) -> int:
-    total = 0
-
-    def _walk(tree):
-        nonlocal total
-        if isinstance(tree, mx.array):
-            total += tree.size
-        elif isinstance(tree, dict):
-            for v in tree.values():
-                _walk(v)
-        elif isinstance(tree, list):
-            for v in tree:
-                _walk(v)
-
-    _walk(module.parameters())
-    return total
 
 
 class _NoFeatures(nn.Module):
@@ -129,8 +112,10 @@ class TestConfigAndRegistry:
             "dereverb-v1-Large": 908_617_092,
         }
         for name, spec in MODELS.items():
-            # Avoid materializing multi-GB buffers by checking shapes via eval_fn / config counts
             config = ModelConfig.from_preset(name)
+            # Reading shapes leaves the full-size parameter arrays unevaluated.
+            params = tree_flatten(Model(config).parameters())
+            assert sum(p.size for _, p in params) == expected[name]
             assert config.model_type == "stem_fission"
             assert config.stems == spec.stems
             assert config.default_quality == spec.default_quality
@@ -369,19 +354,7 @@ class TestPipelineAndCLI:
             model_name="tiny-test",
         )
         original = Model(config)
-        flat_params = {}
-
-        def _flatten(tree, prefix=""):
-            if isinstance(tree, mx.array):
-                flat_params[prefix] = tree
-            elif isinstance(tree, dict):
-                for k, v in tree.items():
-                    _flatten(v, f"{prefix}.{k}" if prefix else k)
-            elif isinstance(tree, list):
-                for i, v in enumerate(tree):
-                    _flatten(v, f"{prefix}.{i}" if prefix else str(i))
-
-        _flatten(original.parameters())
+        flat_params = dict(tree_flatten(original.parameters()))
         mx.save_safetensors(str(tmp_path / "model.safetensors"), flat_params)
         (tmp_path / "config.json").write_text(json.dumps(config.to_dict()))
 
