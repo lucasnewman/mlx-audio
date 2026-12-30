@@ -4,7 +4,6 @@ import inspect
 import itertools
 import json
 import time
-import wave
 from pathlib import Path
 from typing import Any, Iterable, Optional, TypeVar, Union
 
@@ -115,7 +114,7 @@ def run_stt_wer_eval(
                     "hypothesis_normalized": hypothesis_normalized,
                     **wer_result.to_dict(),
                     "wall_time_sec": wall_time,
-                    "audio_duration_sec": _wav_duration_seconds(sample.audio_path),
+                    "audio_duration_sec": _audio_duration_seconds(sample.audio_path),
                     "metadata": dict(sample.metadata),
                 }
                 records.append(record)
@@ -131,11 +130,10 @@ def run_stt_wer_eval(
         raise RuntimeError("All model hypotheses were empty.")
 
     aggregates = aggregate_wer(wer_results)
-    audio_duration_total = sum(
-        float(record["audio_duration_sec"])
-        for record in records
-        if record.get("audio_duration_sec") is not None
-    )
+    durations = [float(record.get("audio_duration_sec") or 0) for record in records]
+    audio_duration_total = sum(durations)
+    # Wall time covers every utterance, including resumed predictions.
+    rtf = total_wall_time / audio_duration_total if min(durations) > 0 else None
     summary = {
         "model": str(model_id),
         "dataset_name": dataset_name,
@@ -150,7 +148,7 @@ def run_stt_wer_eval(
         **aggregates,
         "total_wall_time_sec": total_wall_time,
         "total_audio_duration_sec": audio_duration_total,
-        "rtf": total_wall_time / audio_duration_total if audio_duration_total else None,
+        "rtf": rtf,
     }
     if summary_metadata:
         summary.update(summary_metadata)
@@ -296,13 +294,17 @@ def _wer_result_from_record(record: dict[str, Any]) -> WERResult:
     )
 
 
-def _wav_duration_seconds(path: Path) -> Optional[float]:
+def _audio_duration_seconds(path: Path) -> Optional[float]:
+    import miniaudio
+
     try:
-        with wave.open(str(path), "rb") as wav_file:
-            frames = wav_file.getnframes()
-            sample_rate = wav_file.getframerate()
-            return frames / sample_rate if sample_rate else None
-    except Exception:
+        try:
+            info = miniaudio.get_file_info(str(path))
+        except miniaudio.DecodeError:
+            # Cached WAV files can lack a file extension.
+            info = miniaudio.wav_get_file_info(str(path))
+        return info.num_frames / info.sample_rate if info.num_frames else None
+    except (miniaudio.MiniaudioError, OSError, ValueError, ZeroDivisionError):
         return None
 
 

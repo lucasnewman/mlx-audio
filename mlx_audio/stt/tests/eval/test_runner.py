@@ -1,9 +1,13 @@
 import json
+import shutil
 from dataclasses import dataclass
 from unittest.mock import patch
 
+import numpy as np
 import pytest
+from scipy.io import wavfile
 
+from mlx_audio.audio_io import write
 from mlx_audio.stt.eval.runner import _batched, run_seed_tts_eval, run_stt_wer_eval
 from mlx_audio.stt.eval.schema import STTEvalSample
 from mlx_audio.stt.eval.seed_tts import SeedTTSSample
@@ -24,6 +28,42 @@ class FakeModel:
             {"audio_path": audio_path, "language": language, "temperature": temperature}
         )
         return FakeOutput(text="hello world")
+
+
+@pytest.mark.parametrize("suffix", ["wav", "flac"])
+def test_rtf_includes_all_audio_when_resuming(tmp_path, suffix):
+    pcm = tmp_path / "pcm"
+    stereo = tmp_path / f"stereo.{suffix}"
+    wavfile.write(pcm, 8000, np.zeros(8000, dtype=np.int16))
+    audio = np.zeros((32000, 2), dtype=np.float32)
+    if suffix == "flac":
+        if not shutil.which("ffmpeg"):
+            pytest.skip("ffmpeg required to encode FLAC")
+        write(stereo, audio, 16000, format="flac")
+    else:
+        wavfile.write(stereo, 16000, audio)
+
+    samples = [STTEvalSample(p.name, p, "hello world") for p in (pcm, stereo)]
+    model = FakeModel()
+    for resume in (False, True):
+        result = run_stt_wer_eval(
+            model, samples, tmp_path, dataset_name="mixed", skip_existing=resume
+        )
+        assert result["total_audio_duration_sec"] == 3.0
+        assert result["rtf"] == result["total_wall_time_sec"] / 3.0
+    assert len(model.calls) == 2
+
+
+def test_rtf_is_unavailable_when_one_duration_is_unknown(tmp_path):
+    pcm = tmp_path / "pcm.wav"
+    wavfile.write(pcm, 8000, np.zeros(8000, dtype=np.int16))
+    samples = [
+        STTEvalSample("one", pcm, "hello world"),
+        STTEvalSample("two", tmp_path / "missing.wav", "hello world"),
+    ]
+    result = run_stt_wer_eval(FakeModel(), samples, tmp_path, dataset_name="mixed")
+    assert result["rtf"] is None
+    assert "RTF" not in (tmp_path / "summary.txt").read_text()
 
 
 def test_run_seed_tts_eval_with_fake_model(tmp_path):
