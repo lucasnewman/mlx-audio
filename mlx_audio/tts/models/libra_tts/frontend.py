@@ -1342,7 +1342,8 @@ _ES_FEM_NEXT = re.compile(
     re.I,
 )
 _PT_FEM_NEXT = re.compile(
-    r"^\s+(?:[a-zà-ÿ]+(?:ções|sões|dades|tades|tudes|agens)\b|"
+    r"^\s+(?!(?:corações|calções)\b)"
+    r"(?:[a-zà-ÿ]+(?:ções|sões|dades|tades|tudes|agens)\b|"
     r"(?:vezes|pessoas|visitas|horas|páginas|peças|unidades|toneladas|entradas|casas|famílias|palavras|linhas|"
     r"calorias|garrafas|semanas|milhas|libras|cidades|regiões|ações|canções|seções|cópias|folhas|flores|"
     r"cadeiras|mesas|portas|janelas|lojas|escolas|empresas|obras|cartas|notas|contas|vendas|compras|listas|"

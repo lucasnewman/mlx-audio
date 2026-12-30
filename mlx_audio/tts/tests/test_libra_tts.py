@@ -528,6 +528,10 @@ class TestLibraTTS(unittest.TestCase):
             ("1.500 mulheres", "mil e quinhentas mulheres"),
             ("1.002 euros", "mil e dois euros"),
             ("21.000 euros", "vinte e um mil euros"),
+            ("1.002 corações", "mil e dois corações"),
+            ("21.000 calções", "vinte e um mil calções"),
+            ("2.300 CALÇÕES.", "dois mil e trezentos CALÇÕES."),
+            ("1.002 decorações", "mil e duas decorações"),
             # "e" follows a million only before a remainder below 100 or a round hundred
             (
                 "1.234.567 euros",
