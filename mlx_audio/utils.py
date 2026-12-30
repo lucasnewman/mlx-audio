@@ -986,6 +986,10 @@ def load_model(model_name: str):
     Raises:
         ValueError: If the model type cannot be determined or is not supported
     """
+    # Avoid fetching every training checkpoint to probe a config-less pack collection.
+    if _get_stt_utils().is_tinyasr_source(model_name):
+        return _get_stt_utils().load_model(model_name)
+
     model_name_parts = get_model_name_parts(model_name)
     load_error = None
 

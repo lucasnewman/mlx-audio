@@ -16,6 +16,7 @@ from mlx_audio.utils import (
 )
 
 SAMPLE_RATE = 16000
+TINYASR_REPO = "TelegramMessenger/TinyASR"
 
 
 def _filter_generate_kwargs(parameters, kwargs, verbose):
@@ -109,6 +110,7 @@ MODEL_REMAPPING = {
     "glm": "glmasr",
     "mimo": "mimo_v2_asr",
     "sensevoice": "sensevoice",
+    "tinyasr": "tinyasr",
     "voxtral": "voxtral",
     "voxtral_realtime": "voxtral_realtime",
     "vibevoice": "vibevoice_asr",
@@ -171,6 +173,12 @@ def load_audio(
     return mx.array(audio, dtype=dtype)
 
 
+def is_tinyasr_source(source: Union[str, Path]) -> bool:
+    return str(source).lower() == TINYASR_REPO.lower() or str(source).endswith(
+        (".tzf", ".tzf.gz")
+    )
+
+
 def load_model(
     model_path: Union[str, Path],
     lazy: bool = False,
@@ -189,6 +197,19 @@ def load_model(
     Returns:
         nn.Module: The loaded and initialized model.
     """
+    # TinyASR has no root config. Each pack contains its own weights and vocabulary.
+    if is_tinyasr_source(model_path):
+        from mlx_audio.stt.models.tinyasr import load_pack
+
+        return load_pack(
+            model_path,
+            language=kwargs.get("language"),
+            pack=kwargs.get("pack"),
+            revision=kwargs.get("revision"),
+            force_download=kwargs.get("force_download", False),
+            lazy=lazy,
+        )
+
     source = model_path
     if isinstance(model_path, str):
         kwargs.setdefault("model_name_parts", get_model_name_parts(model_path))
