@@ -80,8 +80,9 @@ def run_stt_wer_eval(
         progress = tqdm(sample_iterable, total=total, desc="STT WER", unit="utt")
         for batch in _batched(progress, dataset_batch_size):
             for sample in batch:
-                if skip_existing and sample.utt_id in existing:
-                    record = existing[sample.utt_id]
+                key = (sample.utt_id, sample.source_path or str(sample.audio_path))
+                if key in existing:
+                    record = existing[key]
                     records.append(record)
                     wer_results.append(_wer_result_from_record(record))
                     total_wall_time += float(record.get("wall_time_sec", 0.0) or 0.0)
@@ -265,19 +266,22 @@ def _extract_text(result: Any) -> str:
     return str(result).strip()
 
 
-def _load_existing_predictions(predictions_path: Path) -> dict[str, dict[str, Any]]:
+def _load_existing_predictions(
+    predictions_path: Path,
+) -> dict[tuple[str, str], dict[str, Any]]:
     if not predictions_path.exists():
         return {}
 
-    records: dict[str, dict[str, Any]] = {}
+    records: dict[tuple[str, str], dict[str, Any]] = {}
     with open(predictions_path, "r", encoding="utf-8") as predictions_file:
         for line in predictions_file:
             if not line.strip():
                 continue
             record = json.loads(line)
             utt_id = record.get("utt_id")
-            if utt_id:
-                records[str(utt_id)] = record
+            source = record.get("source_path") or record.get("audio_path")
+            if utt_id and source:
+                records[(str(utt_id), source)] = record
     return records
 
 
