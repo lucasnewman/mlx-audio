@@ -16,6 +16,7 @@ __all__ = [
     "phonon",
     "qwen3_asr",
     "sensevoice",
+    "tinyasr",
     "voxtral",
     "voxtral_realtime",
     "wav2vec",

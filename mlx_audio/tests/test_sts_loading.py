@@ -33,11 +33,23 @@ def test_get_model_name_parts_combines_dash_separated_sts_repo_names():
     assert "samaudio" in parts
 
 
+def _stub_model_loaders(monkeypatch, utils, sts_utils):
+    empty_utils = types.SimpleNamespace(
+        MODEL_REMAPPING={},
+        load_model=lambda _: None,
+        is_tinyasr_source=lambda _: False,
+    )
+    monkeypatch.setattr(utils, "_get_tts_utils", lambda: empty_utils)
+    monkeypatch.setattr(utils, "_get_stt_utils", lambda: empty_utils)
+    monkeypatch.setattr(utils, "_get_sts_utils", lambda: sts_utils)
+    monkeypatch.setattr(utils, "_get_lid_utils", lambda: empty_utils)
+    monkeypatch.setattr(utils, "_get_vad_utils", lambda: empty_utils)
+
+
 def test_top_level_load_model_routes_sts(monkeypatch):
     import mlx_audio.utils as utils
 
     sentinel = object()
-    empty_utils = types.SimpleNamespace(MODEL_REMAPPING={}, load_model=lambda _: None)
     sts_utils = types.SimpleNamespace(
         MODEL_REMAPPING={"lfm_audio": "lfm_audio"},
         load_model=lambda model_name: sentinel,
@@ -48,11 +60,7 @@ def test_top_level_load_model_routes_sts(monkeypatch):
         "load_config",
         lambda model_name: {"model_type": "lfm_audio"},
     )
-    monkeypatch.setattr(utils, "_get_tts_utils", lambda: empty_utils)
-    monkeypatch.setattr(utils, "_get_stt_utils", lambda: empty_utils)
-    monkeypatch.setattr(utils, "_get_sts_utils", lambda: sts_utils)
-    monkeypatch.setattr(utils, "_get_lid_utils", lambda: empty_utils)
-    monkeypatch.setattr(utils, "_get_vad_utils", lambda: empty_utils)
+    _stub_model_loaders(monkeypatch, utils, sts_utils)
 
     result = utils.load_model("mlx-community/LFM2.5-Audio-1.5B-4bit")
     assert result is sentinel
@@ -205,7 +213,6 @@ def test_top_level_load_model_routes_sts_from_name_when_config_missing(monkeypat
     import mlx_audio.utils as utils
 
     sentinel = object()
-    empty_utils = types.SimpleNamespace(MODEL_REMAPPING={}, load_model=lambda _: None)
     sts_utils = types.SimpleNamespace(
         MODEL_REMAPPING={
             "deepfilternet": "deepfilternet",
@@ -222,11 +229,7 @@ def test_top_level_load_model_routes_sts_from_name_when_config_missing(monkeypat
         raise FileNotFoundError("config missing at repo root")
 
     monkeypatch.setattr(utils, "load_config", raise_missing_config)
-    monkeypatch.setattr(utils, "_get_tts_utils", lambda: empty_utils)
-    monkeypatch.setattr(utils, "_get_stt_utils", lambda: empty_utils)
-    monkeypatch.setattr(utils, "_get_sts_utils", lambda: sts_utils)
-    monkeypatch.setattr(utils, "_get_lid_utils", lambda: empty_utils)
-    monkeypatch.setattr(utils, "_get_vad_utils", lambda: empty_utils)
+    _stub_model_loaders(monkeypatch, utils, sts_utils)
 
     assert utils.load_model("mlx-community/DeepFilterNet-mlx") is sentinel
     assert utils.load_model("kyutai/moshiko-mlx-q4") is sentinel
@@ -237,7 +240,6 @@ def test_top_level_load_model_routes_sts_from_sts_config_heuristics(monkeypatch)
     import mlx_audio.utils as utils
 
     sentinel = object()
-    empty_utils = types.SimpleNamespace(MODEL_REMAPPING={}, load_model=lambda _: None)
     sts_utils = types.SimpleNamespace(
         MODEL_REMAPPING={"sam_audio": "sam_audio"},
         load_model=lambda model_name: sentinel,
@@ -253,11 +255,7 @@ def test_top_level_load_model_routes_sts_from_sts_config_heuristics(monkeypatch)
             "transformer": {},
         },
     )
-    monkeypatch.setattr(utils, "_get_tts_utils", lambda: empty_utils)
-    monkeypatch.setattr(utils, "_get_stt_utils", lambda: empty_utils)
-    monkeypatch.setattr(utils, "_get_sts_utils", lambda: sts_utils)
-    monkeypatch.setattr(utils, "_get_lid_utils", lambda: empty_utils)
-    monkeypatch.setattr(utils, "_get_vad_utils", lambda: empty_utils)
+    _stub_model_loaders(monkeypatch, utils, sts_utils)
 
     assert utils.load_model("local-sam-model") is sentinel
 
