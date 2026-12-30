@@ -19,6 +19,7 @@ from mlx_audio.utils import (
 MODEL_REMAPPING = {
     "reverb": "reverb",
     "zonos3_mini": "zonos3",
+    "zonos3_small": "zonos3_small",
     "maya3": "maya2",
     "maya2": "maya2",
     "gradium_phonon_tts": "pocket_tts",

@@ -377,10 +377,13 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
     """
     Detect the model domain from its configuration and repository path.
 
-    Check path hints, then registered model identifiers, then inferred config keys.
+    Check family overrides, path hints, registered identifiers, then inferred keys.
     """
     identifiers = _model_identifiers(config)
-    if identifiers[0] in {"mimo_audio", "mt_sidon"}:
+    model_type = identifiers[0]
+    if model_type in {"pocket_tts", "gradium_phonon_tts"}:
+        return Domain.TTS
+    if model_type in {"mimo_audio", "mt_sidon"}:
         return Domain.STS
 
     # 1. Path pattern matching
@@ -405,7 +408,11 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
 
 def get_model_type(config: dict, model_path: Path, domain: Domain) -> str:
     """Determine the specific model type within a domain."""
-    for candidate in _model_identifiers(config):
+    identifiers = _model_identifiers(config)
+    if domain == Domain.TTS and identifiers[0] == "gradium_phonon_tts":
+        return "pocket_tts"
+
+    for candidate in identifiers:
         resolved_model_type = _resolve_model_type(candidate, domain)
         if resolved_model_type:
             return resolved_model_type
@@ -699,8 +706,11 @@ def convert(
     if prepare_config is not None:
         config = prepare_config(config, model_path)
 
+    config_for_model = config
+    if domain == Domain.TTS and model_type == "pocket_tts":
+        config_for_model = {**config, "model_path": str(model_path)}
     model_config = (
-        model_class.ModelConfig.from_dict(config)
+        model_class.ModelConfig.from_dict(config_for_model)
         if hasattr(model_class, "ModelConfig")
         else config
     )

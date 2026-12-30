@@ -1693,5 +1693,57 @@ class TestQwen3TTSStreamFinalChunk(unittest.TestCase):
                 self.assertTrue(all(r.samples > 0 for r in results[:-1]))
 
 
+class TestQwen3TTSPostLoadHookTokenizer(unittest.TestCase):
+    def test_post_load_hook_preserves_qwen2_tokenization_without_warnings(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from transformers import Qwen2Tokenizer
+
+        with TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir)
+            # Transformers only checks the Mistral regex above 100,000 tokens.
+            vocab = {"<|endoftext|>": 0, "i": 1, "P": 2, "iP": 3}
+            vocab.update({str(i): i for i in range(len(vocab), 100_001)})
+            Qwen2Tokenizer(vocab=vocab, merges=[("i", "P")]).save_pretrained(ckpt)
+
+            for config in ({"model_type": "qwen3_tts"}, {}):
+                with self.subTest(config=config):
+                    (ckpt / "config.json").write_text(json.dumps(config))
+                    dummy = SimpleNamespace(tokenizer=None)
+                    with self.assertNoLogs("transformers", level="WARNING"):
+                        Model.post_load_hook(dummy, ckpt)
+
+                    self.assertIsNotNone(dummy.tokenizer)
+                    # The Mistral regex splits at the case change before BPE.
+                    self.assertEqual(dummy.tokenizer.encode("iP"), [vocab["iP"]])
+
+    def test_post_load_hook_falls_back_when_fix_mistral_regex_unsupported(self):
+        from pathlib import Path
+
+        from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model
+
+        calls = []
+
+        def fake_from_pretrained(path, **kwargs):
+            calls.append(kwargs)
+            if "fix_mistral_regex" in kwargs:
+                raise TypeError("unexpected keyword argument 'fix_mistral_regex'")
+            return "fallback_tokenizer"
+
+        dummy = SimpleNamespace(tokenizer=None)
+        with patch(
+            "transformers.AutoTokenizer.from_pretrained",
+            side_effect=fake_from_pretrained,
+        ):
+            Model.post_load_hook(dummy, Path("/nonexistent/qwen3_tts"))
+
+        self.assertEqual(dummy.tokenizer, "fallback_tokenizer")
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[0]["fix_mistral_regex"], False)
+        self.assertNotIn("fix_mistral_regex", calls[1])
+
+
 if __name__ == "__main__":
     unittest.main()

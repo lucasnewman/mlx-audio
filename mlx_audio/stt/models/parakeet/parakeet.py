@@ -347,6 +347,8 @@ class Model(nn.Module):
 
         all_tokens = []
         previous_text = ""
+        previous_token_count = 0
+        end_time = 0.0
 
         for start in tqdm(
             range(0, total_samples, step_samples),
@@ -409,9 +411,17 @@ class Model(nn.Module):
             progress = end / total_samples
             audio_position = end / sample_rate
 
-            # Get start and end times from tokens
-            start_time = all_tokens[0].start if all_tokens else 0.0
-            end_time = all_tokens[-1].end if all_tokens else audio_position
+            # Standalone spaces can settle before the next word. They separate
+            # words in the transcript but should not advance the timestamps.
+            new_tokens = [
+                t for t in settled_tokens[previous_token_count:] if t.text.strip()
+            ]
+            previous_token_count = len(settled_tokens)
+            if new_tokens:
+                start_time = new_tokens[0].start
+                end_time = new_tokens[-1].end
+            else:
+                start_time = end_time
 
             # Get token IDs
             token_ids = [t.id for t in all_tokens]
@@ -833,14 +843,15 @@ class ParakeetCTC(Model):
             hypothesis = []
             token_boundaries = []
             prev_token = -1
+            prev_frame = -1
 
             for t, token_id in enumerate(best_tokens):
                 token_idx = int(token_id)
 
-                if token_idx == len(self.vocabulary):
-                    continue
-
-                if token_idx == prev_token:
+                # A blank between two equal labels makes them separate tokens
+                repeated = token_idx == prev_frame
+                prev_frame = token_idx
+                if repeated or token_idx == len(self.vocabulary):
                     continue
 
                 if prev_token != -1 and not tokenizer.is_special_token(
@@ -877,7 +888,7 @@ class ParakeetCTC(Model):
             if prev_token != -1 and not tokenizer.is_special_token(
                 prev_token, self.vocabulary
             ):
-                last_non_blank = features_len - 1
+                last_non_blank = token_boundaries[-1][0]
                 for t in range(features_len - 1, token_boundaries[-1][0], -1):
                     if int(best_tokens[t]) != len(self.vocabulary):
                         last_non_blank = t

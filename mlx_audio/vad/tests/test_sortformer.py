@@ -188,6 +188,32 @@ class TestSortformerModel(unittest.TestCase):
         for result, end in zip(results, (5.0, 5.08, 5.18)):
             self.assertAlmostEqual(result.segments[0].end, end)
 
+    def test_generate_excludes_padding_from_min_duration(self):
+        model = _make_model()
+        model.update(tree_map(mx.zeros_like, model.parameters()))
+        audio = mx.ones((8000,))
+        result = model.generate(audio, threshold=0.4, min_duration=0.5)
+        self.assertAlmostEqual(result.segments[0].end, 0.5)
+        longer = model.generate(audio, threshold=0.4, min_duration=0.51)
+        self.assertEqual(longer.segments, [])
+
+    def test_generate_keeps_partial_frame_after_leading_silence(self):
+        model = _make_model()
+        model.update(tree_map(mx.zeros_like, model.parameters()))
+        audio = mx.concatenate([mx.zeros((9600,)), mx.ones((17000,))])
+        result = model.generate(audio, threshold=0.4)
+        self.assertAlmostEqual(result.segments[0].start, 0.6)
+        self.assertAlmostEqual(result.segments[0].end, len(audio) / 16000)
+        streamed = list(model.generate_stream(audio, threshold=0.4))
+        self.assertAlmostEqual(streamed[-1].segments[0].end, len(audio) / 16000)
+
+    def test_generate_trims_trailing_silence(self):
+        model = _make_model()
+        model.update(tree_map(mx.zeros_like, model.parameters()))
+        audio = mx.concatenate([mx.ones((9600,)), mx.zeros((17000,))])
+        result = model.generate(audio, threshold=0.4)
+        self.assertAlmostEqual(result.segments[0].end, 0.6)
+
     def test_stream_file_clips_final_segment_to_audio(self):
         model = _make_model(use_aosc=True)
         model.update(tree_map(mx.zeros_like, model.parameters()))

@@ -1621,3 +1621,35 @@ def test_batch_prompt_bounds_padded_tokens_and_retains_row_order():
     ]
     (ids,) = batch._prefill(pipeline, rows, 512)
     np.testing.assert_array_equal(ids, np.arange(32))
+
+
+@pytest.mark.parametrize("model_type", [None, "gradium_phonon_tts", "pocket_tts"])
+def test_generic_converter_routes_phonon_tts(config, tmp_path, model_type):
+    from mlx_audio.convert import convert as convert_audio
+    from mlx_audio.tts.utils import load
+
+    source = tmp_path / "phonon-40m-en"
+    source.mkdir()
+    (tmp_path / "tokenizer.json").rename(source / "tokenizer.json")
+    config["model_path"] = str(source)
+    config["mimi"].update(encoder_enabled=False)
+    if model_type:
+        config["model_type"] = model_type
+    model = Model(config)
+    weights = dict(tree_flatten(model.parameters()))
+    mx.save_safetensors(
+        str(source / "model.safetensors"), upstream_weights(model, weights)
+    )
+    config.pop("model_path")
+    (source / "config.json").write_text(json.dumps(config))
+
+    dest = tmp_path / "converted"
+    convert_audio(str(source), str(dest))
+    saved = json.loads((dest / "config.json").read_text())
+    assert saved["model_type"] == "pocket_tts"
+    assert "model_path" not in saved
+    loaded = load(dest, strict=True)
+    restored = dict(tree_flatten(loaded.parameters()))
+    assert restored.keys() == weights.keys()
+    for name, value in weights.items():
+        assert mx.array_equal(restored[name], value).item(), name
