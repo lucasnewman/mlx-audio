@@ -87,21 +87,28 @@ def test_multi_token_chunk_after_prefix_is_causal(model, audio_features):
 
 
 def test_cache_grows_past_step_boundary(model, audio_features, monkeypatch):
-    monkeypatch.setattr(SelfAttentionCache, "step", 4)
     tokens = _tokens(3, 15)
-    full = _full_logits(model, tokens, audio_features)
 
-    inf = Inference(model)
-    steps = [np.array(inf.logits(tokens[:, :1], audio_features))]
-    for t in range(1, tokens.shape[1]):
-        steps.append(np.array(inf.logits(tokens[:, t : t + 1], audio_features)))
+    def decode():
+        inf = Inference(model)
+        logits = [
+            np.array(inf.logits(tokens[:, t : t + 1], audio_features))
+            for t in range(tokens.shape[1])
+        ]
+        return logits, inf.kv_cache
 
-    cache = inf.kv_cache[0][0]
-    assert cache.offset == 15
-    assert cache.keys.shape[2] == 16  # four 4-token steps
-    np.testing.assert_allclose(
-        np.concatenate(steps, axis=1), full, atol=LOGIT_ATOL, rtol=LOGIT_RTOL
-    )
+    # Use the same single-token kernels on both sides to isolate cache growth
+    # from TF32 rounding differences with a full-sequence pass.
+    expected, original = decode()
+    monkeypatch.setattr(SelfAttentionCache, "step", 4)
+    actual, grown = decode()
+
+    np.testing.assert_array_equal(actual, expected)
+    for (cache, _), (ref, _) in zip(grown, original, strict=True):
+        assert cache.offset == 15
+        assert cache.keys.shape[2] == cache.values.shape[2] == 16
+        np.testing.assert_array_equal(cache.keys[:, :, :15], ref.keys[:, :, :15])
+        np.testing.assert_array_equal(cache.values[:, :, :15], ref.values[:, :, :15])
 
 
 def test_rearrange_kv_cache_reorders_rows(model, audio_features):
