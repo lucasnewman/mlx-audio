@@ -13,22 +13,6 @@ from .config import CHANNELS, HEAD_DIM, HOP_LENGTH, N_FFT, N_FREQS, SeparatorCon
 from .rotary import apply_rotary, rotary_embedding
 
 
-class RMSNorm(nn.Module):
-    """RMSNorm accumulating variance in float32 to prevent fp16/bf16 underflow at tiny eps."""
-
-    def __init__(self, dim: int, eps: float = 1e-24) -> None:
-        super().__init__()
-        self.eps = eps
-        self.weight = mx.ones((dim,))
-
-    def __call__(self, x: mx.array) -> mx.array:
-        x_f = x.astype(mx.float32)
-        normed = x_f * mx.rsqrt(
-            mx.mean(mx.square(x_f), axis=-1, keepdims=True) + self.eps
-        )
-        return normed.astype(x.dtype) * self.weight.astype(x.dtype)
-
-
 class Attention(nn.Module):
     """Rotary self-attention with a sigmoid gate on each head's output."""
 
@@ -37,7 +21,7 @@ class Attention(nn.Module):
     ) -> None:
         super().__init__()
         self.heads = heads
-        self.norm = RMSNorm(dim)
+        self.norm = nn.RMSNorm(dim, eps=1e-24)
         self.qkv = nn.Linear(dim, 3 * heads * HEAD_DIM, bias=False)
         self.gate = nn.Linear(dim, heads)
         self.out = nn.Linear(heads * HEAD_DIM, dim, bias=False)
@@ -70,12 +54,12 @@ class GatedConv(nn.Module):
 
     def __init__(self, dim: int, kernel_size: int) -> None:
         super().__init__()
-        self.norm_in = RMSNorm(dim)
+        self.norm_in = nn.RMSNorm(dim, eps=1e-24)
         self.proj_in = nn.Linear(dim, 2 * dim)
         self.conv = nn.Conv1d(
             dim, dim, kernel_size, padding=kernel_size // 2, groups=dim
         )
-        self.norm_out = RMSNorm(dim)
+        self.norm_out = nn.RMSNorm(dim, eps=1e-24)
         self.proj_out = nn.Linear(dim, dim)
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -92,7 +76,7 @@ class FeedForward(nn.Module):
     def __init__(self, dim: int) -> None:
         super().__init__()
         self.layers = [
-            RMSNorm(dim),
+            nn.RMSNorm(dim, eps=1e-24),
             nn.Linear(dim, 4 * dim),
             nn.GELU(),
             nn.Linear(4 * dim, dim),
@@ -115,7 +99,7 @@ class TransformerBlock(nn.Module):
         self.attention = Attention(dim, config.heads, config.value_gain, bias_length)
         self.conv = GatedConv(dim, conv_kernel) if conv_kernel else None
         self.feed_forward = FeedForward(dim)
-        self.norm = RMSNorm(dim)
+        self.norm = nn.RMSNorm(dim, eps=1e-24)
 
     def __call__(self, x: mx.array, rotary: tuple[mx.array, mx.array]) -> mx.array:
         x = x + self.attention(x, rotary)
@@ -157,7 +141,7 @@ class Downsample(nn.Module):
         super().__init__()
         self.conv = nn.Conv1d(dim, dim, kernel_size=5, stride=2, padding=2, groups=dim)
         self.proj = nn.Linear(dim, dim)
-        self.norm = RMSNorm(dim)
+        self.norm = nn.RMSNorm(dim, eps=1e-24)
 
     def __call__(self, x: mx.array) -> mx.array:
         batch, frames, bands, dim = x.shape
@@ -191,10 +175,10 @@ class SpectralAttention(nn.Module):
         self.head_dim = dim // heads
         self.queries = mx.zeros((heads, queries, self.head_dim))
         self.bias = mx.zeros((heads, queries, keys))
-        self.norm = RMSNorm(dim, eps=1e-6)
+        self.norm = nn.RMSNorm(dim, eps=1e-6)
         self.key_value = nn.Linear(dim, 2 * dim, bias=False)
         self.out = nn.Linear(dim, dim, bias=False)
-        self.feed_forward_norm = RMSNorm(dim, eps=1e-6)
+        self.feed_forward_norm = nn.RMSNorm(dim, eps=1e-6)
         self.feed_forward_in = nn.Linear(dim, 4 * dim)
         self.feed_forward_out = nn.Linear(2 * dim, dim)
 
@@ -235,12 +219,12 @@ class SpectralEncoder(nn.Module):
         super().__init__()
         dim = config.spectral_dim
         self.conv_in = nn.Conv2d(channels, dim, kernel_size=3, padding=1)
-        self.norm_in = RMSNorm(dim, eps=1e-6)
+        self.norm_in = nn.RMSNorm(dim, eps=1e-6)
         self.attention = SpectralAttention(
             dim, config.spectral_heads, queries=config.bands, keys=N_FREQS
         )
         self.conv_out = nn.Conv2d(dim, config.dim, kernel_size=3, padding=1)
-        self.norm_out = RMSNorm(config.dim, eps=1e-6)
+        self.norm_out = nn.RMSNorm(config.dim, eps=1e-6)
 
     def __call__(self, spectrum: mx.array) -> mx.array:
         # spectrum arrives NHWC: [batch, frames, freqs, channels].

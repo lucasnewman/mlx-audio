@@ -60,6 +60,8 @@ python -m mlx_audio.sts.models.stem_fission.convert \
 
 ## M3 Max 128GB Summary
 
+These measurements predate the switch to MLX's native `nn.RMSNorm`.
+
 | Model (`float16`) | Clip / Preset | Time | `x RT` | Peak Metal | Peak RSS |
 |---|---|---:|---:|---:|---:|
 | `v1-Small` | `30s` / `medium` (4 stems) | `11.02s` | `2.72×` | `4.93 GB` | `1.18 GB` |
@@ -68,7 +70,8 @@ python -m mlx_audio.sts.models.stem_fission.convert \
 | `v1-Large` | `30s` / `medium` (`vocals` only) | `46.47s` | `0.65×` | `10.07 GB` | `2.17 GB` |
 | `dereverb-v1-Large` | `30s` / `medium` (2 stems) | `32.70s` | `0.92×` | `9.80 GB` | `1.90 GB` |
 
-- `float16` outperforms `bfloat16` by **`+20–22 dB` SNR** at identical size (`55–63 dB` vs `33–42 dB` against PyTorch `fp32` CPU) thanks to `float32` variance accumulation inside `RMSNorm`.
+- On one eight-second `v1-Small` clip, per-stem SNR against PyTorch CPU `float32` was **55–63 dB** for `float16` and **33–42 dB** for `bfloat16`. This measures agreement with the reference model. Separation quality requires comparison with ground-truth stems.
+- Both formats use two bytes per weight. Within their shared normal range, `float16` has three more fraction bits, reducing rounding error in weights and activations. RMSNorm computes the mean square in `float32` for both formats, which keeps `eps=1e-24` from rounding to zero in `float16`.
 - On `v1-Small` (`30s`, `medium`), Pure MLX `fp16` (`11.02s`) is **`1.25×` faster** than PyTorch MPS `fp16` (`13.80s`) and faster than PyTorch MPS `bf16` (`11.94s`).
 
 ## License

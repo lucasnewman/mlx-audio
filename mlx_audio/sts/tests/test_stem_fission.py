@@ -204,6 +204,27 @@ class TestDSP:
 
 
 class TestModules:
+    @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+    def test_separator_norms_on_silence_and_quiet_inputs(self, dtype):
+        sep = Separator(VARIANTS["pyramid"])
+        sep.set_dtype(dtype)
+        for norm, eps in (
+            (sep.layers[0].time.attention.norm, 1e-24),
+            (sep.encoder.norm_in, 1e-6),
+        ):
+            x = mx.broadcast_to(
+                mx.array([[0.0], [1e-4]], dtype=dtype), (2, norm.weight.size)
+            )
+            y = norm(x)
+            assert y.dtype == dtype
+            values = np.asarray(x.astype(mx.float32))
+            expected = values / np.sqrt(
+                np.mean(values**2, axis=-1, keepdims=True) + eps
+            )
+            np.testing.assert_allclose(
+                np.asarray(y.astype(mx.float32)), expected, rtol=5e-3
+            )
+
     def test_encoder_covers_every_frame_and_loudest_channel(self):
         enc = AudioEncoder(ENCODER)
         for samples in (1, HOP_LENGTH, HOP_LENGTH + 1, SAMPLE_RATE):
