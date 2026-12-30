@@ -504,6 +504,15 @@ class TestLibraTTS(unittest.TestCase):
                 self.assertEqual(normalize_v2(number, lang), expected)
                 self.assertEqual(normalize_v2("987-654-3210", lang), expected)
 
+    def test_yuan_and_yen_rules_only_expand_whole_amounts(self):
+        for lang, unit in (("zh", "元"), ("ja", "円")):
+            with self.subTest(lang=lang):
+                for amount in ("¥1,234.56", "￥ 12,345,678.90", "¥1234.56"):
+                    self.assertEqual(normalize_v2(amount, lang), amount)
+                self.assertEqual(
+                    normalize_v2("¥6,830, ￥7", lang), f"六千八百三十{unit}, 七{unit}"
+                )
+
     def test_prompt_layout_plain_and_styled(self):
         cfg = self.model.config
         tok = Tokenizer(cfg)

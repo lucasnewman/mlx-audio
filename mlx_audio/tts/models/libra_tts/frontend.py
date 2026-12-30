@@ -1620,6 +1620,9 @@ _V2_VERSION = re.compile(
 # En-dash / tilde / Japanese wave-dash numeric ranges (never bare hyphen!)
 _V2_RANGE = re.compile(r"(?<!\d)(\d{1,4})\s*[–~〜～]\s*(\d{1,4})(?!\d)")
 
+# Reject partial matches before a thousands separator in amounts like ¥1,234.56.
+_V2_YUAN_YEN_INTEGER = re.compile(r"[¥￥]\s*(\d{1,3}(?:,\d{3})+|\d+)(?![\d.]|,\d)")
+
 # Fractions: safe small denominators ONLY (never 9/11, never DD/MM/YYYY, never after date prepositions)
 _V2_FRAC_ALLOW = {
     (1, 2),
@@ -4141,12 +4144,7 @@ def _apply_thousands_and_decimals_v2(
             n = int(m.group(1).replace(",", ""))
             return f"{_zh_int(n)}元" if n < 10**8 else m.group(0)
 
-        s = _record(
-            trace,
-            "zh:currency_yuan",
-            s,
-            re.sub(r"[¥￥]\s*(\d{1,3}(?:,\d{3})+|\d+)(?![\d.])", _zh_yuan, s),
-        )
+        s = _record(trace, "zh:currency_yuan", s, _V2_YUAN_YEN_INTEGER.sub(_zh_yuan, s))
 
         # Chinese clock time HH:MM (e.g. "15:30" -> "十五点三十分", never 3-part "15:30:45" or ratios!)
         def _zh_time(m: re.Match[str]) -> str:
@@ -4339,12 +4337,7 @@ def _apply_thousands_and_decimals_v2(
             n = int(m.group(1).replace(",", ""))
             return (_ja_int(n) if n < 10**12 else m.group(1).replace(",", "")) + "円"
 
-        s = _record(
-            trace,
-            "ja:yen_thousands",
-            s,
-            re.sub(r"[¥￥]\s*(\d{1,3}(?:,\d{3})+|\d+)(?![\d.])", _ja_yen, s),
-        )
+        s = _record(trace, "ja:yen_thousands", s, _V2_YUAN_YEN_INTEGER.sub(_ja_yen, s))
 
         def _ja_th(m: re.Match[str]) -> str:
             n = int(m.group(0).replace(",", ""))
