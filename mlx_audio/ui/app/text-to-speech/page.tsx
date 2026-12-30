@@ -56,7 +56,7 @@ export default function SpeechSynthesis() {
   const [pitch, setPitch] = useState(0)
   const [volume, setVolume] = useState(1)
   const [currentTime, setCurrentTime] = useState("00:00")
-  const [duration, setDuration] = useState("00:04")
+  const [duration, setDuration] = useState("00:00")
   const [activeTab, setActiveTab] = useState<"settings" | "history">("settings")
   const [baseModel, setBaseModel] = useState("Marvis-AI/marvis-tts-100m-v0.2")
   const [quantization, setQuantization] = useState("6bit")
@@ -92,6 +92,24 @@ export default function SpeechSynthesis() {
   const [selectedVoice, setSelectedVoice] = useState("conversational_a")
 
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const pending = useRef<AbortController | null>(null)
+  const [speech, setSpeech] = useState<{ blob: Blob; label: string } | null>(null)
+  const preview = `${selectedVoice}: ${text.length > 20 ? text.slice(0, 20) + "..." : text}`
+
+  useEffect(() => () => pending.current?.abort(), [])
+
+  useEffect(() => {
+    const player = audioRef.current
+    if (!player || !speech) return
+
+    // Keep the same recording available for replay and download after playback ends.
+    const url = URL.createObjectURL(speech.blob)
+    player.src = url
+    return () => {
+      player.pause()
+      URL.revokeObjectURL(url)
+    }
+  }, [speech])
 
   // Helper function to check if the model is a Marvis model
   const isMarvisModel = (modelName: string) => {
@@ -148,24 +166,30 @@ export default function SpeechSynthesis() {
     }
   }
 
-  const handlePlayPause = () => {
-    if (!audioRef.current || !audioRef.current.src || audioRef.current.src === window.location.href) {
-      // If no audio is loaded, or src is not a valid audio source, try to generate first.
-      // This can happen if the user clicks play before generating or after an error.
-      handleGenerate()
-      return
-    }
+  const play = (player: HTMLAudioElement) => {
+    player.play().catch((error: unknown) => {
+      if (!(error instanceof DOMException && error.name === "AbortError")) {
+        console.error("Error playing speech:", error)
+      }
+    })
+  }
 
-    if (isPlaying) {
-      audioRef.current?.pause()
+  const handlePlayPause = () => {
+    const player = audioRef.current
+    if (!player) return
+    if (!player.src) {
+      void handleGenerate()
+    } else if (player.paused) {
+      play(player)
     } else {
-      audioRef.current?.play()
+      player.pause()
     }
-    setIsPlaying(!isPlaying)
   }
 
   const handleGenerate = async () => {
-    if (!audioRef.current) return
+    if (pending.current) return
+    const controller = new AbortController()
+    pending.current = controller
     setIsGenerating(true)
 
     const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || 'http://localhost';
@@ -174,14 +198,16 @@ export default function SpeechSynthesis() {
     try {
       const response = await fetch(`${API_BASE_URL}:${API_PORT}/v1/audio/speech`, {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          model: model, // Or the specific model identifier if different
+          model,
           input: text,
           voice: selectedVoice,
-          speed: speed,
+          speed,
+          response_format: "mp3",
           ...(model.toLowerCase().includes("kokoro") ? { lang_code: langCode } : {}),
         }),
       })
@@ -191,40 +217,35 @@ export default function SpeechSynthesis() {
       }
 
       const blob = await response.blob()
-      const audioUrl = URL.createObjectURL(blob)
-      audioRef.current.src = audioUrl
-
-      audioRef.current.onloadedmetadata = () => {
-        setDuration(formatTime(Math.floor(audioRef.current?.duration || 0)))
-        setCurrentTime("00:00")
-        setIsPlaying(true)
-        audioRef.current?.play()
-      }
-
-      audioRef.current.ontimeupdate = () => {
-        setCurrentTime(formatTime(Math.floor(audioRef.current?.currentTime || 0)))
-      }
-
-      audioRef.current.onended = () => {
-        setIsPlaying(false)
-        setCurrentTime("00:00")
-         // Revoke the object URL to free up resources
-        if (audioRef.current?.src.startsWith("blob:")) {
-          URL.revokeObjectURL(audioRef.current.src)
-        }
-      }
+      if (!blob.size) throw new Error("Speech response was empty")
+      setSpeech({ blob, label: preview })
     } catch (error) {
-      console.error("Error generating speech:", error)
-      // Handle error appropriately in the UI
+      if (!controller.signal.aborted) console.error("Error generating speech:", error)
     } finally {
+      pending.current = null
       setIsGenerating(false)
     }
   }
 
   const handleDownload = () => {
-    // In a real app, this would download the audio file
-    alert("Downloading audio...")
+    const src = audioRef.current?.src
+    if (!src) return
+    const link = document.createElement("a")
+    link.href = src
+    link.download = "speech.mp3"
+    link.click()
   }
+
+  const downloadButton = (
+    <button
+      className="rounded-md border border-gray-200 dark:border-gray-700 p-1 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-50"
+      aria-label="Download speech"
+      disabled={!speech || isGenerating}
+      onClick={handleDownload}
+    >
+      <Download className="h-4 w-4 text-gray-500 dark:text-gray-400" />
+    </button>
+  )
 
   const handleFeedback = (isPositive: boolean) => {
     setLiked(isPositive)
@@ -235,7 +256,9 @@ export default function SpeechSynthesis() {
   }
 
   const formatTime = (seconds: number) => {
-    return `00:${seconds.toString().padStart(2, "0")}`
+    if (!Number.isFinite(seconds)) return "00:00"
+    const minutes = Math.floor(seconds / 60)
+    return `${String(minutes).padStart(2, "0")}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`
   }
 
   const handleVoiceChange = (voice: string) => {
@@ -296,12 +319,7 @@ export default function SpeechSynthesis() {
                   <ChevronDown className="absolute right-1.5 top-1.5 h-3 w-3 pointer-events-none" />
                 </div>
               )}
-              <button
-                className="rounded-md border border-gray-200 dark:border-gray-700 p-1 hover:bg-gray-50 dark:hover:bg-gray-800"
-                onClick={handleDownload}
-              >
-                <Download className="h-4 w-4 text-gray-500 dark:text-gray-400" />
-              </button>
+              {downloadButton}
             </div>
             <div className="flex items-center space-x-2">
               <button
@@ -530,6 +548,8 @@ export default function SpeechSynthesis() {
         <div className="flex items-center w-full px-0">
           <button
             className="flex h-14 w-14 items-center justify-center rounded-full bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 ml-4"
+            aria-label={isPlaying ? "Pause speech" : "Play speech"}
+            disabled={!speech && isGenerating}
             onClick={handlePlayPause}
           >
             {isPlaying ? <Pause className="h-6 w-6" /> : <Play className="h-6 w-6" />}
@@ -538,7 +558,7 @@ export default function SpeechSynthesis() {
           <div className="flex flex-col justify-between h-full flex-1 px-4 py-2">
             <div className="flex items-center justify-between w-full">
               <div className="text-sm">
-                {selectedVoice}: {text.length > 20 ? text.substring(0, 20) + "..." : text}
+                {speech?.label ?? preview}
               </div>
               <div className="flex items-center space-x-2">
                 <div className="text-xs text-gray-500 dark:text-gray-400 mr-2">How did this sound?</div>
@@ -558,12 +578,7 @@ export default function SpeechSynthesis() {
                     className={`h-4 w-4 ${liked === false ? "text-sky-500" : "text-gray-500 dark:text-gray-400"}`}
                   />
                 </button>
-                <button
-                  className="rounded-md border border-gray-200 dark:border-gray-700 p-1 hover:bg-gray-50 dark:hover:bg-gray-800"
-                  onClick={handleDownload}
-                >
-                  <Download className="h-4 w-4 text-gray-500 dark:text-gray-400" />
-                </button>
+                {downloadButton}
               </div>
             </div>
 
@@ -576,7 +591,7 @@ export default function SpeechSynthesis() {
                   const rect = bar.getBoundingClientRect()
                   const position = (e.clientX - rect.left) / rect.width
                   audioRef.current.currentTime = position * audioRef.current.duration
-                  setCurrentTime(formatTime(Math.floor(audioRef.current.currentTime)))
+                  setCurrentTime(formatTime(audioRef.current.currentTime))
                 }}
               >
                 <div
@@ -596,8 +611,19 @@ export default function SpeechSynthesis() {
         </div>
       </div>
 
-      {/* Hidden audio element for actual implementation */}
-      <audio ref={audioRef} className="hidden" />
+      <audio
+        ref={audioRef}
+        className="hidden"
+        onLoadedMetadata={({ currentTarget }) => {
+          setDuration(formatTime(currentTarget.duration))
+          setCurrentTime("00:00")
+          play(currentTarget)
+        }}
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
+        onTimeUpdate={({ currentTarget }) => setCurrentTime(formatTime(currentTarget.currentTime))}
+        onEnded={() => setCurrentTime("00:00")}
+      />
     </LayoutWrapper>
   )
 }
