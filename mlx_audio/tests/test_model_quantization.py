@@ -88,6 +88,44 @@ def test_convert_respects_quantization_group_size(
     assert model.proj.mode == mode
 
 
+def test_reload_after_second_quantization_pass(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from mlx_audio import convert, utils
+    from mlx_audio.lm.convert import save_model
+
+    class Model(nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.up = nn.Linear(64, 96)
+            self.down = nn.Linear(96, 16)
+
+    monkeypatch.setattr(
+        convert, "get_model_class", lambda *args: SimpleNamespace(Model=Model)
+    )
+    source = tmp_path / "source"
+    partial = tmp_path / "partial"
+    out = tmp_path / "out"
+    save_model(source, Model({}))
+    (source / "config.json").write_text('{"model_type":"whisper"}')
+    convert.convert(str(source), str(partial), quantize=True, q_group_size=64)
+    convert.convert(str(partial), str(out), quantize=True, q_group_size=32)
+
+    config = utils.load_config(out)
+    assert config["quantization"]["group_size"] == 64
+    assert config["quantization"]["down"]["group_size"] == 32
+    weights = utils.load_weights(out)
+    model = Model(config)
+    apply_quantization(model, config, weights)
+    model.load_weights(list(weights.items()), strict=True)
+    assert model.up.group_size == 64
+    assert model.down.group_size == 32
+    output = model.down(model.up(mx.ones((1, 64))))
+    assert mx.all(mx.isfinite(output)).item()
+
+
 def test_mixed_recipe_keeps_the_requested_group_size():
     from mlx_audio.convert import build_quant_predicate
 
