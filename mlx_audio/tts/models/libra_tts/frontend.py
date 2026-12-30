@@ -1650,6 +1650,10 @@ _V2_FRAC_ALLOW = {
     (15, 16),
 }
 _V2_FRAC_RE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])")
+_V2_EN_MIXED_RE = re.compile(
+    r"(?<![\w.,/:])(\d{1,3}(?:,\d{3})*)(?:[ \u00a0]+|-)(\d{1,2})/(\d{1,2})(?![\d/])"
+    r"(?:\s+(tsp|tbsp)\.(?=\s|$|[,;!?]))?"
+)
 _V2_DATE_CUE_BEFORE = re.compile(
     r"(?:\b(?:on|by|from|since|until|before|after|dated|born|died|am|vom|bis|le|du|el|del|il|em|no|dia|pada|tanggal)\s+)$",
     re.I,
@@ -3994,6 +3998,16 @@ def _apply_fractions_v2(
         return text
     s = text
     if lang == "en":
+        # Mixed numbers before the fraction rules, which would read "1 1/2 tsp." as "1 half a teaspoon"
+        def _en_mixed(m: re.Match[str]) -> str:
+            frac = _V2_EN_FRAC_WORDS.get((int(m.group(2)), int(m.group(3))))
+            if not frac:
+                return m.group(0)
+            unit = {"tsp": " teaspoons", "tbsp": " tablespoons"}.get(m.group(4), "")
+            return f"{m.group(1)} and {frac}{unit}"
+
+        s = _record(trace, "en:mixed_number", s, _V2_EN_MIXED_RE.sub(_en_mixed, s))
+
         # Natural English cooking/measure fractions FIRST ("1/2 tsp." -> "half a teaspoon", "3/4 cup" -> "three quarters of a cup")
         def _en_cook_frac(m: re.Match[str]) -> str:
             a, b, unit_raw = int(m.group(1)), int(m.group(2)), m.group(3)

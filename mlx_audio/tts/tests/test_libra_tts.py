@@ -513,6 +513,24 @@ class TestLibraTTS(unittest.TestCase):
                     normalize_v2("¥6,830, ￥7", lang), f"六千八百三十{unit}, 七{unit}"
                 )
 
+    def test_mixed_numbers_keep_the_whole_part(self):
+        for text, expected in (
+            ("Add 1 1/2 tsp. of salt.", "Add 1 and one half teaspoons of salt."),
+            ("Add 1-1/2 tbsp. oil", "Add 1 and one half tablespoons oil"),
+            ("2 1/4 cup milk", "2 and one quarter cup milk"),
+            ("1-1 1/2 cups", "1-1 and one half cups"),
+            ("5 3/4 inches wide", "5 and three quarters inches wide"),
+            ("1,000 1/2 pounds", "one thousand and one half pounds"),
+            # Not mixed numbers
+            ("1/2 tsp. of salt", "half a teaspoon of salt"),
+            ("In 2024 1/2 of them", "In 2024 one half of them"),
+            ("Room 12, 1/2 full", "Room 12, one half full"),
+            ("10 1/7 inches", "10 1/7 inches"),
+            ("5 1/2/2025", "5 1/2/2025"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(normalize_v2(text, "en"), expected)
+
     def test_prompt_layout_plain_and_styled(self):
         cfg = self.model.config
         tok = Tokenizer(cfg)
