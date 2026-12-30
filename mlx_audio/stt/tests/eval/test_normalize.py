@@ -29,3 +29,12 @@ def test_normalize_for_wer_ignores_unicode_form(stored, composed):
     assert normalize_for_wer(stored) == composed
     assert normalize_for_wer(composed) == composed
     assert compute_wer(normalize_for_wer(composed), normalize_for_wer(stored)).wer == 0
+
+
+def test_normalize_for_wer_composes_after_lowercasing():
+    # Only the lowercase Greek iota can compose with both marks in Μαΐου.
+    word = "Μαι\u0308\u0301ου"
+    reference = normalize_for_wer(word)
+    hypothesis = normalize_for_wer(word.upper())
+    assert compute_wer(reference, hypothesis).wer == 0
+    assert reference == hypothesis == "μαΐου"
