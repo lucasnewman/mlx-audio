@@ -49,6 +49,12 @@ audio = model.generate("Hello world!")
 
 ### `mlx_audio.tts.generate`
 
+Verbose output reports a real-time factor for each non-empty segment or
+streaming chunk. The CLI divides processing time by the duration of the
+generated audio, using the sample count and sample rate of that result.
+For example, generating two seconds of audio in half a second gives a factor
+of 0.25. Values below 1 mean generation was faster than playback.
+
 ::: mlx_audio.tts.generate.generate_audio
     options:
       show_source: false

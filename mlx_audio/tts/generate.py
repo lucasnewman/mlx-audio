@@ -500,20 +500,24 @@ def generate_audio(
                 print(f"✅ Audio successfully generated and saving as: {file_name}")
 
             if verbose:
-
+                elapsed = result.processing_time_seconds
                 print("==========")
                 print(f"Duration:              {result.audio_duration}")
-                print(
-                    f"Samples/sec:           {result.audio_samples['samples-per-sec']:.1f}"
-                )
-                print(
-                    f"Prompt:                {result.prompt['tokens']} tokens, {result.prompt['tokens-per-sec']:.1f} tokens-per-sec"
-                )
-                print(
-                    f"Audio:                 {result.audio_samples['samples']} samples, {result.audio_samples['samples-per-sec']:.1f} samples-per-sec"
-                )
-                print(f"Real-time factor:      {result.real_time_factor:.2f}x")
-                print(f"Processing time:       {result.processing_time_seconds:.2f}s")
+                if elapsed > 0:
+                    print(f"Samples/sec:           {result.samples / elapsed:.1f}")
+                if "tokens" in result.prompt:
+                    prompt_stats = f"{result.prompt['tokens']} tokens"
+                    if "tokens-per-sec" in result.prompt:
+                        prompt_stats += (
+                            f", {result.prompt['tokens-per-sec']:.1f} tokens-per-sec"
+                        )
+                    print(f"Prompt:                {prompt_stats}")
+                print(f"Audio:                 {result.samples} samples")
+                # Some models report speed (audio / elapsed) in real_time_factor.
+                if result.samples > 0 and result.sample_rate > 0:
+                    duration = result.samples / result.sample_rate
+                    print(f"Real-time factor:      {elapsed / duration:.2f}")
+                print(f"Processing time:       {elapsed:.2f}s")
                 print(f"Peak memory usage:     {result.peak_memory_usage:.2f}GB")
 
         if not has_audio:
