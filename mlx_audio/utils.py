@@ -95,6 +95,7 @@ DEFAULT_ALLOW_PATTERNS = [
     "*.model",
     "*.tiktoken",
     "*.txt",
+    "*.tsv",
     "*.jinja",
     "*.jsonl",
     "*.yaml",
@@ -245,8 +246,12 @@ def apply_quantization(
         # Skip layers without quantization capability
         if not hasattr(m, "to_quantized"):
             return False
-        # Skip layers not divisible by configured group size
-        if hasattr(m, "weight") and m.weight.shape[-1] % group_size != 0:
+        # Later conversions can use a different group size for newly packed layers.
+        layer_config = quantization.get(p, f"{p}.scales" in weights)
+        layer_group_size = group_size
+        if isinstance(layer_config, dict):
+            layer_group_size = layer_config.get("group_size", group_size)
+        if hasattr(m, "weight") and m.weight.shape[-1] % layer_group_size != 0:
             return False
         # Use model-specific predicate if available
         if model_quant_predicate is not None:
@@ -255,11 +260,7 @@ def apply_quantization(
                 return pred_result
             if not pred_result:
                 return False
-        # Handle custom per layer quantizations
-        if p in quantization:
-            return quantization[p]
-        # Handle legacy models which may not have everything quantized
-        return f"{p}.scales" in weights
+        return layer_config
 
     nn.quantize(
         model,

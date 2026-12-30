@@ -178,7 +178,7 @@ def test_stream_recovers_from_result_construction_error(monkeypatch, caplog, wat
     assert "Error generating audio chunk: failed to build first result" in caplog.text
     assert [(r.segment_idx, r.is_final_chunk) for r in results] == [
         (0, False),
-        (1, True),
+        (0, True),
     ]
     np.testing.assert_array_equal(joined_audio(results), expected_audio(speech))
 
@@ -258,6 +258,37 @@ def test_only_the_last_chunk_of_the_last_sentence_is_final():
 
     assert len(t3.calls) == 2
     assert len(results) == 4
+    assert [r.segment_idx for r in results] == [0, 0, 1, 1]
     assert all(r.is_streaming_chunk for r in results)
     assert [r.is_final_chunk for r in results] == [False, False, False, True]
     np.testing.assert_array_equal(joined_audio(results), expected_audio(first, second))
+
+
+def test_stream_save_writes_one_file_per_text_segment(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from mlx_audio.audio_io import read
+    from mlx_audio.tts.generate import generate_audio
+
+    monkeypatch.setattr("mlx_audio.tts.generate.AudioPlayer", Mock())
+    first = list(range(1, 16))
+    second = list(range(1, 14))
+    model, _, _ = build([*first, EOS], [*second, EOS])
+
+    assert generate_audio(
+        text="One one. Two two.",
+        model=model,
+        stream=True,
+        save=True,
+        streaming_interval=STREAMING_INTERVAL,
+        max_tokens=16,
+        output_path=tmp_path,
+        verbose=False,
+    )
+
+    files = sorted(tmp_path.glob("*.wav"))
+    assert [path.name for path in files] == ["audio_000.wav", "audio_001.wav"]
+    for path, speech in zip(files, (first, second)):
+        audio, rate = read(str(path))
+        assert rate == model.sample_rate
+        assert len(audio) == len(expected_audio(speech))

@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import html
 import inspect
 import json
 import os
@@ -219,7 +220,8 @@ def save_as_vtt(segments, output_path: str):
             f.write(
                 f"{format_vtt_timestamp(cue['start'])} --> {format_vtt_timestamp(cue['end'])}\n"
             )
-            f.write(f"{cue['text']}\n\n")
+            # WebVTT interprets tags and character references in cue text.
+            f.write(f"{html.escape(cue['text'], quote=False)}\n\n")
 
 
 def save_as_json(segments, output_path: str):

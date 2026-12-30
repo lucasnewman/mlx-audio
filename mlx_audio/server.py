@@ -19,7 +19,7 @@ import uuid
 import warnings
 import webbrowser
 from collections import OrderedDict
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextlib import ExitStack, aclosing, asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -883,16 +883,17 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             for result in results:
                 if request.cancel_event.is_set():
                     break
+                # Empty final markers can encode as a header without audio.
+                if result.audio.size == 0:
+                    continue
 
                 if speech_request.stream:
-                    # An empty final chunk would encode as a header without audio.
-                    if result.audio.size > 0:
-                        self._emit_audio(
-                            request,
-                            speech_request,
-                            result.audio,
-                            result.sample_rate,
-                        )
+                    self._emit_audio(
+                        request,
+                        speech_request,
+                        result.audio,
+                        result.sample_rate,
+                    )
                 else:
                     audio_chunks.append(promote_bfloat16_audio(result.audio))
                     if sample_rate is None:
@@ -972,7 +973,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             if sequence_idx < 0 or sequence_idx >= len(requests):
                 continue
             request = requests[sequence_idx]
-            if request.cancel_event.is_set():
+            if request.cancel_event.is_set() or result.audio.size == 0:
                 continue
             audio_chunks_by_sequence[sequence_idx].append(
                 promote_bfloat16_audio(result.audio)
@@ -1152,6 +1153,24 @@ class _InferenceStreamingResponse(StreamingResponse):
             await self.background()
 
 
+class _SpeechResponse(_InferenceStreamingResponse):
+    """Wait for audio before committing HTTP 200 while watching for disconnects."""
+
+    async def stream_response(self, send: Send) -> None:
+        async with aclosing(self.body_iterator) as chunks:
+            first = await anext(chunks, None)
+            if first is None:
+                raise HTTPException(status_code=400, detail="No audio generated")
+
+            async def audio():
+                yield first
+                async for chunk in chunks:
+                    yield chunk
+
+            self.body_iterator = audio()
+            await super().stream_response(send)
+
+
 async def _await_inference_result(handle: InferenceHandle):
     result = None
     try:
@@ -1246,7 +1265,7 @@ async def tts_speech(payload: SpeechRequest):
         normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
         stream=payload.stream,
     )
-    return _InferenceStreamingResponse(
+    return _SpeechResponse(
         handle,
         media_type=f"audio/{payload.response_format}",
         headers={

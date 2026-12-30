@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 
@@ -16,6 +17,7 @@ from mlx_audio.stt.models.mimo_v2_asr.audio_encoder import (
     AudioEncoderConfig,
 )
 from mlx_audio.stt.models.mimo_v2_asr.config import MiMoAudioConfig
+from mlx_audio.stt.models.mimo_v2_asr.mel import log_mel_spectrogram
 from mlx_audio.stt.models.mimo_v2_asr.prompt import ASR_EN_TEMPLATES
 
 
@@ -217,3 +219,39 @@ def test_input_embeds_keep_the_language_model_dtype():
     model.update(tree_map(lambda p: p.astype(mx.bfloat16), model.parameters()))
     input_ids = mx.array([[[31, 31, 5, 5], [1, 2, 7, 7], [3, 0, 7, 7]]], dtype=mx.int32)
     assert model._prepare_input_embeds(input_ids).dtype == mx.bfloat16
+
+
+def test_log_mel_spectrogram_uses_periodic_hann_window():
+    """The official MiMo-V2.5-ASR frontend is torchaudio's MelSpectrogram, whose
+    default ``window_fn=torch.hann_window`` is the periodic (DFT-even) window."""
+    from mlx_audio.utils import mel_filters
+
+    sr, n_fft, hop = 24000, 960, 240
+    rng = np.random.default_rng(0)
+    t = np.arange(sr) / sr
+    audio = (
+        0.5 * np.sin(2 * np.pi * 440 * t)
+        + 0.3 * np.sin(2 * np.pi * 3000 * t)
+        + 0.05 * rng.standard_normal(t.size)
+    ).astype(np.float32)
+
+    def reference(window):
+        x = np.pad(audio.astype(np.float64), n_fft // 2, mode="reflect")
+        n_frames = 1 + (x.size - n_fft) // hop
+        frames = np.stack([x[i * hop : i * hop + n_fft] for i in range(n_frames)])
+        magnitude = np.abs(np.fft.rfft(frames * window, axis=-1))
+        filters = np.asarray(
+            mel_filters(sr, n_fft, 128, f_min=0.0, norm=None, mel_scale="htk"),
+            np.float64,
+        )
+        return np.log(np.maximum(magnitude @ filters.T, 1e-7)).T
+
+    # Metal can use TF32 for the mel projection, exceeding the window check's tolerance.
+    with mx.stream(mx.cpu):
+        actual = np.asarray(log_mel_spectrogram(mx.array(audio)))
+
+    n = np.arange(n_fft)
+    periodic = 0.5 - 0.5 * np.cos(2 * np.pi * n / n_fft)
+    symmetric = 0.5 - 0.5 * np.cos(2 * np.pi * n / (n_fft - 1))
+    np.testing.assert_allclose(actual, reference(periodic), atol=1e-3)
+    assert not np.allclose(actual, reference(symmetric), atol=1e-2)

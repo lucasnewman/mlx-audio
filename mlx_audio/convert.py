@@ -275,6 +275,7 @@ def get_model_path(path_or_hf_repo: str, revision: Optional[str] = None) -> Path
                     "*.model",
                     "*.tiktoken",
                     "*.txt",
+                    "*.tsv",
                     "*.jinja",
                     "*.jsonl",
                     "*.yaml",
@@ -324,13 +325,14 @@ def _match_by_model_type(model_type: str) -> Optional[Domain]:
     return None
 
 
-def _get_model_identifier(config: dict) -> str:
-    """Get model identifier from config, checking model_type and name fields."""
-    return (
-        config.get("model_type", "").lower()
-        or config.get("name", "").lower()
-        or config.get("_class_name", "").lower()
+def _model_identifiers(config: dict) -> tuple[str, ...]:
+    """Use the same identifiers for domain detection and model selection."""
+    fields = (
+        model_type_from_config(config),
+        config.get("name"),
+        config.get("_class_name"),
     )
+    return tuple(value.lower() if isinstance(value, str) else "" for value in fields)
 
 
 def _match_by_config_keys(config: dict) -> Optional[tuple[Domain, str]]:
@@ -376,27 +378,25 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
     """
     Detect the model domain from its configuration and repository path.
 
-    Uses multiple heuristics in order of reliability:
-    1. model_type or name field in config
-    2. Config key matching
-    3. Path pattern matching
+    Check family overrides, path hints, registered identifiers, then inferred keys.
     """
-    model_type = model_type_from_config(config)
+    identifiers = _model_identifiers(config)
+    model_type = identifiers[0]
     if model_type in {"pocket_tts", "gradium_phonon_tts"}:
         return Domain.TTS
-    if model_type in {"mimo_audio", "mt_sidon"}:
+    if model_type in {"mimo_audio", "mt_sidon", "llada3_live", "llada3_live_talker"}:
         return Domain.STS
-    model_identifier = _get_model_identifier(config)
 
     # 1. Path pattern matching
     match = _match_by_path(model_path)
     if match:
         return match[0]
 
-    # 2. Direct model_type/name match
-    domain = _match_by_model_type(model_identifier)
-    if domain:
-        return domain
+    # 2. Resolve known models before importing backends to inspect config keys.
+    for identifier in identifiers:
+        domain = _match_by_model_type(identifier)
+        if domain:
+            return domain
 
     # 3. Config key matching
     match = _match_by_config_keys(config)
@@ -409,15 +409,11 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
 
 def get_model_type(config: dict, model_path: Path, domain: Domain) -> str:
     """Determine the specific model type within a domain."""
-    # Check both model_type and name fields
-    model_type = (model_type_from_config(config) or "").lower()
-    if domain == Domain.TTS and model_type == "gradium_phonon_tts":
+    identifiers = _model_identifiers(config)
+    if domain == Domain.TTS and identifiers[0] == "gradium_phonon_tts":
         return "pocket_tts"
-    model_name = config.get("name", "").lower()
-    class_name = config.get("_class_name", "").lower()
 
-    # Direct match via config (model_type takes precedence)
-    for candidate in [model_type, model_name, class_name]:
+    for candidate in identifiers:
         resolved_model_type = _resolve_model_type(candidate, domain)
         if resolved_model_type:
             return resolved_model_type
@@ -534,15 +530,17 @@ def upload_to_hub(
 
 
 def build_quant_predicate(
-    model, quant_predicate_name: Optional[str] = None
+    model, quant_predicate_name: Optional[str] = None, *, group_size: Optional[int] = 64
 ) -> Callable[[str, any], bool]:
-    """Build the quantization predicate function."""
+    """Build a layer filter. Pass None when quantize_model checks mode defaults."""
+    if quant_predicate_name and group_size is None:
+        group_size = 64  # Mixed recipes select affine quantization.
     model_quant_predicate = getattr(model, "model_quant_predicate", lambda p, m: True)
 
     def base_requirements(path: str, module) -> bool:
         return (
             hasattr(module, "weight")
-            and module.weight.shape[-1] % 64 == 0
+            and (group_size is None or module.weight.shape[-1] % group_size == 0)
             and hasattr(module, "to_quantized")
             and model_quant_predicate(path, module)
         )
@@ -552,7 +550,9 @@ def build_quant_predicate(
 
     from mlx_audio.lm.convert import mixed_quant_predicate_builder
 
-    mixed_predicate = mixed_quant_predicate_builder(quant_predicate_name, model)
+    mixed_predicate = mixed_quant_predicate_builder(
+        quant_predicate_name, model, group_size=group_size
+    )
     return lambda p, m: base_requirements(p, m) and mixed_predicate(p, m)
 
 
@@ -778,7 +778,9 @@ def convert(
 
     # Handle quantization/dequantization
     if quantize:
-        final_predicate = build_quant_predicate(model, quant_predicate)
+        final_predicate = build_quant_predicate(
+            model, quant_predicate, group_size=q_group_size or None
+        )
         model.load_weights(list(weights.items()))
         weights, config = quantize_model(
             model,

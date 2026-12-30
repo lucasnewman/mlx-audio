@@ -28,6 +28,9 @@ MODEL_REMAPPING = {
     "lfm2_audio": "lfm_audio",
     "lfm2.5": "lfm_audio",
     "lfm3_audio": "lfm3_audio",
+    "llada3_live": "llada3_live",
+    "llada3.0-live": "llada3_live",
+    "llada3_live_talker": "llada3_live",
     "haru": "haru",
     "moshi": "moshi",
     "moshiko": "moshi",
@@ -38,6 +41,9 @@ MODEL_REMAPPING = {
     "nemotron_reuse": "nemotron_reuse",
     "sam_audio": "sam_audio",
     "samaudio": "sam_audio",
+    "stem_fission": "stem_fission",
+    "stem-fission": "stem_fission",
+    "stemfission": "stem_fission",
 }
 
 
@@ -170,11 +176,13 @@ def load_model(
         "mt_sidon",
         "lfm_audio",
         "lfm3_audio",
+        "llada3_live",
         "haru",
         "mimo_audio",
         "mossformer2_se",
         "deepfilternet",
         "sam_audio",
+        "stem_fission",
         "nemotron_voicechat",
         "nemotron_reuse",
     }:

@@ -37,8 +37,8 @@ def get_mel_basis(
 
 @lru_cache(maxsize=10)
 def get_hann_window(win_size: int) -> np.ndarray:
-    """Get cached Hann window."""
-    return np.hanning(win_size).astype(np.float32)
+    """Get cached periodic Hann window, like the reference ``torch.hann_window``."""
+    return np.hanning(win_size + 1)[:-1].astype(np.float32)
 
 
 def dynamic_range_compression(

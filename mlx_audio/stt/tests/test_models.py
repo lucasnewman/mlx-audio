@@ -1331,6 +1331,44 @@ class TestGLMASRModel(unittest.TestCase):
             sanitized["audio_encoder.whisper.conv1.weight"].shape, (256, 3, 80)
         )
 
+    def test_preprocess_audio_uses_periodic_hann_window(self):
+        """GLM-ASR's official processor uses WhisperFeatureExtractor, whose Hann
+        window is periodic (transformers ``window_function(n_fft, "hann")``)."""
+        from mlx_audio.utils import mel_filters
+
+        model = self.GLMASRModel(self.model_config)
+        n_fft, hop, n_mels = 400, 160, self.whisper_config.num_mel_bins
+        rng = np.random.default_rng(0)
+        t = np.arange(16000) / 16000
+        audio = (
+            0.5 * np.sin(2 * np.pi * 440 * t)
+            + 0.3 * np.sin(2 * np.pi * 3000 * t)
+            + 0.05 * rng.standard_normal(t.size)
+        ).astype(np.float32)
+
+        def reference(window):
+            x = np.pad(audio.astype(np.float64), n_fft // 2, mode="reflect")
+            n_frames = 1 + (x.size - n_fft) // hop
+            frames = np.stack([x[i * hop : i * hop + n_fft] for i in range(n_frames)])
+            power = np.abs(np.fft.rfft(frames * window, axis=-1)) ** 2
+            filters = np.asarray(
+                mel_filters(
+                    model.sample_rate, n_fft, n_mels, norm="slaney", mel_scale=None
+                ),
+                np.float64,
+            )
+            log_spec = np.log10(np.maximum(power @ filters.T, 1e-10))[:-1]
+            log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
+            return (log_spec + 4.0) / 4.0
+
+        actual = np.asarray(model._preprocess_audio(mx.array(audio)))[0]
+
+        n = np.arange(n_fft)
+        periodic = 0.5 - 0.5 * np.cos(2 * np.pi * n / n_fft)
+        symmetric = 0.5 - 0.5 * np.cos(2 * np.pi * n / (n_fft - 1))
+        np.testing.assert_allclose(actual, reference(periodic), atol=1e-3)
+        self.assertFalse(np.allclose(actual, reference(symmetric), atol=1e-2))
+
     def test_model_forward_pass(self):
         """Test basic model forward pass."""
         model = self.GLMASRModel(self.model_config)
