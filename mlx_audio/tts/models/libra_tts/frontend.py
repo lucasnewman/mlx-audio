@@ -1107,13 +1107,13 @@ def _pt_int(n: int) -> str:
     if n < 10**6:
         q, r = divmod(n, 1000)
         base = "mil" if q == 1 else f"{_pt_int(q)} mil"
-        if not r:
-            return base
-        join = " e " if (r < 100 or r % 100 == 0) else " "
-        return base + join + _pt_int(r)
-    q, r = divmod(n, 10**6)
-    base = "um milhão" if q == 1 else f"{_pt_int(q)} milhões"
-    return base + (f" e {_pt_int(r)}" if r else "")
+    else:
+        q, r = divmod(n, 10**6)
+        base = "um milhão" if q == 1 else f"{_pt_int(q)} milhões"
+    if not r:
+        return base
+    join = " e " if (r < 100 or r % 100 == 0) else " "
+    return base + join + _pt_int(r)
 
 
 def _id_int(n: int) -> str:
@@ -1348,7 +1348,7 @@ _PT_FEM_NEXT = re.compile(
     r"cadeiras|mesas|portas|janelas|lojas|escolas|empresas|obras|cartas|notas|contas|vendas|compras|listas|"
     r"rotas|ilhas|praias|montanhas|estrelas|aves|plantas|espécies|classes|partes|noites|tardes|manhãs|datas|"
     r"idades|vidas|mãos|armas|caixas|xícaras|doses|provas|amostras|chamadas|fotos|imagens|séries|zonas|áreas|"
-    r"terras|águas|pedras|frutas|moedas)\b)",
+    r"terras|águas|pedras|frutas|moedas|mulheres|crianças)\b)",
     re.I,
 )
 
@@ -1575,12 +1575,16 @@ def _es_int_gender(n: int, fem: bool) -> str:
 def _pt_int_gender(n: int, fem: bool) -> str:
     w = _pt_int(n)
     if fem:
-        w = re.sub(
+        # "milhão" is masculine, so only what follows it agrees with the noun
+        millions = re.match(r"(?:.* milh(?:ão|ões))?", w).group()
+        rest = w[len(millions) :]
+        rest = re.sub(
             r"\b(duzen|trezen|quatrocen|quinhen|seiscen|setecen|oitocen|novecen)tos\b",
             r"\1tas",
-            w,
+            rest,
         )
-        w = re.sub(r"\bdois\b(?=\s+mil\b)", "duas", w)
+        rest = re.sub(r"\bum\b", "uma", re.sub(r"\bdois\b", "duas", rest))
+        w = millions + rest
     return w
 
 
@@ -4201,7 +4205,7 @@ def _apply_thousands_and_decimals_v2(
         )
     elif lang in ("es", "pt"):
         # Spell dot-thousands fully in words (never leave raw dot-stripped digits like "6420" which garble!);
-        # agree hundreds 200..999 (and pt "duas mil") in gender ONLY on explicit feminine allowlist; default masculine.
+        # agree hundreds 200..999 (and pt "uma", "duas") in gender ONLY on explicit feminine allowlist; default masculine.
         fem_re = _ES_FEM_NEXT if lang == "es" else _PT_FEM_NEXT
         g_speller = _es_int_gender if lang == "es" else _pt_int_gender
 
