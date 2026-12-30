@@ -118,6 +118,20 @@ class TestTokenLogprobs(unittest.TestCase):
                     result.segments[0]["avg_logprob"], -np.logaddexp(0, -4), places=6
                 )
 
+    def test_cpu_scores_include_the_tail_of_a_large_vocabulary(self):
+        # Each tail probability is smaller than float32 epsilon, but their
+        # combined mass still changes the score of the selected token.
+        with mx.stream(mx.cpu):
+            model = _make_minimal_model()
+            scores = mx.full((151936,), -18, dtype=mx.bfloat16)
+            scores[0] = 0
+            model.stream_generate = Mock(return_value=[(0, scores)])
+            result = model.generate(np.zeros(16000), return_logprobs=True)
+            expected = -np.log1p((scores.size - 1) * np.exp(-18))
+            self.assertAlmostEqual(
+                result.segments[0]["avg_logprob"], expected, places=7
+            )
+
     def test_batch_scores_follow_each_row_until_eos_or_token_limit(self):
         model = _make_minimal_model()
         # Alternate logits across rows and steps. The sampler deliberately

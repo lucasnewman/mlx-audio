@@ -74,7 +74,8 @@ for segment in result.segments:
 
 Each score is a natural log probability after logits processing and before
 sampling. When the sequential decoder returns half-precision scores, the
-report normalizes them in float32 without changing which tokens are chosen.
+report normalizes them in float32 on Metal or float64 on CPU. This does not
+change which tokens are chosen.
 A segment with no generated tokens has empty lists and `None` for
 both summaries. Token IDs exclude the end token and include the language
 prefix when the model detects the language automatically. The displayed text

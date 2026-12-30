@@ -1205,7 +1205,10 @@ class Qwen3ASRModel(nn.Module):
                 # generate_step may subtract a rounded half-precision normalizer.
                 # Correct only the reported score, leaving the sampled IDs intact.
                 if logprobs.dtype in (mx.float16, mx.bfloat16):
-                    scores = logprobs.astype(mx.float32)
+                    # On CPU a float32 reduction can lose the combined mass of
+                    # many unlikely tokens. Metal supports up to float32.
+                    dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
+                    scores = logprobs.astype(dtype)
                     selected = scores[token] - mx.logsumexp(scores)
                 else:
                     selected = logprobs[token]
