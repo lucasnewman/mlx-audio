@@ -871,6 +871,7 @@ class Model(nn.Module):
             threshold=threshold,
             min_duration=min_duration,
             merge_gap=merge_gap,
+            audio_duration=waveform.shape[-1] / proc.sampling_rate,
         )
 
         if trim_offset > 0:
@@ -1989,7 +1990,10 @@ class Model(nn.Module):
                 break
 
         start_sample = start_frame * frame_len
-        end_sample = min(end_frame * frame_len, waveform.shape[0])
+        # Preserve the partial last frame when no trailing silence was trimmed.
+        end_sample = (
+            waveform.shape[0] if end_frame == num_frames else end_frame * frame_len
+        )
 
         if start_sample == 0 and end_sample == waveform.shape[0]:
             return waveform, 0
