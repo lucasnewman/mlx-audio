@@ -85,7 +85,6 @@ def _pack_batch(
         uncond_row = inp["input_ids"][0, -tl:, :]
         uncond_mask_row = inp["audio_mask"][0, -tl:]
 
-        # If target length exceeds conditioned length, extend with full mask tokens.
         pad_u_len = max_u_len - tl
         if pad_u_len > 0:
             uncond_row = mx.concatenate(
@@ -95,7 +94,6 @@ def _pack_batch(
                 ],
                 axis=0,
             )
-            # Padded positions are still masked and participate in iterative decoding.
             uncond_mask_row = mx.concatenate(
                 [
                     uncond_mask_row,

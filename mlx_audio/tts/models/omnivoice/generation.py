@@ -117,6 +117,14 @@ def iterative_unmask(
     return tokens
 
 
+def _padding_mask(lengths: list[int]) -> mx.array | None:
+    """Allow bidirectional attention to real keys only, broadcast over heads and queries."""
+    width = max(lengths)
+    if min(lengths) == width:
+        return None
+    return mx.arange(width) < mx.array(lengths)[:, None, None, None]
+
+
 def iterative_unmask_batch(
     model: Any,
     packed: PackedBatch,
@@ -138,6 +146,8 @@ def iterative_unmask_batch(
     uncond_audio_mask = packed["uncond_audio_mask"]
     c_lens = packed["c_lens"]
     target_lens = packed["target_lens"]
+    cond_attention_mask = _padding_mask(c_lens)
+    uncond_attention_mask = _padding_mask(target_lens) if guidance_scale != 0 else None
 
     layer_ids = mx.arange(C, dtype=mx.float32)
     mask_token_mask = mx.arange(V) == mask_id
@@ -156,10 +166,16 @@ def iterative_unmask_batch(
         per_item_schedules.append(schedule)
 
     for step in range(num_steps):
-        logits_cond_all = model(cond_input_ids, cond_audio_mask)
+        logits_cond_all = model(
+            cond_input_ids, cond_audio_mask, attention_mask=cond_attention_mask
+        )
         logits_uncond_all: mx.array | None = None
         if guidance_scale != 0:
-            logits_uncond_all = model(uncond_input_ids, uncond_audio_mask)
+            logits_uncond_all = model(
+                uncond_input_ids,
+                uncond_audio_mask,
+                attention_mask=uncond_attention_mask,
+            )
 
         next_cond_rows = []
         next_uncond_rows = []

@@ -8702,6 +8702,36 @@ class TestOmniVoiceIterativeUnmaskBatch(unittest.TestCase):
         )
         return Model(cfg)
 
+    def test_padding_does_not_change_greedy_tokens(self):
+        from mlx_audio.tts.models.omnivoice.generation import iterative_unmask_batch
+        from mlx_audio.tts.models.omnivoice.omnivoice import _pack_batch
+
+        mx.random.seed(42)
+        model = self._make_model()
+
+        def generate(rows):
+            inputs = [
+                model._prepare_inference_inputs(
+                    mx.array([1]), mx.array([2]), target_len, mx.full((ref_len, 8), 3)
+                )
+                for ref_len, target_len in rows
+            ]
+            packed = _pack_batch(
+                inputs,
+                [target_len for _, target_len in rows],
+                model.config.audio_mask_id,
+            )
+            return iterative_unmask_batch(
+                model, packed, num_steps=4, position_temperature=0, t_shift=1.0
+            )[0]
+
+        row = (24, 8)
+        alone = generate([row])
+        # Vary only the conditioned length, then only the guidance target length.
+        for neighbor in [(56, 8), (8, 24)]:
+            with self.subTest(neighbor=neighbor):
+                self.assertTrue(mx.array_equal(generate([row, neighbor]), alone).item())
+
     def test_returns_list_of_correct_shapes(self):
         from mlx_audio.tts.models.omnivoice.generation import iterative_unmask_batch
         from mlx_audio.tts.models.omnivoice.omnivoice import _pack_batch
