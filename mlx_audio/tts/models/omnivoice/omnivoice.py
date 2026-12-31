@@ -23,8 +23,9 @@ PackedBatchData = dict[str, mx.array | list[int]]
 
 def _combine_text(text: str, ref_text: Optional[str] = None) -> str:
     """Merge ref_text + text, normalise whitespace and CJK spacing."""
+    ref_text = (ref_text or "").strip()
     if ref_text:
-        full_text = ref_text.strip() + " " + text.strip()
+        full_text = ref_text + " " + text.strip()
     else:
         full_text = text.strip()
     full_text = re.sub(r"[\r\n]+", "", full_text)
@@ -76,15 +77,15 @@ def _pack_batch(
 
         cond_mask_row = inp["audio_mask"]
         if pad_len > 0:
+            # Padding uses the audio mask ID, which can exceed the text vocabulary.
             cond_mask_row = mx.concatenate(
-                [cond_mask_row, mx.zeros((1, pad_len), dtype=mx.bool_)], axis=1
+                [cond_mask_row, mx.ones((1, pad_len), dtype=mx.bool_)], axis=1
             )
         cond_mask_rows.append(cond_mask_row)
 
         uncond_row = inp["input_ids"][0, -tl:, :]
         uncond_mask_row = inp["audio_mask"][0, -tl:]
 
-        # If target length exceeds conditioned length, extend with full mask tokens.
         pad_u_len = max_u_len - tl
         if pad_u_len > 0:
             uncond_row = mx.concatenate(
@@ -94,7 +95,6 @@ def _pack_batch(
                 ],
                 axis=0,
             )
-            # Padded positions are still masked and participate in iterative decoding.
             uncond_mask_row = mx.concatenate(
                 [
                     uncond_mask_row,
@@ -364,6 +364,7 @@ class Model(nn.Module):
                     ref_tokens_list[i] = create_voice_clone_prompt(
                         str(ref_audio_list[i]),
                         tokenizer=tokenizer,
+                        ref_text=ref_text_list[i],
                         max_duration_s=ref_audio_max_duration_s,
                     )
                 else:
@@ -529,6 +530,7 @@ class Model(nn.Module):
                 ref_tokens = create_voice_clone_prompt(
                     str(ref_audio),
                     tokenizer=tokenizer,
+                    ref_text=ref_text,
                     max_duration_s=ref_audio_max_duration_s,
                 )
             else:
