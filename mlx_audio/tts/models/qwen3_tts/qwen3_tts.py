@@ -256,8 +256,12 @@ class Model(nn.Module):
         pitch: Optional[float] = 1.0,
         **kwargs,
     ) -> bool:
-        del kwargs
         if stream:
+            return False
+        # Both batch paths treat each request as one prompt. Let generate()
+        # skip empty lines and apply max_tokens to each segment instead.
+        text = kwargs.get("input")
+        if text is not None and ("\n" in text or not text.strip()):
             return False
         if speed not in (None, 1.0) or pitch not in (None, 1.0):
             return False

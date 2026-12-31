@@ -1715,6 +1715,33 @@ def test_tts_seeded_requests_bypass_both_batch_paths():
         assert not supports(_tts_inference_request(model, seed=0))
 
 
+@pytest.mark.parametrize("model_type", ["custom_voice", "base"])
+def test_qwen_tts_only_batches_single_line_requests(model_type, tmp_path):
+    from mlx_audio.server import TTSExecutionAdapter
+    from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model
+
+    model = Model.__new__(Model)
+    model.config = SimpleNamespace(tts_model_type=model_type)
+    model.speech_tokenizer = SimpleNamespace(has_encoder=True)
+    if model_type == "base":
+        reference = tmp_path / "reference.wav"
+        audio_write(reference, np.zeros(1600, dtype=np.int16), 16000)
+        request = _tts_inference_request(
+            model, ref_audio=str(reference), ref_text="Reference"
+        )
+    else:
+        request = _tts_inference_request(model, voice="Vivian")
+
+    adapter = TTSExecutionAdapter()
+    assert adapter.supports_batch(request)
+    assert adapter.supports_continuous_batch(request) == (model_type == "custom_voice")
+
+    for text in ("Hello!\nHow are you?", "   ", ""):
+        request.payload.request.input = text
+        assert not adapter.supports_batch(request)
+        assert not adapter.supports_continuous_batch(request)
+
+
 @pytest.mark.parametrize("kind", ["tts", "stt"])
 @pytest.mark.parametrize("outcome", ["complete", "cancel", "error"])
 def test_seeded_requests_restore_rng_after_generator_cleanup(
