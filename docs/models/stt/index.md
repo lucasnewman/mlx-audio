@@ -14,6 +14,7 @@ MLX Audio provides a range of speech-to-text models optimized for Apple Silicon,
 | [**Whisper**](whisper.md) | OpenAI | Various | 99+ | -- | Segment + Word | [mlx-community/whisper-large-v3-turbo-asr-fp16](https://huggingface.co/mlx-community/whisper-large-v3-turbo-asr-fp16) |
 | [**SOV-Transcribe-1**](sov-transcribe.md) | Salesforce | 26.6B (4.6B active) | EN, FR, DE, ES, IT, PT, NL | -- | -- | [4-bit](https://huggingface.co/nativ-community/SOV-Transcribe-1-4bit) · [8-bit](https://huggingface.co/nativ-community/SOV-Transcribe-1-8bit) |
 | **Distil-Whisper** | HuggingFace | Various | EN | -- | Segment | [distil-whisper/distil-large-v3](https://huggingface.co/distil-whisper/distil-large-v3) |
+| **TinyASR** | Telegram | Varies by pack | 38 language packs | Yes | Segment + Word | [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) · [Usage](https://github.com/Neywa-Labs/mlx-audio/blob/main/mlx_audio/stt/models/tinyasr/README.md) |
 | [**Parakeet**](parakeet.md) | NVIDIA | 0.6B | EN (v2), 25 EU (v3) | Yes | Sentence + Word | [mlx-community/parakeet-tdt-0.6b-v3](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3) |
 | [**Nemotron ASR Streaming**](nemotron-asr.md) | NVIDIA | 0.6B | 40 locales (3.5), 25 EU (Unified) | Yes | -- | [3.5 8-bit](https://huggingface.co/mlx-community/nemotron-3.5-asr-streaming-0.6b-8bit), [Unified 8-bit](https://huggingface.co/mlx-community/nemotron-labs-unified-asr-0.6b-8bit) |
 | **MiMo-V2.5-ASR** | Xiaomi | 7B | ZH, EN | -- | -- | [MiMo-V2.5-ASR](https://huggingface.co/mlx-community/MiMo-V2.5-ASR-MLX) |
@@ -79,3 +80,41 @@ All STT models share the same loading interface:
     - **Speaker diarization built-in**: MOSS-Transcribe-Diarize or VibeVoice-ASR
     - **Word-level alignment**: Qwen3-ForcedAligner
     - **Emotion / event detection**: SenseVoice
+
+## Evaluate transcription accuracy
+
+The evaluation harness reports word error rate (WER) by default. Add `cer` to
+measure character error rate (CER) alongside WER. For example, run the first
+ten English samples from Seed-TTS with both metrics.
+
+```bash
+python -m mlx_audio.stt.eval --model mlx-community/whisper-large-v3-turbo \
+    --limit 10 --metrics wer cer --output-dir results
+```
+
+To evaluate local recordings, supply one row per utterance.
+
+```python
+from mlx_audio.stt.eval import iter_standard_eval_samples, run_stt_wer_eval
+
+samples = iter_standard_eval_samples([
+    {"id": "01", "path": "greeting.wav", "text": "你好世界！"},
+])
+summary = run_stt_wer_eval(
+    "mlx-community/whisper-large-v3-turbo", samples, "greetings",
+    dataset_name="local", language="zh", metrics=["cer"],
+)
+print(summary["wer_micro"], summary["cer_micro"])
+```
+
+Both metrics count substitutions, deletions and insertions after lowercasing,
+removing punctuation except apostrophes and collapsing whitespace. WER splits
+on whitespace. CER counts Unicode code points, including single spaces. If
+the model returns `你好世介` for the example above, WER is 100% and CER is 25%.
+
+`cer.jsonl` records the character counts and error rate for each utterance.
+In `summary.json` and `summary.txt`, micro CER divides total edits by total
+reference characters. Macro CER averages the individual rates. With an empty
+reference, each inserted character counts as one error and the denominator is
+one. To score the same predictions again, reuse the output directory with
+`--skip-existing` or `skip_existing=True`.

@@ -596,14 +596,14 @@ class ReferenceAligner(WordAligner):
         Returns ``(timed_words, unaligned_words, error)``; timed words carry
         global seconds.
         """
+        chunk_targets = None
         if text is None:
             # Choose word grouping per decoded chunk, even when the recording
             # switches between spaced and unspaced languages.
-            words = [
-                word
-                for chunk in chunks
-                for word in self._alignment_targets(chunk["text"], language)[0]
+            chunk_targets = [
+                self._alignment_targets(chunk["text"], language) for chunk in chunks
             ]
+            words = [word for group, _, _ in chunk_targets for word in group]
         else:
             words, _, _ = self._alignment_targets(text, language)
         words = [(word, ids) for word, ids in words if ids]
@@ -649,6 +649,15 @@ class ReferenceAligner(WordAligner):
         num_frames = [-(-c["length"] // self.subsampling_factor) for c in chunks]
         lengths = [c["length"] for c in chunks]
         spans = self._align_labels_across_chunks(labels, num_frames, chunks)
+        if chunk_targets is not None and len(spans) < len(labels):
+            # A weak label can leave the rest of a recording on the free CTC
+            # frames. Only decoded chunks have their own transcripts to retry.
+            local = self._retry_decoded_chunks(
+                chunks, chunk_targets, num_frames, language
+            )
+            if local is not None:
+                return local, [], None
+
         kept_words, kept_labels = [], 0
         for word, word_labels in words:
             if kept_labels + len(word_labels) > len(spans):
@@ -677,6 +686,31 @@ class ReferenceAligner(WordAligner):
             )
             error = leftover if error is None else f"{leftover} {error}"
         return timed, unaligned, error
+
+    def _retry_decoded_chunks(self, chunks, targets, num_frames, language):
+        """Use the bounded-memory path only if every chunk aligns cleanly."""
+        timed = []
+        for chunk, (_, ids, _), frames in zip(chunks, targets, num_frames):
+            if not ids:
+                continue
+            # Forced alignment can fit text to silence. Require some support
+            # for the transcript over blank within the valid frames.
+            logits = chunk["ctc"][:frames]
+            if not np.any(logits[:, np.unique(ids)] > logits[:, self.blank, None]):
+                return None
+            row, missing, error = self.align_across(None, language, [chunk])
+            if missing or error:
+                return None
+            next_start = row[0][1]
+            if timed and next_start < timed[-1][2]:
+                # Adding a frame duration to the chunk offset can round
+                # slightly past the next sample-derived start time.
+                word, start, end = timed[-1]
+                if end - next_start > 1e-6:
+                    return None
+                timed[-1] = (word, start, next_start)
+            timed.extend(row)
+        return timed
 
     def _local_times(self, chunk, words):
         if not words:

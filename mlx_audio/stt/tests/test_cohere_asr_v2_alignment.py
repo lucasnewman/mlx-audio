@@ -273,6 +273,71 @@ def test_chunk_window_retries_until_cut_has_blank_on_both_sides():
     assert spans == [(6, 7), (7, 8)]
 
 
+@pytest.mark.parametrize(
+    "mode", ["decoded", "supplied", "blank", "too_long", "overlap"]
+)
+def test_weak_label_does_not_hide_later_decoded_chunks(mode):
+    # A weak second label costs more than the next two chunks can recover.
+    # The cross-chunk path parks it on the free tail and stalls at that label.
+    chunks = []
+    for i in range(9):
+        scores = _ctc_chunk([BLANK, HELLO, BLANK, BLANK])
+        scores[:, WORLD] = -100
+        chunks.append(
+            dict(
+                text="hello",
+                ctc=scores,
+                boundary=np.zeros((32, 2), dtype=np.float32),
+                length=32,
+                offset=i * 0.32,
+            )
+        )
+    chunks[0]["text"] = "hello world"
+    chunks[0]["ctc"][2, WORLD] = -20
+    if mode == "blank":
+        chunks[0]["ctc"] = _ctc_chunk([BLANK] * 4)
+        chunks[0]["ctc"][:, WORLD] = -100
+    elif mode == "too_long":
+        chunks[0]["text"] = "hello world " * 5
+    elif mode == "overlap":
+        chunks[1]["offset"] = 0.1
+
+    text = " ".join(c["text"] for c in chunks) if mode == "supplied" else None
+    timed, missed, error = ReferenceAligner(FakeTok(), window=0).align_across(
+        text, "en", chunks
+    )
+    if mode != "decoded":
+        assert missed and error
+        assert missed[0] == {"text": "world", "index": 1}
+        return
+
+    assert not missed and error is None
+    assert [w for w, _, _ in timed] == ["hello", "world"] + ["hello"] * 8
+    for chunk, (_, start, end) in zip(chunks[1:], timed[2:], strict=True):
+        assert start == pytest.approx(chunk["offset"] + 0.08)
+        assert end == pytest.approx(chunk["offset"] + 0.16)
+
+
+def test_decoded_retry_preserves_touching_words_at_chunk_cut():
+    # Two identical labels need a separating blank, so the two single-frame
+    # chunks only align independently. The first end rounds just past 1.68.
+    chunks = [
+        dict(
+            text="hello",
+            ctc=_ctc_chunk([HELLO]),
+            boundary=np.zeros((8, 2), dtype=np.float32),
+            length=8,
+            offset=offset,
+        )
+        for offset in (1.6, 1.68)
+    ]
+    timed, missed, error = ReferenceAligner(FakeTok()).align_across(None, "en", chunks)
+
+    assert not missed and error is None
+    assert [word for word, _, _ in timed] == ["hello", "hello"]
+    assert timed[0][2] == timed[1][1] == 1.68
+
+
 def test_zero_label_words_do_not_shift_the_rest():
     # punctuation-only words have no CTC labels: they are neither timed nor
     # unaligned, and must not shift the words after them

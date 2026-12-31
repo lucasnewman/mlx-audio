@@ -137,6 +137,16 @@ class Model(nn.Module):
                     mx.eval(scale)
             self._ada_scale_delay = n_delay
 
+    def _encode_adapter_chunks(self, conv_out):
+        """Stream encoder chunks through a stateful downsampler across chunk seams."""
+        from .streaming import StreamingDownsampler
+
+        downsampler = StreamingDownsampler(self.encoder)
+        for chunk_out in self.encoder.encode_chunks(conv_out):
+            chunk_adapter = downsampler.step(chunk_out)
+            if chunk_adapter.shape[0] > 0:
+                yield chunk_adapter
+
     def _encode_and_prefill(self, audio_np, verbose=False, transcription_delay_ms=None):
         """Shared encoder + prefill logic with incremental encoding.
 
@@ -169,13 +179,12 @@ class Model(nn.Module):
             enc_chunk_gen = None
         else:
             # Long audio: chunked encoding with generator for incremental decode
-            enc_chunk_gen = self.encoder.encode_chunks(conv_out)
+            enc_chunk_gen = self._encode_adapter_chunks(conv_out)
             adapter_chunks = []
             adapter_len = 0
             while adapter_len < prompt_len:
                 try:
-                    chunk_out = next(enc_chunk_gen)
-                    chunk_adapter = self.encoder.downsample_and_project(chunk_out)
+                    chunk_adapter = next(enc_chunk_gen)
                     adapter_chunks.append(chunk_adapter)
                     adapter_len += chunk_adapter.shape[0]
                 except StopIteration:
@@ -275,10 +284,9 @@ class Model(nn.Module):
                 break
 
             # Encode more audio chunks on demand
-            if enc_chunk_gen is not None and pos >= adapter_len:
+            while enc_chunk_gen is not None and pos >= adapter_len:
                 try:
-                    chunk_out = next(enc_chunk_gen)
-                    chunk_adapter = self.encoder.downsample_and_project(chunk_out)
+                    chunk_adapter = next(enc_chunk_gen)
                     mx.eval(chunk_adapter)
                     adapter_out = mx.concatenate([adapter_out, chunk_adapter], axis=0)
                     adapter_len = adapter_out.shape[0]
@@ -428,10 +436,9 @@ class Model(nn.Module):
                 break
 
             # Encode more audio chunks on demand
-            if enc_chunk_gen is not None and pos >= adapter_len:
+            while enc_chunk_gen is not None and pos >= adapter_len:
                 try:
-                    chunk_out = next(enc_chunk_gen)
-                    chunk_adapter = self.encoder.downsample_and_project(chunk_out)
+                    chunk_adapter = next(enc_chunk_gen)
                     mx.eval(chunk_adapter)
                     adapter_out = mx.concatenate([adapter_out, chunk_adapter], axis=0)
                     adapter_len = adapter_out.shape[0]

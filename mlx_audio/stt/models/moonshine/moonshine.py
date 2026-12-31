@@ -410,6 +410,7 @@ class Model(nn.Module):
         generated = tokens[1:]
         text = self._decode_tokens(generated)
 
+        duration = audio.shape[-1] / self.sample_rate
         end_time = time.time()
         total_time = end_time - start_time
 
@@ -419,7 +420,7 @@ class Model(nn.Module):
 
         return STTOutput(
             text=text.strip(),
-            segments=[{"text": text.strip(), "start": 0.0, "end": 0.0}],
+            segments=[{"text": text.strip(), "start": 0.0, "end": duration}],
             prompt_tokens=1,
             generation_tokens=len(generated),
             total_tokens=1 + len(generated),

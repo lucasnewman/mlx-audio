@@ -52,7 +52,10 @@ def parse_args(argv: Optional[list[str]] = None):
     parser.add_argument(
         "--skip-existing",
         action="store_true",
-        help="Reuse utterances already present in predictions.jsonl.",
+        help=(
+            "Reuse transcripts from predictions.jsonl and update scores when "
+            "the normalized reference or transcript changes."
+        ),
     )
     parser.add_argument(
         "--allow-missing-audio",
@@ -74,8 +77,9 @@ def parse_args(argv: Optional[list[str]] = None):
         "--metrics",
         nargs="+",
         default=["wer"],
+        type=str.lower,
         choices=SUPPORTED_METRICS,
-        help="Metrics to compute. Currently supported: wer.",
+        help="WER is always reported. Add cer to also score character errors.",
     )
     parser.add_argument(
         "--verbose", action="store_true", help="Pass verbose=True when supported."

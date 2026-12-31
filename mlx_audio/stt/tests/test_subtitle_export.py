@@ -79,6 +79,12 @@ def test_cli_rejects_subtitles_for_untimed_model(tmp_path, output_format):
         {"text": "hello", "end": 1.0},
         {"text": "hello", "start": 0.0, "end": None},
         {"text": "hello", "start": None, "end": 1.0},
+        {"text": "hello", "start": 0.0, "end": 0.0},
+        {"text": "hello", "start": 1.0, "end": 1.0004},
+        {"text": "hello", "start": 1.0, "end": 0.5},
+        {"text": "hello", "start": -0.1, "end": 0.5},
+        {"text": "hello", "start": float("nan"), "end": 0.5},
+        {"text": "hello", "start": 1.0, "end": float("inf")},
     ],
 )
 def test_subtitles_reject_untimed_text_before_writing(
@@ -102,6 +108,34 @@ def test_subtitles_reject_untimed_text_before_writing(
     with pytest.raises(ValueError, match="requires timestamps"):
         writer(output, "-")
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("writer", [save_as_srt, save_as_vtt])
+def test_subtitles_check_sentence_intervals_before_writing(writer, capsys):
+    output = SimpleNamespace(
+        text="hello",
+        sentences=[SimpleNamespace(text="hello", start=0.25, end=0.25)],
+    )
+    with pytest.raises(ValueError, match="requires timestamps"):
+        writer(output, "-")
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("writer,sep", [(save_as_srt, ","), (save_as_vtt, ".")])
+def test_complete_word_timing_can_replace_an_untimed_segment(writer, sep, capsys):
+    output = STTOutput(
+        text="hello",
+        segments=[
+            {
+                "text": "hello",
+                "words": [{"word": "hello", "start": 0.0, "end": 1.0}],
+            }
+        ],
+    )
+    writer(output, "-")
+    assert capsys.readouterr().out.endswith(
+        f"00:00:00{sep}000 --> 00:00:01{sep}000\nhello\n\n"
+    )
 
 
 @pytest.mark.parametrize("writer", [save_as_srt, save_as_vtt])
@@ -167,8 +201,9 @@ def test_silent_stream_produces_no_subtitle_cues(tmp_path, writer, extension, ex
         [{"word": "four", "start": 1.4, "end": 1.4}],
         [{"word": "four", "start": 1.4, "end": 1.4001}],
         [{"word": "four", "start": 1.4, "end": None}],
+        [{"word": "four", "start": 1.4, "end": float("inf")}],
     ],
-    ids=["partial", "zero-duration", "rounds-to-zero", "missing-end"],
+    ids=["partial", "zero-duration", "rounds-to-zero", "missing-end", "infinite-end"],
 )
 def test_subtitles_use_one_timing_level_per_segment(
     writer, extension, separator, extra_words, tmp_path

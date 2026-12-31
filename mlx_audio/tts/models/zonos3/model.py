@@ -306,6 +306,7 @@ class Model(nn.Module):
                         final=False,
                         headroom_db=headroom_db,
                     )
+                    start = time.perf_counter()
             if eos_frame is not None and t >= eos_frame + c.n_codebooks - 1:
                 break
             if step + 1 < budget:
@@ -351,6 +352,7 @@ class Model(nn.Module):
         headroom_db,
     ):
         audio = output_audio(audio, decoder.output_gain(headroom_db))
+        mx.eval(audio)
         elapsed = time.perf_counter() - start
         duration = len(audio) / self.sample_rate
         return GenerationResult(

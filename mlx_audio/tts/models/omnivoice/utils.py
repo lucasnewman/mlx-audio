@@ -239,7 +239,7 @@ def create_voice_clone_prompt(
     - Resample to 24kHz using torchaudio-compatible sinc interpolation
     - RMS normalization (boost quiet audio to RMS=0.1)
     - Silence removal (middle silences >300ms, edge silences >100ms)
-    - Trim audio >20s at largest silence gap (only when ref_text is None)
+    - Trim audio >20s only when the transcript is missing or blank
     """
     if tokenizer is None:
         return mx.zeros((0, 8), dtype=mx.int32)
@@ -260,7 +260,7 @@ def create_voice_clone_prompt(
         if 0 < rms < 0.1:
             mono = mono * (0.1 / rms)
 
-        if ref_text is None:
+        if not (ref_text or "").strip():
             mono = _trim_long_audio(mono, sr, max_duration=max_duration_s)
         elif len(mono) / sr > 20.0:
             logger.warning(

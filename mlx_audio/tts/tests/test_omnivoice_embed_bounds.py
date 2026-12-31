@@ -12,7 +12,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_audio.tts.models.omnivoice.config import OmniVoiceConfig
-from mlx_audio.tts.models.omnivoice.omnivoice import Model
+from mlx_audio.tts.models.omnivoice.omnivoice import Model, _pack_batch
 
 TEXT_VOCAB = 16
 AUDIO_VOCAB = 8
@@ -48,7 +48,7 @@ class _Spy(nn.Module):
         return self.inner(ids)
 
 
-def _tiny_model() -> Model:
+def _tiny_model(text_vocab=TEXT_VOCAB) -> Model:
     cfg = OmniVoiceConfig(
         audio_vocab_size=AUDIO_VOCAB,
         audio_mask_id=MASK_ID,
@@ -60,7 +60,7 @@ def _tiny_model() -> Model:
             "num_attention_heads": 2,
             "num_key_value_heads": 1,
             "intermediate_size": 16,
-            "vocab_size": TEXT_VOCAB,
+            "vocab_size": text_vocab,
             "head_dim": 4,
         },
     )
@@ -98,6 +98,18 @@ class TestOmniVoiceEmbedBounds(unittest.TestCase):
                 spy.num_embeddings,
                 f"looked up id {spy.max_id} in a table of {spy.num_embeddings} rows",
             )
+
+    def test_batch_padding_keeps_audio_mask_id_out_of_small_text_table(self):
+        model = _tiny_model(text_vocab=4)
+        model.backbone.embed_tokens = _Spy(model.backbone.embed_tokens)
+        lengths = [1, 3]
+        inputs = [
+            model._prepare_inference_inputs(mx.array([1]), mx.array([2]), length)
+            for length in lengths
+        ]
+        packed = _pack_batch(inputs, lengths, MASK_ID)
+        model._prepare_embed_inputs(packed["cond_input_ids"], packed["cond_audio_mask"])
+        self.assertEqual(model.backbone.embed_tokens.max_id, 2)
 
     def test_valid_ids_give_the_same_embeddings(self):
         model = _tiny_model()

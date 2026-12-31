@@ -162,6 +162,7 @@ class TestGenerateAudio(unittest.TestCase):
     def _result(audio, sample_rate=24000, segment_idx=0):
         return SimpleNamespace(
             audio=mx.array(audio),
+            samples=len(audio),
             sample_rate=sample_rate,
             segment_idx=segment_idx,
             audio_duration="00:00:00.100",
@@ -172,6 +173,54 @@ class TestGenerateAudio(unittest.TestCase):
             processing_time_seconds=0.1,
             peak_memory_usage=0.1,
         )
+
+    @patch("mlx_audio.tts.generate.audio_write")
+    def test_verbose_reports_processing_time_per_second_of_audio(self, audio_write):
+        model = MagicMock(sample_rate=24000)
+        for rate, elapsed, reported, expected in (
+            (8000, 0.5, 4.0, "0.25"),
+            (16000, 0.5, 0.25, "0.25"),
+            (24000, 4.0, 0.5, "2.00"),
+        ):
+            with self.subTest(rate=rate, elapsed=elapsed):
+                result = self._result(np.zeros(2 * rate), sample_rate=rate)
+                result.prompt = {"tokens": 5, "tokens-per-sec": 5 / elapsed}
+                result.processing_time_seconds = elapsed
+                result.real_time_factor = reported
+                model.generate.return_value = [result]
+                with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    self.assertTrue(generate_audio(text="hello", model=model))
+                factor = (
+                    stdout.getvalue().split("Real-time factor:")[-1].splitlines()[0]
+                )
+                self.assertEqual(factor.strip(), expected)
+                self.assertEqual(result.real_time_factor, reported)
+        self.assertEqual(audio_write.call_count, 3)
+
+    @patch("mlx_audio.tts.generate.AudioPlayer")
+    @patch("mlx_audio.tts.generate.write_joined_audio")
+    def test_verbose_stream_saves_chunks_with_partial_stats(self, write, player):
+        model = MagicMock(sample_rate=24000)
+        first = self._result(np.zeros(2400))
+        first.prompt = {"text": "hello", "ref_text": None}  # ArkTTS
+        first.audio_samples = {"samples-per-sec": 24000.0}
+        second = self._result(np.zeros(4800))
+        second.prompt = {"tokens": 4}  # Confucius4
+        second.audio_samples = {"samples": 4800}
+        second.processing_time_seconds = 0.0
+        model.generate.return_value = [first, second, self._result([])]
+
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertTrue(
+                generate_audio(
+                    text="hello", model=model, stream=True, save=True, join_audio=True
+                )
+            )
+        write.assert_called_once()
+        self.assertEqual(len(write.call_args.args[1]), 2)
+        self.assertEqual(player.return_value.queue_audio.call_count, 2)
+        self.assertEqual(stdout.getvalue().count("Real-time factor:"), 2)
+        self.assertRegex(stdout.getvalue(), r"Prompt:\s+4 tokens")
 
     @patch("builtins.print")
     @patch("mlx_audio.tts.generate.audio_write")

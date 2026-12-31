@@ -191,6 +191,11 @@ curl -X POST "http://localhost:8000/v1/models?model_name=mlx-community/Kokoro-82
 curl -X DELETE "http://localhost:8000/v1/models?model_name=mlx-community/Kokoro-82M-bf16"
 ```
 
+`POST /v1/models` waits for the same worker that serves speech and transcription
+requests. A preload can queue behind active inference. You can still check
+`GET /` or list loaded models while it runs. A missing Hugging Face repository
+returns HTTP 404.
+
 ### Real-Time WebSocket Transcription
 
 The server exposes two WebSocket endpoints for live transcription. Both accept 16-bit signed little-endian PCM audio; they differ in wire protocol and intended consumers.

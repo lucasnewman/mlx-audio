@@ -248,6 +248,12 @@ class TestModel(unittest.TestCase):
         self.assertIsInstance(self.model.encoder, MoonshineEncoder)
         self.assertIsInstance(self.model.decoder, MoonshineDecoder)
 
+    def test_segment_duration_uses_sample_axis(self):
+        for shape in [(8000,), (1, 8000)]:
+            with self.subTest(shape=shape):
+                result = self.model.generate(mx.zeros(shape), max_tokens=1)
+                self.assertEqual(result.segments[0]["end"], 8000 / 16000)
+
     def test_sample_rate(self):
         self.assertEqual(self.model.sample_rate, 16000)
 

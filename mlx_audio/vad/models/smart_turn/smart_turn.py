@@ -145,16 +145,6 @@ class Model(nn.Module):
             return logits
         return mx.sigmoid(logits)
 
-    def _resample(self, audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
-        if orig_sr == target_sr:
-            return audio
-        if audio.size == 0:
-            return audio
-        new_len = max(1, int(round(audio.shape[0] * target_sr / orig_sr)))
-        x_old = np.linspace(0.0, 1.0, audio.shape[0], endpoint=False)
-        x_new = np.linspace(0.0, 1.0, new_len, endpoint=False)
-        return np.interp(x_new, x_old, audio).astype(np.float32)
-
     def _prepare_audio_array(
         self,
         audio: Union[str, np.ndarray, mx.array],
@@ -181,7 +171,10 @@ class Model(nn.Module):
             raise ValueError(f"Expected mono audio (1-D), got shape {audio_np.shape}")
 
         target_sr = self.config.processor_config.sampling_rate
-        audio_np = self._resample(audio_np, sr, target_sr)
+        if sr != target_sr and audio_np.size:
+            from mlx_audio.resample import resample_audio_array
+
+            audio_np = resample_audio_array(audio_np, sr, target_sr)
 
         max_samples = (
             self.config.processor_config.max_audio_seconds

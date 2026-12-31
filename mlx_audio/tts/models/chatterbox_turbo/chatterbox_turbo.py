@@ -956,8 +956,6 @@ class ChatterboxTurboTTS(nn.Module):
             chunks = [text]
 
         start_time = time.time()
-        total_token_count = 0
-        total_samples = 0
         segment_idx = 0
 
         # Clear any accumulated cache from previous generations
@@ -975,7 +973,6 @@ class ChatterboxTurboTTS(nn.Module):
                 text_tokens = mx.array([[ord(c) for c in chunk[:512]]])
 
             chunk_token_count = text_tokens.shape[1]
-            total_token_count += chunk_token_count
 
             # Generate speech tokens with T3
             speech_tokens = self.t3.inference_turbo(
@@ -1013,9 +1010,8 @@ class ChatterboxTurboTTS(nn.Module):
                 wav = wav.squeeze(0)
 
             wav = self._apply_watermark(wav, enabled=watermark)
-
+            mx.eval(wav)
             samples = wav.shape[0]
-            total_samples += samples
 
             # Calculate timing and metrics
             processing_time = time.time() - start_time
@@ -1028,11 +1024,9 @@ class ChatterboxTurboTTS(nn.Module):
             duration_ms = int((audio_duration_seconds % 1) * 1000)
             duration_str = f"{duration_hours:02d}:{duration_mins:02d}:{duration_secs:02d}.{duration_ms:03d}"
 
-            # Calculate real-time factor based on total audio generated
-            total_audio_duration = total_samples / self.sample_rate
             rtf = (
-                processing_time / total_audio_duration
-                if total_audio_duration > 0
+                processing_time / audio_duration_seconds
+                if audio_duration_seconds
                 else 0
             )
 
@@ -1047,7 +1041,7 @@ class ChatterboxTurboTTS(nn.Module):
                 prompt={
                     "tokens": chunk_token_count,
                     "tokens-per-sec": (
-                        round(total_token_count / processing_time, 2)
+                        round(chunk_token_count / processing_time, 2)
                         if processing_time > 0
                         else 0
                     ),
@@ -1055,7 +1049,7 @@ class ChatterboxTurboTTS(nn.Module):
                 audio_samples={
                     "samples": samples,
                     "samples-per-sec": (
-                        round(total_samples / processing_time, 2)
+                        round(samples / processing_time, 2)
                         if processing_time > 0
                         else 0
                     ),
@@ -1064,6 +1058,7 @@ class ChatterboxTurboTTS(nn.Module):
                 peak_memory_usage=mx.get_peak_memory() / 1e9,
             )
 
+            start_time = time.time()
             segment_idx += 1
 
             # Clear cache between chunks
@@ -1175,8 +1170,6 @@ class ChatterboxTurboTTS(nn.Module):
             text_chunks = [text]
 
         start_time = time.time()
-        total_token_count = 0
-        global_total_samples = 0
         final_yielded = False
 
         def make_result(wav, is_final_chunk):
@@ -1188,10 +1181,9 @@ class ChatterboxTurboTTS(nn.Module):
             duration_secs = int(audio_duration_seconds % 60)
             duration_ms = int((audio_duration_seconds % 1) * 1000)
             duration_str = f"{duration_hours:02d}:{duration_mins:02d}:{duration_secs:02d}.{duration_ms:03d}"
-            total_audio_duration = global_total_samples / self.sample_rate
             rtf = (
-                processing_time / total_audio_duration
-                if total_audio_duration > 0
+                processing_time / audio_duration_seconds
+                if audio_duration_seconds
                 else 0
             )
             return GenerationResult(
@@ -1203,9 +1195,9 @@ class ChatterboxTurboTTS(nn.Module):
                 audio_duration=duration_str,
                 real_time_factor=round(rtf, 2),
                 prompt={
-                    "tokens": total_token_count,
+                    "tokens": chunk_token_count,
                     "tokens-per-sec": (
-                        round(total_token_count / processing_time, 2)
+                        round(chunk_token_count / processing_time, 2)
                         if processing_time > 0
                         else 0
                     ),
@@ -1213,7 +1205,7 @@ class ChatterboxTurboTTS(nn.Module):
                 audio_samples={
                     "samples": samples,
                     "samples-per-sec": (
-                        round(global_total_samples / processing_time, 2)
+                        round(samples / processing_time, 2)
                         if processing_time > 0
                         else 0
                     ),
@@ -1242,7 +1234,6 @@ class ChatterboxTurboTTS(nn.Module):
                 text_tokens = mx.array([[ord(c) for c in text_chunk[:512]]])
 
             chunk_token_count = text_tokens.shape[1]
-            total_token_count += chunk_token_count
 
             # Streaming generation - use pre-allocated buffer (in-place approach)
             accumulated_tokens = mx.zeros((1, max_tokens), dtype=mx.int32)
@@ -1321,9 +1312,9 @@ class ChatterboxTurboTTS(nn.Module):
                         continue
                     wav = new_audio.squeeze(0) if new_audio.ndim == 2 else new_audio
                     wav = self._apply_watermark(wav, enabled=watermark, streaming=True)
-                    global_total_samples += wav.size
                     is_final_chunk = is_final and is_last_text_chunk
                     yield make_result(wav, is_final_chunk)
+                    start_time = time.time()
                     final_yielded = is_final_chunk
                     prev_audio_samples = total_samples
 

@@ -3,14 +3,16 @@ from __future__ import annotations
 import inspect
 import itertools
 import json
+import shutil
 import time
-import wave
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Iterable, Optional, TypeVar, Union
 
 import mlx.nn as nn
 from tqdm import tqdm
 
+from mlx_audio import audio_io
 from mlx_audio.stt.utils import _filter_generate_kwargs, load_model
 
 from .normalize import normalize_for_wer
@@ -23,7 +25,8 @@ from .seed_tts import (
 from .wer import WERResult, aggregate_wer, compute_wer
 
 T = TypeVar("T")
-SUPPORTED_METRICS = ("wer",)
+SUPPORTED_METRICS = ("wer", "cer")
+_PredictionIndex = dict[tuple[str, str], tuple[int, dict[str, Any]]]
 
 
 def run_stt_wer_eval(
@@ -58,8 +61,12 @@ def run_stt_wer_eval(
     call_kwargs = _resolve_generate_kwargs(
         model_obj, language, generate_kwargs, verbose
     )
-    existing = _load_existing_predictions(predictions_path) if skip_existing else {}
+    existing: _PredictionIndex = {}
+    needs_newline = False
+    if skip_existing and predictions_path.exists():
+        existing, needs_newline = _load_existing_predictions(predictions_path)
 
+    recovered: dict[int, dict[str, Any]] = {}
     records: list[dict[str, Any]] = []
     wer_results: list[WERResult] = []
     skipped = 0
@@ -82,9 +89,17 @@ def run_stt_wer_eval(
             for sample in batch:
                 key = (sample.utt_id, sample.source_path or str(sample.audio_path))
                 if key in existing:
-                    record = existing[key]
+                    line_number, cached = existing[key]
+                    record = {**cached, "reference": sample.reference_text}
+                    wer_results.append(_score_prediction(record))
+                    if not record.get("audio_duration_sec"):
+                        # The same source may now live in a different cache.
+                        duration = _audio_duration_seconds(sample.audio_path)
+                        if duration is not None:
+                            record["audio_duration_sec"] = duration
+                    if record != cached:
+                        recovered[line_number] = record
                     records.append(record)
-                    wer_results.append(_wer_result_from_record(record))
                     total_wall_time += float(record.get("wall_time_sec", 0.0) or 0.0)
                     skipped += 1
                     continue
@@ -100,25 +115,23 @@ def run_stt_wer_eval(
                 wall_time = time.perf_counter() - started
                 total_wall_time += wall_time
 
-                reference_normalized = normalize_for_wer(sample.reference_text)
-                hypothesis_normalized = normalize_for_wer(hypothesis)
-                wer_result = compute_wer(reference_normalized, hypothesis_normalized)
-                wer_results.append(wer_result)
-
                 record = {
                     "utt_id": sample.utt_id,
                     "audio_path": str(sample.audio_path),
                     "source_path": sample.source_path,
                     "reference": sample.reference_text,
                     "hypothesis": hypothesis,
-                    "reference_normalized": reference_normalized,
-                    "hypothesis_normalized": hypothesis_normalized,
-                    **wer_result.to_dict(),
-                    "wall_time_sec": wall_time,
-                    "audio_duration_sec": _wav_duration_seconds(sample.audio_path),
-                    "metadata": dict(sample.metadata),
                 }
+                wer_results.append(_score_prediction(record))
+                record.update(
+                    wall_time_sec=wall_time,
+                    audio_duration_sec=_audio_duration_seconds(sample.audio_path),
+                    metadata=dict(sample.metadata),
+                )
                 records.append(record)
+                if needs_newline:
+                    predictions_file.write("\n")
+                    needs_newline = False
                 predictions_file.write(json.dumps(record, ensure_ascii=False) + "\n")
             predictions_file.flush()
     finally:
@@ -127,15 +140,17 @@ def run_stt_wer_eval(
     if not records:
         raise RuntimeError("No Seed-TTS samples were evaluated.")
 
-    if all(not record.get("hypothesis_normalized", "") for record in records):
+    # When no reference has words, as with silence, empty output is correct.
+    if any(record.get("reference_normalized", "") for record in records) and all(
+        not record.get("hypothesis_normalized", "") for record in records
+    ):
         raise RuntimeError("All model hypotheses were empty.")
 
     aggregates = aggregate_wer(wer_results)
-    audio_duration_total = sum(
-        float(record["audio_duration_sec"])
-        for record in records
-        if record.get("audio_duration_sec") is not None
-    )
+    durations = [float(record.get("audio_duration_sec") or 0) for record in records]
+    audio_duration_total = sum(durations)
+    # Wall time covers every utterance, including resumed predictions.
+    rtf = total_wall_time / audio_duration_total if min(durations) > 0 else None
     summary = {
         "model": str(model_id),
         "dataset_name": dataset_name,
@@ -150,11 +165,18 @@ def run_stt_wer_eval(
         **aggregates,
         "total_wall_time_sec": total_wall_time,
         "total_audio_duration_sec": audio_duration_total,
-        "rtf": total_wall_time / audio_duration_total if audio_duration_total else None,
+        "rtf": rtf,
     }
+    cer_path = output_path / "cer.jsonl"
+    if "cer" in metrics:
+        summary.update(_write_character_scores(cer_path, records))
+    else:
+        cer_path.unlink(missing_ok=True)
     if summary_metadata:
         summary.update(summary_metadata)
 
+    if recovered:
+        _update_predictions(predictions_path, recovered)
     _write_summary(output_path, summary)
     return summary
 
@@ -218,7 +240,7 @@ def _validate_metrics(metrics: Optional[Iterable[str]]) -> list[str]:
         requested = ", ".join(unsupported)
         raise ValueError(f"Unsupported metric(s): {requested}. Supported: {supported}.")
 
-    return list(dict.fromkeys(normalized))
+    return list(dict.fromkeys(["wer", *normalized]))
 
 
 def _batched(iterable: Iterable[T], batch_size: int) -> Iterator[list[T]]:
@@ -268,24 +290,51 @@ def _extract_text(result: Any) -> str:
 
 def _load_existing_predictions(
     predictions_path: Path,
-) -> dict[tuple[str, str], dict[str, Any]]:
-    if not predictions_path.exists():
-        return {}
-
-    records: dict[tuple[str, str], dict[str, Any]] = {}
-    with open(predictions_path, "r", encoding="utf-8") as predictions_file:
-        for line in predictions_file:
+) -> tuple[_PredictionIndex, bool]:
+    """Index cached rows and check whether the first append needs a separator."""
+    records: _PredictionIndex = {}
+    line = b""
+    with predictions_path.open("rb") as predictions_file:
+        for line_number, line in enumerate(predictions_file):
             if not line.strip():
                 continue
             record = json.loads(line)
             utt_id = record.get("utt_id")
             source = record.get("source_path") or record.get("audio_path")
             if utt_id and source:
-                records[(str(utt_id), source)] = record
-    return records
+                records[(str(utt_id), source)] = (line_number, record)
+    return records, bool(line) and not line.endswith(b"\n")
 
 
-def _wer_result_from_record(record: dict[str, Any]) -> WERResult:
+def _update_predictions(path: Path, recovered: dict[int, dict[str, Any]]) -> None:
+    """Atomically patch only recovered rows, including on a partial resume."""
+    with TemporaryDirectory(dir=path.parent) as directory:
+        updated = Path(directory) / path.name
+        with path.open("rb") as source, updated.open("wb") as target:
+            for line_number, line in enumerate(source):
+                if line_number in recovered:
+                    record = recovered[line_number]
+                    line = json.dumps(record, ensure_ascii=False).encode() + b"\n"
+                target.write(line)
+        shutil.copymode(path, updated)
+        updated.replace(path)
+
+
+def _score_prediction(record: dict[str, Any]) -> WERResult:
+    """Reuse a cached score only while both normalized texts still match."""
+    reference = normalize_for_wer(record["reference"])
+    hypothesis = normalize_for_wer(record["hypothesis"])
+    if reference != record.get("reference_normalized") or hypothesis != record.get(
+        "hypothesis_normalized"
+    ):
+        result = compute_wer(reference, hypothesis)
+        record.update(
+            reference_normalized=reference,
+            hypothesis_normalized=hypothesis,
+            **result.to_dict(),
+        )
+        return result
+
     return WERResult(
         substitutions=int(record["substitutions"]),
         deletions=int(record["deletions"]),
@@ -296,14 +345,43 @@ def _wer_result_from_record(record: dict[str, Any]) -> WERResult:
     )
 
 
-def _wav_duration_seconds(path: Path) -> Optional[float]:
+def _audio_duration_seconds(path: Path) -> Optional[float]:
     try:
-        with wave.open(str(path), "rb") as wav_file:
-            frames = wav_file.getnframes()
-            sample_rate = wav_file.getframerate()
-            return frames / sample_rate if sample_rate else None
-    except Exception:
+        return audio_io.info(path).duration or None
+    except (OSError, RuntimeError, ValueError):
         return None
+
+
+def _write_character_scores(
+    report_path: Path, records: list[dict[str, Any]]
+) -> dict[str, float]:
+    # A separate report also covers predictions cached before CER was requested.
+    total_edits = total_chars = 0
+    sum_rates = 0.0
+    with report_path.open("w", encoding="utf-8") as report:
+        for record in records:
+            reference = record["reference_normalized"]
+            hypothesis = record["hypothesis_normalized"]
+            # Pass characters to the existing scorer to avoid splitting on spaces.
+            score = compute_wer(iter(reference), iter(hypothesis))
+            rate = score.edits / max(len(reference), 1)
+            total_edits += score.edits
+            total_chars += len(reference)
+            sum_rates += rate
+            row = {
+                "utt_id": record["utt_id"],
+                "source_path": record.get("source_path") or record["audio_path"],
+                "reference_characters": len(reference),
+                "substitutions": score.substitutions,
+                "deletions": score.deletions,
+                "insertions": score.insertions,
+                "cer": rate,
+            }
+            report.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return {
+        "cer_micro": total_edits / max(total_chars, 1),
+        "cer_macro": sum_rates / len(records),
+    }
 
 
 def _write_summary(output_path: Path, summary: dict[str, Any]) -> None:
@@ -328,5 +406,8 @@ def _write_summary(output_path: Path, summary: dict[str, Any]) -> None:
             f"{summary['deletion_rate'] * 100:.3f}% / "
             f"{summary['insertion_rate'] * 100:.3f}%\n"
         )
+        if "cer_micro" in summary:
+            summary_file.write(f"CER micro: {summary['cer_micro'] * 100:.3f}%\n")
+            summary_file.write(f"CER macro: {summary['cer_macro'] * 100:.3f}%\n")
         if summary["rtf"] is not None:
             summary_file.write(f"RTF: {summary['rtf']:.3f}\n")

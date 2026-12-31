@@ -117,11 +117,29 @@ def test_continuous_mel_and_causal_cache():
     encoder = AudioEncoder(
         fish_omni.ModelConfig.from_dict(tiny_config()).audio_encoder_config
     )
-    cache = encoder.make_cache()
-    streamed = mx.concatenate([encoder(block, cache) for block in blocks], axis=1)
-    assert streamed.shape == (1, 39, 64)
-    assert cache[0].offset == 39 and cache[0].size() == 16
-    np.testing.assert_allclose(streamed, encoder(mel), atol=2e-5)
+
+    def stream(parts):
+        cache = encoder.make_cache()
+        outputs = [encoder(part, cache) for part in parts[:-1]]
+        # Both layouts evict on the final block. Its first token needs the
+        # 15 most recent keys and values in its 16-token attention window.
+        retained = [x[..., -15:, :] for x in cache[0].state]
+        outputs.append(encoder(parts[-1], cache))
+        for expected, actual in zip(retained, cache[0].state, strict=True):
+            np.testing.assert_array_equal(actual[..., :15, :], expected)
+        streamed = mx.concatenate(outputs, axis=1)
+        assert streamed.shape == (1, 39, 64)
+        assert cache[0].offset == 39 and cache[0].size() == 16
+        return streamed
+
+    # Eviction changes the attention width, which can change rounding on Metal.
+    # Compare against a single pass on CPU, then vary how we fill the cache
+    # while keeping the final block's attention width fixed on the default device.
+    with mx.stream(mx.cpu):
+        np.testing.assert_allclose(stream(blocks), encoder(mel), atol=2e-5)
+    np.testing.assert_allclose(
+        stream(blocks), stream([mel[:200], mel[200:]]), atol=2e-5
+    )
     assert encoder(mel[:109]).shape[1] == 15
 
 

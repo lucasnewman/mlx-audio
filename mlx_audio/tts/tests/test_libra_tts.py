@@ -504,6 +504,52 @@ class TestLibraTTS(unittest.TestCase):
                 self.assertEqual(normalize_v2(number, lang), expected)
                 self.assertEqual(normalize_v2("987-654-3210", lang), expected)
 
+    def test_one_is_shortened_before_thousands_and_millions(self):
+        for lang, text, expected in (
+            ("es", "21.000 personas", "veintiún mil personas"),
+            ("es", "31.000 casas", "treinta y un mil casas"),
+            ("es", "101.500 €", "ciento un mil quinientos €"),
+            ("es", "21.000.000 de euros", "veintiún millones de euros"),
+            ("es", "1.021", "mil veintiuno"),
+            ("es", "1.000", "mil"),
+            ("de", "101.000 Euro", "einhunderteintausend Euro"),
+            ("de", "1.000 Euro", "eintausend Euro"),
+            ("de", "1.001", "eintausendeins"),
+        ):
+            with self.subTest(lang=lang, text=text):
+                self.assertEqual(normalize_v2(text, lang), expected)
+
+    def test_portuguese_numbers_agree_and_join_like_written_words(self):
+        for text, expected in (
+            ("1.002 pessoas", "mil e duas pessoas"),
+            ("1.001 noites", "mil e uma noites"),
+            ("21.000 pessoas", "vinte e uma mil pessoas"),
+            ("2.300 casas", "duas mil e trezentas casas"),
+            ("1.500 mulheres", "mil e quinhentas mulheres"),
+            ("1.002 euros", "mil e dois euros"),
+            ("21.000 euros", "vinte e um mil euros"),
+            ("1.002 corações", "mil e dois corações"),
+            ("21.000 calções", "vinte e um mil calções"),
+            ("2.300 CALÇÕES.", "dois mil e trezentos CALÇÕES."),
+            ("1.002 decorações", "mil e duas decorações"),
+            # "e" follows a million only before a remainder below 100 or a round hundred
+            (
+                "1.234.567 euros",
+                "um milhão duzentos e trinta e quatro mil "
+                "quinhentos e sessenta e sete euros",
+            ),
+            ("1.200.000 euros", "um milhão e duzentos mil euros"),
+            ("2.000.001 euros", "dois milhões e um euros"),
+            # "milhão" is masculine, whatever is counted
+            ("1.000.002 pessoas", "um milhão e duas pessoas"),
+            (
+                "202.002.202 pessoas",
+                "duzentos e dois milhões duas mil duzentas e duas pessoas",
+            ),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(normalize_v2(text, "pt"), expected)
+
     def test_yuan_and_yen_rules_only_expand_whole_amounts(self):
         for lang, unit in (("zh", "元"), ("ja", "円")):
             with self.subTest(lang=lang):
@@ -512,6 +558,44 @@ class TestLibraTTS(unittest.TestCase):
                 self.assertEqual(
                     normalize_v2("¥6,830, ￥7", lang), f"六千八百三十{unit}, 七{unit}"
                 )
+
+    def test_mixed_numbers_keep_the_whole_part(self):
+        for text, expected in (
+            ("Add 1 1/2 tsp. of salt.", "Add 1 and one half teaspoons of salt."),
+            ("Add 1-1/2 tbsp. oil", "Add 1 and one half tablespoons oil"),
+            ("1 tsp. + 1-1/2 cups", "1 teaspoon + 1 and one half cups"),
+            ("1-1/2 tsp. + 1 tsp.", "1 and one half teaspoons + 1 teaspoon"),
+            ("1-1/2-inch screws", "1 and one half-inch screws"),
+            ("1 1/2 = 1.5", "1 and one half = 1.5"),
+            ("2 1/4 cup milk", "2 and one quarter cup milk"),
+            ("1-1 1/2 cups", "1-1 and one half cups"),
+            ("5 3/4 inches wide", "5 and three quarters inches wide"),
+            ("1,000 1/2 pounds", "one thousand and one half pounds"),
+            # Not mixed numbers
+            ("1/2 tsp. of salt", "half a teaspoon of salt"),
+            ("In 2024 1/2 of them", "In 2024 one half of them"),
+            ("Room 12, 1/2 full", "Room 12, one half full"),
+            ("10 1/7 inches", "10 1/7 inches"),
+            ("5 1/2/2025", "5 1/2/2025"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(normalize_v2(text, "en"), expected)
+
+    def test_mixed_numbers_preserve_subtraction(self):
+        for text, expected in (
+            ("1-1/2 = 0.5", "1-one half = 0.5"),
+            ("0.5=1-1/2", "0.5=1-one half"),
+            ("(3-1/2) × 4", "(3-one half) × 4"),
+            ("2-1/2-1/4", "2-one half-one quarter"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(normalize_v2(text, "en"), expected)
+
+    def test_fraction_after_iso_date_is_not_a_mixed_number(self):
+        self.assertEqual(
+            normalize_v2("By 2026-03-01 3/4 of the work was done.", "en"),
+            "By 2026-03-01 three quarters of the work was done.",
+        )
 
     def test_prompt_layout_plain_and_styled(self):
         cfg = self.model.config

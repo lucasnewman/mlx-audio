@@ -843,7 +843,8 @@ def _de_int(n: int) -> str:
         return f"{h_w}hundert" + (_de_int(r) if r else "")
     if n < 10**6:
         q, r = divmod(n, 1000)
-        q_w = "ein" if q == 1 else _de_int(q)
+        # "eins" loses its s before "tausend": einhunderteintausend
+        q_w = _de_int(q).removesuffix("s") if q % 100 == 1 else _de_int(q)
         return f"{q_w}tausend" + (_de_int(r) if r else "")
     q, r = divmod(n, 10**6)
     q_w = "eine Million" if q == 1 else f"{_de_int(q)} Millionen"
@@ -1031,12 +1032,18 @@ def _es_int(n: int) -> str:
     if n < 1000:
         h, r = divmod(n, 100)
         return hunds[h] + (f" {_es_int(r)}" if r else "")
+
+    def _short_uno(q: int) -> str:
+        # "uno" becomes "un" before "mil" and "millones": veintiún mil, treinta y un mil
+        w = _es_int(q)
+        return re.sub(r"uno$", "un", w.replace("veintiuno", "veintiún"))
+
     if n < 10**6:
         q, r = divmod(n, 1000)
-        base = "mil" if q == 1 else f"{_es_int(q)} mil"
+        base = "mil" if q == 1 else f"{_short_uno(q)} mil"
         return base + (f" {_es_int(r)}" if r else "")
     q, r = divmod(n, 10**6)
-    base = "un millón" if q == 1 else f"{_es_int(q)} millones"
+    base = "un millón" if q == 1 else f"{_short_uno(q)} millones"
     return base + (f" {_es_int(r)}" if r else "")
 
 
@@ -1100,13 +1107,13 @@ def _pt_int(n: int) -> str:
     if n < 10**6:
         q, r = divmod(n, 1000)
         base = "mil" if q == 1 else f"{_pt_int(q)} mil"
-        if not r:
-            return base
-        join = " e " if (r < 100 or r % 100 == 0) else " "
-        return base + join + _pt_int(r)
-    q, r = divmod(n, 10**6)
-    base = "um milhão" if q == 1 else f"{_pt_int(q)} milhões"
-    return base + (f" e {_pt_int(r)}" if r else "")
+    else:
+        q, r = divmod(n, 10**6)
+        base = "um milhão" if q == 1 else f"{_pt_int(q)} milhões"
+    if not r:
+        return base
+    join = " e " if (r < 100 or r % 100 == 0) else " "
+    return base + join + _pt_int(r)
 
 
 def _id_int(n: int) -> str:
@@ -1335,13 +1342,14 @@ _ES_FEM_NEXT = re.compile(
     re.I,
 )
 _PT_FEM_NEXT = re.compile(
-    r"^\s+(?:[a-zà-ÿ]+(?:ções|sões|dades|tades|tudes|agens)\b|"
+    r"^\s+(?!(?:corações|calções)\b)"
+    r"(?:[a-zà-ÿ]+(?:ções|sões|dades|tades|tudes|agens)\b|"
     r"(?:vezes|pessoas|visitas|horas|páginas|peças|unidades|toneladas|entradas|casas|famílias|palavras|linhas|"
     r"calorias|garrafas|semanas|milhas|libras|cidades|regiões|ações|canções|seções|cópias|folhas|flores|"
     r"cadeiras|mesas|portas|janelas|lojas|escolas|empresas|obras|cartas|notas|contas|vendas|compras|listas|"
     r"rotas|ilhas|praias|montanhas|estrelas|aves|plantas|espécies|classes|partes|noites|tardes|manhãs|datas|"
     r"idades|vidas|mãos|armas|caixas|xícaras|doses|provas|amostras|chamadas|fotos|imagens|séries|zonas|áreas|"
-    r"terras|águas|pedras|frutas|moedas)\b)",
+    r"terras|águas|pedras|frutas|moedas|mulheres|crianças)\b)",
     re.I,
 )
 
@@ -1568,12 +1576,16 @@ def _es_int_gender(n: int, fem: bool) -> str:
 def _pt_int_gender(n: int, fem: bool) -> str:
     w = _pt_int(n)
     if fem:
-        w = re.sub(
+        # "milhão" is masculine, so only what follows it agrees with the noun
+        millions = re.match(r"(?:.* milh(?:ão|ões))?", w).group()
+        rest = w[len(millions) :]
+        rest = re.sub(
             r"\b(duzen|trezen|quatrocen|quinhen|seiscen|setecen|oitocen|novecen)tos\b",
             r"\1tas",
-            w,
+            rest,
         )
-        w = re.sub(r"\bdois\b(?=\s+mil\b)", "duas", w)
+        rest = re.sub(r"\bum\b", "uma", re.sub(r"\bdois\b", "duas", rest))
+        w = millions + rest
     return w
 
 
@@ -1650,6 +1662,16 @@ _V2_FRAC_ALLOW = {
     (15, 16),
 }
 _V2_FRAC_RE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])")
+_V2_EN_MIXED_RE = re.compile(
+    r"(?<![\w.,/:])(?<!\d{4}-\d{2}-)"  # Never take the day of an ISO date.
+    r"(\d{1,3}(?:,\d{3})*)(?:[ \u00a0]+|-)(\d{1,2})/(\d{1,2})(?![\d/])"
+    r"(?:\s+(tsp|tbsp)\.(?=\s|$|[,;!?]))?"
+)
+_V2_EN_MATH_BEFORE = re.compile(r"(?:[=+*/×÷−<>≤≥]|\d\s*-)[\s(]*\Z")
+_V2_EN_MATH_AFTER = re.compile(r"[\s)]*(?:[=+*/×÷−<>≤≥]|-\s*\d)")
+_V2_EN_MEASURE_AFTER = re.compile(
+    r"[\s-]+(?:tsp|tbsp|teaspoons?|tablespoons?|cups?|inch(?:es)?)\b", re.I
+)
 _V2_DATE_CUE_BEFORE = re.compile(
     r"(?:\b(?:on|by|from|since|until|before|after|dated|born|died|am|vom|bis|le|du|el|del|il|em|no|dia|pada|tanggal)\s+)$",
     re.I,
@@ -3994,6 +4016,27 @@ def _apply_fractions_v2(
         return text
     s = text
     if lang == "en":
+        # Mixed numbers before the fraction rules, which would read "1 1/2 tsp." as "1 half a teaspoon"
+        def _en_mixed(m: re.Match[str]) -> str:
+            frac = _V2_EN_FRAC_WORDS.get((int(m.group(2)), int(m.group(3))))
+            if not frac:
+                return m.group(0)
+            # Keep subtraction in "1-1/2 = 0.5", but a unit still indicates
+            # a mixed number in e.g. "1 tsp. + 1-1/2 cups".
+            if (
+                s[m.end(1)] == "-"
+                and not _V2_EN_MEASURE_AFTER.match(s, m.end(3))
+                and (
+                    _V2_EN_MATH_BEFORE.search(s, 0, m.start())
+                    or _V2_EN_MATH_AFTER.match(s, m.end(3))
+                )
+            ):
+                return m.group(0)
+            unit = {"tsp": " teaspoons", "tbsp": " tablespoons"}.get(m.group(4), "")
+            return f"{m.group(1)} and {frac}{unit}"
+
+        s = _record(trace, "en:mixed_number", s, _V2_EN_MIXED_RE.sub(_en_mixed, s))
+
         # Natural English cooking/measure fractions FIRST ("1/2 tsp." -> "half a teaspoon", "3/4 cup" -> "three quarters of a cup")
         def _en_cook_frac(m: re.Match[str]) -> str:
             a, b, unit_raw = int(m.group(1)), int(m.group(2)), m.group(3)
@@ -4194,7 +4237,7 @@ def _apply_thousands_and_decimals_v2(
         )
     elif lang in ("es", "pt"):
         # Spell dot-thousands fully in words (never leave raw dot-stripped digits like "6420" which garble!);
-        # agree hundreds 200..999 (and pt "duas mil") in gender ONLY on explicit feminine allowlist; default masculine.
+        # agree hundreds 200..999 (and pt "uma", "duas") in gender ONLY on explicit feminine allowlist; default masculine.
         fem_re = _ES_FEM_NEXT if lang == "es" else _PT_FEM_NEXT
         g_speller = _es_int_gender if lang == "es" else _pt_int_gender
 
