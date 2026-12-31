@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -523,6 +524,32 @@ def test_single_sample_window_has_unit_gain(name):
 
     recon = istft(spec.T, hop_length=1, win_length=1, window=name, normalized=True)
     np.testing.assert_allclose(np.asarray(recon), np.asarray(x), atol=1e-6)
+
+
+@pytest.mark.parametrize("precise", [False, True])
+def test_mel_filters_can_be_reused_across_threads(precise):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import mel_filters
+
+    def filters():
+        return mel_filters(
+            16000, 400, 80, norm="slaney", mel_scale=None, precise=precise
+        )
+
+    def populate_cache():
+        device = mx.cpu if precise else mx.default_device()
+        with mx.stream(mx.new_stream(device)):
+            return filters()
+
+    mel_filters.cache_clear()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        first = worker.submit(populate_cache).result()
+
+    # The worker has exited before the first use of the cached filterbank.
+    cached = filters()
+    assert cached is first
+    assert np.isfinite(np.asarray(cached)).all()
 
 
 def test_log_mel_spectrogram_uses_periodic_hann_window():

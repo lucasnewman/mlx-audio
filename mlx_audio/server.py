@@ -381,17 +381,20 @@ class SeparationTaskPayload:
 
 
 def _load_model_for_inference(request: InferenceRequest):
-    # Preflight and generation share the task even if the LRU evicts its model.
     task = request.payload
+    if task is None:  # Explicit preload without an inference request.
+        return model_provider.load_model(request.model_name)
+    # Preflight and generation share the task even if the LRU evicts its model.
     if task.loaded_model is None:
         task.loaded_model = model_provider.load_model(request.model_name)
     return task.loaded_model
 
 
 async def _preflight_model_load(
-    task: SpeechTaskPayload | TranscriptionTaskPayload,
+    model_name: str,
+    task: SpeechTaskPayload | TranscriptionTaskPayload | None = None,
 ) -> None:
-    """Load the model and validate speech options before committing HTTP headers.
+    """Load on the inference worker and validate speech options before sending headers.
 
     Routes that return a ``StreamingResponse`` commit the HTTP status + headers
     before the body generator runs, so any failure inside the inference worker
@@ -399,7 +402,6 @@ async def _preflight_model_load(
     framework's exception handlers turn the failure into a real HTTP error
     response.
     """
-    model_name = task.request.model
     try:
         handle = get_inference_broker().submit(
             endpoint_kind="model-load",
@@ -1231,7 +1233,7 @@ async def add_model(model_name: str):
     Returns:
         dict (dict): A dictionary containing the status of the operation.
     """
-    model_provider.load_model(model_name)
+    await _preflight_model_load(model_name)
     return {"status": "success", "message": f"Model {model_name} added successfully"}
 
 
@@ -1265,7 +1267,7 @@ async def tts_speech(payload: SpeechRequest):
         task = await asyncio.to_thread(SpeechTaskPayload, payload)
     else:
         task = SpeechTaskPayload(payload)
-    await _preflight_model_load(task)
+    await _preflight_model_load(payload.model, task)
 
     handle = get_inference_broker().submit(
         endpoint_kind="tts",
@@ -1284,7 +1286,7 @@ async def tts_speech(payload: SpeechRequest):
 
 
 @app.get("/v1/audio/voices")
-async def tts_voices(model: Optional[str] = None):
+def tts_voices(model: Optional[str] = None):
     """List available voices for a TTS model.
 
     Resolves the model's HF snapshot directory and enumerates
@@ -1389,7 +1391,7 @@ async def stt_transcriptions(
         audio=audio,
         sample_rate=sr,
     )
-    await _preflight_model_load(task)
+    await _preflight_model_load(payload.model, task)
 
     handle = get_inference_broker().submit(
         endpoint_kind="stt",

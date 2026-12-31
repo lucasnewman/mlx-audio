@@ -94,3 +94,11 @@ class Model(ParakeetTDT):
         for module in self._packed_modules:
             module.materialize()
         return result
+
+    @staticmethod
+    def post_load_hook(model, model_path, *, lazy: bool = False):
+        if not lazy:
+            # parameters() skips the private scales and biases. Evaluate them
+            # on the loading thread before another thread uses the cached model.
+            mx.eval(model._packed_modules)
+        return model
