@@ -17,6 +17,30 @@ test("reads the final document without a newline and stores only viewer fields",
   assert.deepEqual(await readTranscription(new Response(stream)), { ...input, segments: [segment] })
 })
 
+test("keeps Qwen3-ASR chunk languages in the viewer's language label", async () => {
+  const segment = { text: "Bonjour", start: 0, end: 1 }
+  const input = {
+    text: segment.text,
+    language: ["French"],
+    segments: [{ ...segment, language: "French" }],
+  }
+  assert.deepEqual(await readTranscription(Response.json(input)), {
+    text: segment.text,
+    language: "French",
+    segments: [segment],
+  })
+
+  const text = "Bonjour. Hello."
+  const language = [null, "French", "English", " French "]
+  assert.deepEqual(await readTranscription(Response.json({ text, language })), {
+    text,
+    language: "French, English",
+  })
+  for (const language of [[], [null], [" ", 42]]) {
+    assert.deepEqual(await readTranscription(Response.json({ text, language })), { text })
+  }
+})
+
 test("keeps the complete text when segment timing is unavailable", async () => {
   const text = "First. Second."
   const first = { text: "First.", start: 0, end: 1 }
