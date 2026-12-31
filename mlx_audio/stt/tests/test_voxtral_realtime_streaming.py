@@ -18,8 +18,10 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 from mlx_audio.audio_io import write as audio_write
@@ -27,7 +29,11 @@ from mlx_audio.stt.models.voxtral_realtime.audio import (
     compute_mel_filters,
     compute_mel_spectrogram,
 )
-from mlx_audio.stt.models.voxtral_realtime.config import EncoderConfig
+from mlx_audio.stt.models.voxtral_realtime.config import (
+    DecoderConfig,
+    EncoderConfig,
+    ModelConfig,
+)
 from mlx_audio.stt.models.voxtral_realtime.encoder import AudioEncoder, CausalConv1d
 from mlx_audio.stt.models.voxtral_realtime.streaming import (
     StreamingAudioSource,
@@ -35,6 +41,7 @@ from mlx_audio.stt.models.voxtral_realtime.streaming import (
     StreamingMel,
     VoxtralStreamingSession,
 )
+from mlx_audio.stt.models.voxtral_realtime.voxtral_realtime import Model
 from mlx_audio.stt.tests.test_streaming_session import voxtral_model
 
 
@@ -304,6 +311,148 @@ class TestAudioEncoder(unittest.TestCase):
         merged = mx.concatenate([a, b], axis=0)
         mx.eval(merged)
         self.assertEqual(tuple(merged.shape), (2, decoder_dim))
+
+
+class TestChunkedEncodeDownsample(unittest.TestCase):
+    """Chunked generate() and stream=True must match full encoder(mel) across seams."""
+
+    def _make_model(self, sliding_window: int) -> Model:
+        mx.random.seed(0)
+        config = ModelConfig(
+            encoder_args=EncoderConfig(
+                dim=32,
+                n_layers=1,
+                n_heads=2,
+                n_kv_heads=2,
+                head_dim=16,
+                hidden_dim=64,
+                sliding_window=sliding_window,
+            ),
+            decoder=DecoderConfig(
+                dim=32,
+                n_layers=1,
+                n_heads=2,
+                n_kv_heads=2,
+                head_dim=16,
+                hidden_dim=64,
+                vocab_size=64,
+            ),
+            n_left_pad_tokens=2,
+            transcription_delay_ms=80,
+        )
+        model = Model(config)
+        # Match the tiny test decoder width instead of the 3072 production width.
+        model.encoder.audio_language_projection_0 = nn.Linear(128, 32, bias=False)
+        model.encoder.audio_language_projection_2 = nn.Linear(32, 32, bias=False)
+        model._tokenizer = SimpleNamespace(
+            decode=lambda tokens: "".join(f"<{t}>" for t in tokens)
+        )
+        return model
+
+    def _capture_decoder_audio_embeds(
+        self, model: Model, audio: np.ndarray, *, stream: bool
+    ) -> np.ndarray:
+        # Zero token embeddings so decoder inputs equal the audio adapter embeddings.
+        model.decoder.tok_embeddings.weight = mx.zeros_like(
+            model.decoder.tok_embeddings.weight
+        )
+        model._next_token_mx = lambda logits, temperature: mx.array(3)
+
+        recorded: list[mx.array] = []
+        orig_forward = model.decoder.forward
+
+        def spy_forward(embeds, start_pos=0, cache=None):
+            recorded.append(embeds)
+            return orig_forward(embeds, start_pos=start_pos, cache=cache)
+
+        model.decoder.forward = spy_forward
+        if stream:
+            list(model.generate(audio, stream=True))
+        else:
+            model.generate(audio)
+
+        combined = mx.concatenate(recorded, axis=0)
+        mx.eval(combined)
+        return np.array(combined)
+
+    def test_generate_and_stream_match_full_encoder_across_seams(self):
+        cases = [
+            # Multi-seam non-divisible sliding window (10 % 4 == 2).
+            (10, 16000),
+            # Production sliding_window=750 (750 % 4 == 2) with conv_out > 750.
+            (750, 16000 * 16),
+            # Sliding window smaller than downsample_factor (3 < 4).
+            (3, 8000),
+            # Neighbor case: short audio staying within sliding window.
+            (200, 16000),
+        ]
+        for sliding_window, n_samples in cases:
+            audio = _make_audio(n_samples)
+            for stream in (False, True):
+                with self.subTest(
+                    sliding_window=sliding_window, n_samples=n_samples, stream=stream
+                ):
+                    model = self._make_model(sliding_window)
+                    mel, _ = model._prepare_mel(audio)
+                    expected = model.encoder(mel)
+                    mx.eval(expected)
+                    expected_np = np.array(expected)
+
+                    actual_np = self._capture_decoder_audio_embeds(
+                        model, audio, stream=stream
+                    )
+                    self.assertEqual(actual_np.shape, expected_np.shape)
+                    np.testing.assert_allclose(actual_np, expected_np, atol=1e-4)
+
+    def test_chunked_greedy_decode_matches_full_encoder_tokens(self):
+        audio = _make_audio(16000)
+
+        def make_audio_sensitive_model():
+            model = self._make_model(sliding_window=10)
+            # Amplify adapter embeddings so decoder token choices depend on audio.
+            model.encoder.audio_language_projection_2.weight = (
+                model.encoder.audio_language_projection_2.weight * 10.0
+            )
+            return model
+
+        ref_model = make_audio_sensitive_model()
+        ref_model._ensure_ada_scales()
+        mel, n_delay = ref_model._prepare_mel(audio)
+        adapter_out = ref_model.encoder(mel)
+        mx.eval(adapter_out)
+
+        prompt_len = 1 + ref_model.config.n_left_pad_tokens + n_delay
+        prompt_ids = [ref_model.config.bos_token_id] + [
+            ref_model.config.streaming_pad_token_id
+        ] * (prompt_len - 1)
+        prefix = adapter_out[:prompt_len] + ref_model.decoder.embed_tokens(
+            mx.array(prompt_ids)
+        )
+        h, cache = ref_model.decoder.forward(prefix, start_pos=0)
+        logits = ref_model.decoder.logits(h[-1])
+        expected_tokens = []
+        for pos in range(prompt_len, adapter_out.shape[0]):
+            tok = int(mx.argmax(logits).item())
+            expected_tokens.append(tok)
+            if tok == ref_model.config.eos_token_id:
+                break
+            embed = adapter_out[pos] + ref_model.decoder.embed_token(tok)
+            h, cache = ref_model.decoder.forward(
+                embed[None, :], start_pos=pos, cache=cache
+            )
+            logits = ref_model.decoder.logits(h.squeeze(0))
+        else:
+            expected_tokens.append(int(mx.argmax(logits).item()))
+        if expected_tokens and expected_tokens[-1] == ref_model.config.eos_token_id:
+            expected_tokens = expected_tokens[:-1]
+        expected_text = ref_model._tokenizer.decode(expected_tokens).strip()
+
+        batch_text = make_audio_sensitive_model().generate(audio).text
+        stream_text = "".join(
+            make_audio_sensitive_model().generate(audio, stream=True)
+        ).strip()
+        self.assertEqual(batch_text, expected_text)
+        self.assertEqual(stream_text, expected_text)
 
 
 def _voxtral_weights_path() -> str:
