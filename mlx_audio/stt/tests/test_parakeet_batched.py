@@ -212,6 +212,13 @@ def test_chunked_generate_in_batches_matches_one_chunk_at_a_time(
     assert tokens_of(chunked(model, long_audio, batch_size=batch_size)) == expected
 
 
+def test_chunked_generate_handles_uneven_convolution_splits(model, long_audio):
+    expected = tokens_of(chunked(model, long_audio))
+    # Force the large-input split on five full chunks without a large allocation.
+    model.encoder.pre_encode.subsampling_conv_chunking_factor = 2
+    assert tokens_of(chunked(model, long_audio, batch_size=5)) == expected
+
+
 def test_equal_length_chunks_share_a_decode_call(model, long_audio, monkeypatch):
     rows = []
     decode = model.decode
