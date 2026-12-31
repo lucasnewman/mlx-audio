@@ -89,15 +89,17 @@ def run_stt_wer_eval(
             for sample in batch:
                 key = (sample.utt_id, sample.source_path or str(sample.audio_path))
                 if key in existing:
-                    line_number, record = existing[key]
+                    line_number, cached = existing[key]
+                    record = {**cached, "reference": sample.reference_text}
+                    wer_results.append(_score_prediction(record))
                     if not record.get("audio_duration_sec"):
                         # The same source may now live in a different cache.
                         duration = _audio_duration_seconds(sample.audio_path)
                         if duration is not None:
                             record["audio_duration_sec"] = duration
-                            recovered[line_number] = record
+                    if record != cached:
+                        recovered[line_number] = record
                     records.append(record)
-                    wer_results.append(_wer_result_from_record(record))
                     total_wall_time += float(record.get("wall_time_sec", 0.0) or 0.0)
                     skipped += 1
                     continue
@@ -113,24 +115,19 @@ def run_stt_wer_eval(
                 wall_time = time.perf_counter() - started
                 total_wall_time += wall_time
 
-                reference_normalized = normalize_for_wer(sample.reference_text)
-                hypothesis_normalized = normalize_for_wer(hypothesis)
-                wer_result = compute_wer(reference_normalized, hypothesis_normalized)
-                wer_results.append(wer_result)
-
                 record = {
                     "utt_id": sample.utt_id,
                     "audio_path": str(sample.audio_path),
                     "source_path": sample.source_path,
                     "reference": sample.reference_text,
                     "hypothesis": hypothesis,
-                    "reference_normalized": reference_normalized,
-                    "hypothesis_normalized": hypothesis_normalized,
-                    **wer_result.to_dict(),
-                    "wall_time_sec": wall_time,
-                    "audio_duration_sec": _audio_duration_seconds(sample.audio_path),
-                    "metadata": dict(sample.metadata),
                 }
+                wer_results.append(_score_prediction(record))
+                record.update(
+                    wall_time_sec=wall_time,
+                    audio_duration_sec=_audio_duration_seconds(sample.audio_path),
+                    metadata=dict(sample.metadata),
+                )
                 records.append(record)
                 if needs_newline:
                     predictions_file.write("\n")
@@ -174,7 +171,7 @@ def run_stt_wer_eval(
         summary.update(summary_metadata)
 
     if recovered:
-        _update_prediction_durations(predictions_path, recovered)
+        _update_predictions(predictions_path, recovered)
     _write_summary(output_path, summary)
     return summary
 
@@ -304,9 +301,7 @@ def _load_existing_predictions(
     return records, bool(line) and not line.endswith(b"\n")
 
 
-def _update_prediction_durations(
-    path: Path, recovered: dict[int, dict[str, Any]]
-) -> None:
+def _update_predictions(path: Path, recovered: dict[int, dict[str, Any]]) -> None:
     """Atomically patch only recovered rows, including on a partial resume."""
     with TemporaryDirectory(dir=path.parent) as directory:
         updated = Path(directory) / path.name
@@ -320,7 +315,21 @@ def _update_prediction_durations(
         updated.replace(path)
 
 
-def _wer_result_from_record(record: dict[str, Any]) -> WERResult:
+def _score_prediction(record: dict[str, Any]) -> WERResult:
+    """Reuse a cached score only while both normalized texts still match."""
+    reference = normalize_for_wer(record["reference"])
+    hypothesis = normalize_for_wer(record["hypothesis"])
+    if reference != record.get("reference_normalized") or hypothesis != record.get(
+        "hypothesis_normalized"
+    ):
+        result = compute_wer(reference, hypothesis)
+        record.update(
+            reference_normalized=reference,
+            hypothesis_normalized=hypothesis,
+            **result.to_dict(),
+        )
+        return result
+
     return WERResult(
         substitutions=int(record["substitutions"]),
         deletions=int(record["deletions"]),

@@ -52,7 +52,10 @@ def parse_args(argv: Optional[list[str]] = None):
     parser.add_argument(
         "--skip-existing",
         action="store_true",
-        help="Reuse utterances already present in predictions.jsonl.",
+        help=(
+            "Reuse transcripts from predictions.jsonl and update scores when "
+            "the normalized reference or transcript changes."
+        ),
     )
     parser.add_argument(
         "--allow-missing-audio",
