@@ -277,25 +277,24 @@ def test_clean_mode_matches_folded_update_and_is_reversible(checkpoint, quantize
         )
     base = model.encoder.layers[0].feed_forward1.linear1
     x = mx.random.normal((1, 4, 64))
-    expected = (
-        base(x)
-        + x
-        @ (
-            2
-            * adapter["layers.0.feed_forward1.linear1.B"]
-            @ adapter["layers.0.feed_forward1.linear1.A"]
-        ).T
-    )
+    a = adapter["layers.0.feed_forward1.linear1.A"]
+    b = adapter["layers.0.feed_forward1.linear1.B"]
+
+    # Metal can round the folded and factored products differently.
+    # Compare those on CPU and check the factored update on the default device.
+    with mx.stream(mx.cpu):
+        folded = base(x) + x @ (2 * b @ a).T
+    factored = base(x) + (x @ a.T) @ (2 * b).T
     before = dict(tree_flatten(model.parameters()))
     lstm = model.decoder.prediction["dec_rnn"].lstm[0]
     expected_bias = lstm.bias + lstm.Wx @ adapter["decoder_input"]
     model.set_clean_mode(True)
-    np.testing.assert_allclose(
-        model.encoder.layers[0].feed_forward1.linear1(x), expected, rtol=2e-5, atol=2e-6
-    )
-    np.testing.assert_allclose(lstm.bias, expected_bias, atol=1e-6)
     adapted = model.encoder.layers[0].feed_forward1.linear1
+    with mx.stream(mx.cpu):
+        np.testing.assert_allclose(adapted(x), folded, rtol=2e-5, atol=2e-6)
+    np.testing.assert_allclose(lstm.bias, expected_bias, atol=1e-6)
     assert isinstance(adapted, LowRankAdded)
+    np.testing.assert_allclose(adapted(x), factored, rtol=2e-5, atol=2e-6)
     model.set_clean_mode(True)
     assert model.encoder.layers[0].feed_forward1.linear1 is adapted
     model.set_clean_mode(False)
@@ -304,7 +303,7 @@ def test_clean_mode_matches_folded_update_and_is_reversible(checkpoint, quantize
         np.testing.assert_array_equal(value, before[key])
     model.set_clean_mode(True)
     np.testing.assert_allclose(
-        model.encoder.layers[0].feed_forward1.linear1(x), expected, rtol=2e-5, atol=2e-6
+        model.encoder.layers[0].feed_forward1.linear1(x), factored, rtol=2e-5, atol=2e-6
     )
 
 

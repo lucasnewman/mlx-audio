@@ -101,18 +101,25 @@ def test_chunked_rc_visibility():
 def test_encoder_ignores_padded_frames(context):
     model = _unified_model()
     rng = np.random.default_rng(3)
-    mel = mx.array(rng.normal(size=(1, 80, 80)).astype(np.float32))
-    noise = mx.array(rng.normal(size=(1, 24, 80)).astype(np.float32))
-    lengths = mx.array([80])
-    a, la = model.encoder(mel, lengths=lengths, att_context_size=context)
-    b, lb = model.encoder(
-        mx.concatenate([mel, noise], axis=1), lengths=lengths, att_context_size=context
-    )
-    valid = int(la[0])
-    assert valid == int(lb[0]) == 10
-    np.testing.assert_allclose(
-        np.array(a[:, :valid]), np.array(b[:, :valid]), rtol=1e-4, atol=1e-4
-    )
+    # 73 -> 37 -> 19 -> 10. Each strided convolution sees an odd input
+    # length, so the last valid window reaches into the padding.
+    mel = mx.array(rng.normal(size=(1, 73, 80)).astype(np.float32))
+    noise = mx.array(rng.normal(size=(1, 31, 80)).astype(np.float32))
+    lengths = mx.array([73])
+
+    def encode(x):
+        out, size = model.encoder(x, lengths=lengths, att_context_size=context)
+        assert int(size[0]) == 10
+        return np.array(out[:, :10])
+
+    padded = mx.concatenate([mel, noise], axis=1)
+    # Changing the sequence length can change Metal's matmul rounding.
+    with mx.stream(mx.cpu):
+        np.testing.assert_allclose(encode(mel), encode(padded), rtol=1e-4, atol=1e-4)
+
+    # Also exercise the default device at a fixed shape, varying only padding.
+    silence = mx.concatenate([mel, mx.zeros_like(noise)], axis=1)
+    np.testing.assert_array_equal(encode(silence), encode(padded))
 
 
 def test_float16_mask_stays_finite_when_a_chunk_is_all_padding():
