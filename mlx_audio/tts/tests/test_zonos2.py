@@ -272,6 +272,45 @@ class TestZonos2TextNorm(unittest.TestCase):
             "Mix one half cup on june thirteenth twenty twenty six.",
         )
 
+    def test_preposition_in_is_not_an_inch(self):
+        normalizer = TTSTextNormalizer()
+        for text, expected in (
+            ("1 in 5 adults", "one in five adults"),
+            ("1 IN 5", "one in five"),
+            ("Sales rose by 2 in April.", "Sales rose by two in April."),
+            ("2 in in-person classes", "two in in-person classes"),
+            ("We have 2 in stock.", "We have two in stock."),
+            ("It's 5 in the morning.", "It's five in the morning."),
+            ("It is 6 in wide.", "It is six inches wide."),
+            ("8.5 in x 11 in", "eight point five inches x eleven inches"),
+            ("Cut it to 5 in, then sand.", "Cut it to five inches, then sand."),
+            ("Height: 5 in\nWidth: 3in", "Height: five inches Width: three inches"),
+            ("2 in of snow", "two inches of snow"),
+            ("Trim 5 in and sand it.", "Trim five inches and sand it."),
+            ("Hang it 6 in from the wall.", "Hang it six inches from the wall."),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(normalizer.normalize(text, "en"), expected)
+
+    def test_inches_in_compound_measurements(self):
+        normalizer = TTSTextNormalizer()
+        for text, expected in (
+            ("8.5 in x 11 in paper", "eight point five inches x eleven inches paper"),
+            ("4 in by 6 in photos", "four inches by six inches photos"),
+            ("3 in × 1 in labels", "three inches × one inch labels"),
+            ("5 ft 10 in is his height.", "five feet ten inches is his height."),
+            ("The hole is 6 in in diameter.", "The hole is six inches in diameter."),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(normalizer.normalize(text, "en"), expected)
+
+    def test_uppercase_g_is_not_grams(self):
+        normalizer = TTSTextNormalizer()
+        self.assertEqual(normalizer.normalize("A 5G phone", "en"), "A 5G phone")
+        self.assertEqual(
+            normalizer.normalize("Add 5g of salt", "en"), "Add five grams of salt"
+        )
+
     def test_bare_time_keeps_space_before_next_word(self):
         normalizer = TTSTextNormalizer()
         # Without am/pm, the space after the time is not part of the match, so the
