@@ -20,14 +20,15 @@ class FakeOutput:
 
 
 class FakeModel:
-    def __init__(self):
+    def __init__(self, text="hello world"):
+        self.text = text
         self.calls = []
 
     def generate(self, audio_path, language=None, temperature=None):
         self.calls.append(
             {"audio_path": audio_path, "language": language, "temperature": temperature}
         )
-        return FakeOutput(text="hello world")
+        return FakeOutput(text=self.text)
 
 
 @pytest.mark.parametrize(
@@ -291,6 +292,46 @@ def test_resume_with_shared_utterance_id(tmp_path):
         "first.wav",
         "second.wav",
     ]
+
+
+@pytest.mark.parametrize(
+    "previous, current, hypothesis",
+    [
+        ("café", "café", "cafe\u0301"),
+        ("cafe\u0301", "cafe\u0301", "café"),
+        ("tea", "café", "café"),
+    ],
+)
+def test_resume_rescores_changed_text(tmp_path, previous, current, hypothesis):
+    model = FakeModel(hypothesis)
+    path = tmp_path / "clip.wav"
+    sample = STTEvalSample("utt", path, previous)
+    # Older runs lowercased these words without composing them to NFC.
+    with patch("mlx_audio.stt.eval.runner.normalize_for_wer", str.lower):
+        original = run_stt_wer_eval(model, [sample], tmp_path, dataset_name="custom")
+    assert original["total_substitutions"] == 1
+
+    sample = STTEvalSample("utt", path, current)
+    resumed = run_stt_wer_eval(
+        model, [sample], tmp_path, dataset_name="custom", skip_existing=True
+    )
+    assert len(model.calls) == 1
+    assert resumed["num_skipped"] == 1
+    assert resumed["total_edits"] == 0
+    predictions = tmp_path / "predictions.jsonl"
+    saved = predictions.read_bytes()
+    record = json.loads(saved)
+    assert record["reference"] == current
+    assert record["hypothesis"] == hypothesis
+    assert record["reference_normalized"] == record["hypothesis_normalized"] == "café"
+    assert record["wer"] == 0.0
+
+    with patch("mlx_audio.stt.eval.runner.compute_wer") as score:
+        run_stt_wer_eval(
+            model, [sample], tmp_path, dataset_name="custom", skip_existing=True
+        )
+        score.assert_not_called()
+    assert predictions.read_bytes() == saved
 
 
 def test_resume_after_audio_cache_dir_changes(tmp_path):
