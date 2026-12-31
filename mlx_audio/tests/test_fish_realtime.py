@@ -120,7 +120,14 @@ def test_continuous_mel_and_causal_cache():
 
     def stream(parts):
         cache = encoder.make_cache()
-        streamed = mx.concatenate([encoder(part, cache) for part in parts], axis=1)
+        outputs = [encoder(part, cache) for part in parts[:-1]]
+        # Both layouts evict on the final block. Its first token needs the
+        # 15 most recent keys and values in its 16-token attention window.
+        retained = [x[..., -15:, :] for x in cache[0].state]
+        outputs.append(encoder(parts[-1], cache))
+        for expected, actual in zip(retained, cache[0].state, strict=True):
+            np.testing.assert_array_equal(actual[..., :15, :], expected)
+        streamed = mx.concatenate(outputs, axis=1)
         assert streamed.shape == (1, 39, 64)
         assert cache[0].offset == 39 and cache[0].size() == 16
         return streamed
