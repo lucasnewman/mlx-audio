@@ -21,6 +21,14 @@ def test_phonon_category_routing(model_type, repo, category):
     )
 
 
+def test_whisper_config_takes_precedence_over_tinyasr_name_hint():
+    from mlx_audio.stt.utils import MODEL_REMAPPING
+
+    parts = utils.get_model_name_parts("mlx-community/whisper-tiny-asr-fp16")
+    _, model_type = utils.get_model_class("whisper", parts, "stt", MODEL_REMAPPING)
+    assert model_type == "whisper"
+
+
 @pytest.mark.parametrize(
     "category,model_type,canonical",
     [
