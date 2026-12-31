@@ -9,6 +9,7 @@ from pathlib import Path
 def check_ui_files(files: set[str], artifact: Path) -> None:
     required = {
         "mlx_audio/ui/package.json",
+        "mlx_audio/ui/.eslintrc.json",
         "mlx_audio/ui/next.config.mjs",
         "mlx_audio/ui/tailwind.config.ts",
         "mlx_audio/ui/tsconfig.json",

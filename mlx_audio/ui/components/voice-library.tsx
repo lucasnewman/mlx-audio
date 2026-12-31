@@ -3,7 +3,7 @@
 import type React from "react"
 
 import { useState, useEffect } from "react"
-import { Bookmark, ChevronDown, Play } from "lucide-react"
+import { Bookmark, Play } from "lucide-react"
 
 type Voice = {
   id: string
@@ -130,21 +130,14 @@ interface VoiceLibraryProps {
 export function VoiceLibrary({
   onClose,
   onSelectVoice,
-  hideFreeTrial = false,
   initialSelectedVoice,
 }: VoiceLibraryProps) {
-  const [activeTab, setActiveTab] = useState<"library" | "my-voices">("library")
   const [selectedVoice, setSelectedVoice] = useState(
     initialSelectedVoice
       ? voices.find((v) => v.name === initialSelectedVoice)?.id || "trustworthy-man"
       : "trustworthy-man",
   )
-  const [language, setLanguage] = useState("")
-  const [accent, setAccent] = useState("")
-  const [gender, setGender] = useState("")
-  const [age, setAge] = useState("")
   const [bookmarkedVoices, setBookmarkedVoices] = useState<string[]>([])
-  const [isCloneModalOpen, setIsCloneModalOpen] = useState(false)
 
   useEffect(() => {
     if (initialSelectedVoice) {
@@ -216,10 +209,6 @@ export function VoiceLibrary({
     console.log(`Voice selected: ${voiceName}`)
   }
 
-  const handleCreateVoice = () => {
-    setIsCloneModalOpen(true)
-  }
-
   return (
     <div
       className="flex flex-col h-full"
@@ -230,8 +219,7 @@ export function VoiceLibrary({
 
       <div className="overflow-y-auto">
         <div className="space-y-2">
-          {activeTab === "library" ? (
-            voices.map((voice) => (
+          {voices.map((voice) => (
               <div
                 key={voice.id}
                 className="flex items-center justify-between border border-gray-200 dark:border-gray-700 rounded-md p-2 hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer"
@@ -283,18 +271,7 @@ export function VoiceLibrary({
                   </button>
                 </div>
               </div>
-            ))
-          ) : (
-            <div className="py-8 text-center text-sm text-gray-500 dark:text-gray-400">
-              <p>You haven't created any custom voices yet.</p>
-              <button
-                className="mt-4 rounded-md bg-sky-500 dark:bg-sky-600 px-4 py-2 text-sm text-white hover:bg-sky-600 dark:hover:bg-sky-700"
-                onClick={handleCreateVoice}
-              >
-                Create Your First Voice
-              </button>
-            </div>
-          )}
+          ))}
         </div>
       </div>
 

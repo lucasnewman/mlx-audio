@@ -5,7 +5,6 @@ import type React from "react"
 import { useState, useRef, useEffect } from "react"
 import { ChevronDown, Download, ThumbsUp, ThumbsDown, Play, Pause, RefreshCw } from "lucide-react"
 import { LayoutWrapper } from "@/components/layout-wrapper"
-import { VoiceSelection } from "@/components/voice-selection"
 
 // Custom range input component with colored progress
 function RangeInput({
@@ -236,10 +235,6 @@ export default function SpeechSynthesis() {
 
   const formatTime = (seconds: number) => {
     return `00:${seconds.toString().padStart(2, "0")}`
-  }
-
-  const handleVoiceChange = (voice: string) => {
-    setSelectedVoice(voice)
   }
 
   return (

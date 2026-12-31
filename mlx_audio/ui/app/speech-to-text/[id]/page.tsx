@@ -3,7 +3,7 @@
 import type React from "react"
 
 import { useState, useRef, useEffect } from "react"
-import { useParams, useRouter } from "next/navigation"
+import { useParams } from "next/navigation"
 import { LayoutWrapper } from "@/components/layout-wrapper"
 import { ArrowLeft, Download, MoreVertical, Play, Pause, SkipBack, SkipForward, ExternalLink } from "lucide-react"
 import Link from "next/link"
@@ -23,7 +23,6 @@ interface TranscriptSegment {
 
 export default function TranscriptViewerPage() {
   const params = useParams()
-  const router = useRouter()
   const fileId = params.id as string
   const [activeTab, setActiveTab] = useState<"view" | "edit">("view")
   const [isPlaying, setIsPlaying] = useState(false)

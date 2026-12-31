@@ -11,10 +11,10 @@ interface LayoutWrapperProps {
   activePage?: "home" | "text-to-speech" | "speech-to-speech" | "voices" | "speech-to-text" | "audio-separation"
 }
 
-export function LayoutWrapper({ children, activeTab = "audio", activePage = "home" }: LayoutWrapperProps) {
+export function LayoutWrapper({ children, activePage = "home" }: LayoutWrapperProps) {
   return (
     <div className="flex h-screen flex-col bg-white dark:bg-gray-900 dark:text-white transition-colors">
-      <Navbar activeTab={activeTab} />
+      <Navbar />
 
       <div className="flex flex-1 overflow-hidden">
         <Sidebar activePage={activePage} />
