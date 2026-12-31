@@ -196,12 +196,14 @@ class Model(nn.Module):
         """
         ratio = self.config.vae_config.downsampling_ratio
         chunk_frames = max(1, int(chunk_seconds * sr / ratio))
-        overlap_frames = max(0, int(overlap_seconds * sr / ratio))
-        hop_frames = max(1, chunk_frames - overlap_frames)
-        overlap_samples = overlap_frames * ratio
         # Context frames fed to the VAE decoder on each side so its
         # convolutions have proper context, then trimmed from the output.
-        context_frames = overlap_frames
+        context_frames = max(0, int(overlap_seconds * sr / ratio))
+        # Crossfade overlap must be at most half a chunk so each non-final
+        # chunk still advances by at least one overlap without duplicating frames.
+        overlap_frames = min(context_frames, chunk_frames // 2)
+        hop_frames = chunk_frames - overlap_frames
+        overlap_samples = overlap_frames * ratio
 
         total_frames = pred_latent.shape[1]
         prev_tail = None
