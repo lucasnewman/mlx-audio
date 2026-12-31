@@ -169,6 +169,13 @@ _UNIT_RE = re.compile(
     rf"(?<!\w)(?P<number>{_NUMBER_PATTERN})\s*(?P<unit>{_UNIT_PATTERN})\b",
     re.IGNORECASE,
 )
+# After a space, "in" is the preposition when another word follows ("1 in 5", "2 in
+# stock"), except before a word that fits a size ("6 in wide", "2 in of snow").
+_PREPOSITION_IN_RE = re.compile(
+    r"[ \t]+(?!(?:above|and|apart|below|by|deep|diameter|from|high|long|of|or|per|"
+    r"screens?|tall|thick|to|wide|x)\b)\w",
+    re.IGNORECASE,
+)
 _FRACTION_RE = re.compile(r"(?<!\w)(?P<numerator>\d+)/(?P<denominator>\d+)(?!\w)")
 _ORDINAL_RE = re.compile(
     r"(?<!\w)(?P<number>-?\d{1,3}(?:,\d{3})+|-?\d+)(?:st|nd|rd|th)\b"
@@ -387,6 +394,15 @@ def _replace_percent(match: re.Match[str]) -> str:
 def _replace_unit(match: re.Match[str]) -> str:
     number = match.group("number")
     unit = match.group("unit").lower()
+    # Uppercase "G" is not the gram symbol ("5G network").
+    if match.group("unit") == "G":
+        return match.group(0)
+    if (
+        unit == "in"
+        and match.string[match.start("unit") - 1].isspace()
+        and _PREPOSITION_IN_RE.match(match.string, match.end())
+    ):
+        return match.group(0)
     singular, plural = _UNITS[unit]
     unit_words = singular if _numeric_is_one(number) else plural
     return f"{_number_to_words(number)} {unit_words}"
