@@ -519,6 +519,37 @@ class TestLibraTTS(unittest.TestCase):
             with self.subTest(lang=lang, text=text):
                 self.assertEqual(normalize_v2(text, lang), expected)
 
+    def test_portuguese_numbers_agree_and_join_like_written_words(self):
+        for text, expected in (
+            ("1.002 pessoas", "mil e duas pessoas"),
+            ("1.001 noites", "mil e uma noites"),
+            ("21.000 pessoas", "vinte e uma mil pessoas"),
+            ("2.300 casas", "duas mil e trezentas casas"),
+            ("1.500 mulheres", "mil e quinhentas mulheres"),
+            ("1.002 euros", "mil e dois euros"),
+            ("21.000 euros", "vinte e um mil euros"),
+            ("1.002 corações", "mil e dois corações"),
+            ("21.000 calções", "vinte e um mil calções"),
+            ("2.300 CALÇÕES.", "dois mil e trezentos CALÇÕES."),
+            ("1.002 decorações", "mil e duas decorações"),
+            # "e" follows a million only before a remainder below 100 or a round hundred
+            (
+                "1.234.567 euros",
+                "um milhão duzentos e trinta e quatro mil "
+                "quinhentos e sessenta e sete euros",
+            ),
+            ("1.200.000 euros", "um milhão e duzentos mil euros"),
+            ("2.000.001 euros", "dois milhões e um euros"),
+            # "milhão" is masculine, whatever is counted
+            ("1.000.002 pessoas", "um milhão e duas pessoas"),
+            (
+                "202.002.202 pessoas",
+                "duzentos e dois milhões duas mil duzentas e duas pessoas",
+            ),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(normalize_v2(text, "pt"), expected)
+
     def test_yuan_and_yen_rules_only_expand_whole_amounts(self):
         for lang, unit in (("zh", "元"), ("ja", "円")):
             with self.subTest(lang=lang):
