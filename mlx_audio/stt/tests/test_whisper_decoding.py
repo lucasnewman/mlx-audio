@@ -58,6 +58,39 @@ def _load_whisper_decoding(monkeypatch):
     return module
 
 
+@pytest.mark.parametrize(
+    "n_ctx, prefix, prompt, sample_len, expected",
+    [
+        (8, [10, 11], None, None, (1, 2, 3, 10, 11)),
+        (8, [10, 11], None, 5, (1, 2, 3, 10, 11)),
+        (8, [10, 11, 12, 13, 14, 15], None, None, (1, 2, 3, 11, 12, 13, 14, 15)),
+        (8, "10 11 12", [5, 6, 7, 8], None, (4, 6, 7, 8, 1, 2, 3, 12)),
+        (6, [10, 11], [5, 6], None, (4, 5, 6, 1, 2, 3)),
+        (8, [10, 11, 12], None, 2, (1, 2, 3, 11, 12)),
+    ],
+)
+def test_prefix_fits_after_prompt_and_start_tokens(
+    monkeypatch, n_ctx, prefix, prompt, sample_len, expected
+):
+    decoding = _load_whisper_decoding(monkeypatch)
+    model = _FakeModel()
+    model.dims.n_text_ctx = n_ctx
+    model.tokenizer.sot_prev = 4
+    model.tokenizer.encode = lambda text: [int(token) for token in text.split()]
+    options = decoding.DecodingOptions(
+        language="en",
+        prefix=prefix,
+        prompt=prompt,
+        sample_len=sample_len,
+        suppress_blank=False,
+        suppress_tokens=(),
+        without_timestamps=True,
+    )
+
+    task = decoding.DecodingTask(model, options)
+    assert task.initial_tokens == expected
+
+
 def test_best_of_expands_tokens_and_audio_features(monkeypatch):
     decoding = _load_whisper_decoding(monkeypatch)
 
