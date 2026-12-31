@@ -36,6 +36,11 @@ Input arrays can be NumPy or MLX arrays; pass `sample_rate` when they are not
 in 35-second windows. Segment and word times are in seconds relative to the
 original recording. `max_tokens` limits each chunk's generated tokens.
 
+If word alignment stops before the transcript ends, the model retries each
+decoded chunk independently. It uses the retry only if every chunk aligns
+without errors or overlapping word times. Otherwise, `unaligned_words` and
+`alignment_error` describe the incomplete alignment.
+
 This port uses greedy, sequential decoding. Automatic language selection does
 not return a detected language label. Batched decoding, beam search, and a
 standalone forced-alignment API are not implemented.
