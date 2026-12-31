@@ -278,6 +278,15 @@ def save_as_json(segments, output_path: str):
             # Add speaker_id if available
             if "speaker_id" in s:
                 seg["speaker_id"] = s["speaker_id"]
+            if "token_logprobs" in s:
+                for key in (
+                    "token_ids",
+                    "token_logprobs",
+                    "avg_logprob",
+                    "min_logprob",
+                ):
+                    if key in s:
+                        seg[key] = s[key]
             result["segments"].append(seg)
 
     for key in ("unaligned_words", "alignment_error"):

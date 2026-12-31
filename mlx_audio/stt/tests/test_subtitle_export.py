@@ -239,6 +239,20 @@ def test_subtitles_use_one_timing_level_per_segment(
     )
 
 
+def test_json_preserves_requested_token_scores(tmp_path):
+    scores = {
+        "token_ids": [4, 7],
+        "token_logprobs": [-0.5, -1.5],
+        "avg_logprob": -1.0,
+        "min_logprob": -1.5,
+    }
+    output = STTOutput(text="Hi", segments=[{"text": "Hi", **scores}])
+    path = tmp_path / "transcript"
+    save_as_json(output, str(path))
+    saved = json.loads(path.with_suffix(".json").read_text())
+    assert saved["segments"] == output.segments
+
+
 def test_json_preserves_alignment_diagnostics(tmp_path):
     output = STTOutput(
         text="hello",
