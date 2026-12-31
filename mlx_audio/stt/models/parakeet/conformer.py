@@ -231,16 +231,12 @@ class DwStridingSubsampling(nn.Module):
             p = math.ceil(math.log(x.size / x_ceil, 2))
             cf: int = 2**p
 
-        new_batch_size = b // cf
-        if new_batch_size == 0:
-            return x, False
-
-        return (
-            mx.concat(
-                [self.conv_forward(chunk) for chunk in mx.split(x, new_batch_size, 0)]
-            ),
-            True,
-        )
+        # Bound the rows per convolution and allow a smaller final slice.
+        chunk_size = max(1, b // cf)
+        chunks = [
+            self.conv_forward(x[i : i + chunk_size]) for i in range(0, b, chunk_size)
+        ]
+        return mx.concat(chunks), True
 
     def masked_forward(
         self, x: mx.array, lengths: mx.array
