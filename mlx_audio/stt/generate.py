@@ -3,6 +3,7 @@ import contextlib
 import html
 import inspect
 import json
+import math
 import os
 import sys
 import time
@@ -138,30 +139,33 @@ def format_vtt_timestamp(seconds: float) -> str:
     return format_timestamp(seconds).replace(",", ".")
 
 
+def _has_display_interval(cue):
+    start, end = cue.get("start"), cue.get("end")
+    if start is None or end is None or start < 0:
+        return False
+    start_ms, end_ms = start * 1000, end * 1000
+    return (
+        math.isfinite(start_ms)
+        and math.isfinite(end_ms)
+        and round(start_ms) < round(end_ms)
+    )
+
+
 def _get_cues(segments):
     """Extract subtitle cues, rejecting text without timestamps."""
     sentences = getattr(segments, "sentences", None)
     if sentences:
-        return [{"start": s.start, "end": s.end, "text": s.text} for s in sentences]
+        entries = ({"start": s.start, "end": s.end, "text": s.text} for s in sentences)
+    else:
+        entries = getattr(segments, "segments", None) or ()
 
     cues = []
-    for s in getattr(segments, "segments", None) or ():
+    for s in entries:
         # A stream can end with a timed final marker after the last word.
         if not s["text"].strip():
             continue
-        if s.get("start") is None or s.get("end") is None:
-            raise ValueError(
-                "Subtitle export requires timestamps for every nonempty segment. "
-                "Use TXT or JSON for untimed transcripts."
-            )
         words = s.get("words")
-        # A word that collapses to zero duration in SRT/VTT may never display.
-        if words and all(
-            w.get("start") is not None
-            and w.get("end") is not None
-            and round(w["start"] * 1000) < round(w["end"] * 1000)
-            for w in words
-        ):
+        if words and all(_has_display_interval(w) for w in words):
             # Some alignments omit words. Only replace the segment when the
             # words cover its text, allowing for spaces between tokens.
             word_text = "".join(w["word"] for w in words)
@@ -171,6 +175,11 @@ def _get_cues(segments):
                     for w in words
                 )
                 continue
+        if not _has_display_interval(s):
+            raise ValueError(
+                "Subtitle export requires timestamps with a positive duration "
+                "at millisecond precision. Use TXT or JSON for untimed transcripts."
+            )
         cues.append({"start": s["start"], "end": s["end"], "text": s["text"]})
     if not cues and segments.text.strip():
         raise ValueError(
