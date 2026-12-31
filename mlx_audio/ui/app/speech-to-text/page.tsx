@@ -6,6 +6,7 @@ import { useState, useRef, useEffect } from "react"
 import { LayoutWrapper } from "@/components/layout-wrapper"
 import { FileText, Upload, MoreVertical, X, ChevronDown, Mic } from "lucide-react"
 import Link from "next/link"
+import { readTranscription } from "./api"
 
 interface TranscriptionFile {
   id: string
@@ -85,47 +86,12 @@ export default function SpeechToTextPage() {
         body: formData,
       })
 
-      // Server returns NDJSON (newline-delimited JSON) stream
-      const reader = res.body?.getReader()
-      const decoder = new TextDecoder()
-      let accumulatedText = ""
-      const segments: Array<{ text: string; start?: number; end?: number }> = []
-
-      if (reader) {
-        let buffer = ""
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          buffer += decoder.decode(value, { stream: true })
-          const lines = buffer.split("\n")
-          buffer = lines.pop() || ""
-          for (const line of lines) {
-            if (!line.trim()) continue
-            try {
-              const chunk = JSON.parse(line)
-              if (chunk.accumulated) {
-                accumulatedText = chunk.accumulated
-              } else if (chunk.text) {
-                accumulatedText += chunk.text
-              }
-              if (chunk.start != null || chunk.end != null) {
-                segments.push({ text: chunk.text, start: chunk.start, end: chunk.end })
-              }
-            } catch { /* skip malformed lines */ }
-          }
-        }
-      }
-
-      const data: Record<string, unknown> = {
-        fileName,
-        text: accumulatedText,
-        audioDataUrl,
-        ...(segments.length > 0 ? { segments } : {}),
-      }
+      const transcript = await readTranscription(res)
+      const data = { fileName, audioDataUrl, ...transcript }
       localStorage.setItem(`mlx-audio-transcription-${id}`, JSON.stringify(data))
       setFiles((prev) =>
         prev.map((f) =>
-          f.id === id ? { ...f, status: "completed", result: accumulatedText } : f
+          f.id === id ? { ...f, status: "completed", result: transcript.text } : f
         )
       )
     } catch {
