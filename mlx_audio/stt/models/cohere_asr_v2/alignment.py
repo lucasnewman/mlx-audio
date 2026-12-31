@@ -699,8 +699,16 @@ class ReferenceAligner(WordAligner):
             if not np.any(logits[:, np.unique(ids)] > logits[:, self.blank, None]):
                 return None
             row, missing, error = self.align_across(None, language, [chunk])
-            if missing or error or (timed and row[0][1] < timed[-1][2]):
+            if missing or error:
                 return None
+            next_start = row[0][1]
+            if timed and next_start < timed[-1][2]:
+                # Adding a frame duration to the chunk offset can round
+                # slightly past the next sample-derived start time.
+                word, start, end = timed[-1]
+                if end - next_start > 1e-6:
+                    return None
+                timed[-1] = (word, start, next_start)
             timed.extend(row)
         return timed
 

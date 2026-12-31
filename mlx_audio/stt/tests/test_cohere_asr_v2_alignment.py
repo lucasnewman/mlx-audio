@@ -318,6 +318,26 @@ def test_weak_label_does_not_hide_later_decoded_chunks(mode):
         assert end == pytest.approx(chunk["offset"] + 0.16)
 
 
+def test_decoded_retry_preserves_touching_words_at_chunk_cut():
+    # Two identical labels need a separating blank, so the two single-frame
+    # chunks only align independently. The first end rounds just past 1.68.
+    chunks = [
+        dict(
+            text="hello",
+            ctc=_ctc_chunk([HELLO]),
+            boundary=np.zeros((8, 2), dtype=np.float32),
+            length=8,
+            offset=offset,
+        )
+        for offset in (1.6, 1.68)
+    ]
+    timed, missed, error = ReferenceAligner(FakeTok()).align_across(None, "en", chunks)
+
+    assert not missed and error is None
+    assert [word for word, _, _ in timed] == ["hello", "hello"]
+    assert timed[0][2] == timed[1][1] == 1.68
+
+
 def test_zero_label_words_do_not_shift_the_rest():
     # punctuation-only words have no CTC labels: they are neither timed nor
     # unaligned, and must not shift the words after them
