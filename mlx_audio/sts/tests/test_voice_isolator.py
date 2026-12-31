@@ -242,13 +242,18 @@ def test_stream_equals_the_whole_clip_at_its_position(cpu, overrides, lookahead,
     np.testing.assert_allclose(streamed[:-128], whole[:-128], atol=2e-5)
 
 
-@pytest.mark.parametrize("window", [0, 40])
-def test_stream_output_does_not_depend_on_the_pushes(cpu, window):
+@pytest.mark.parametrize("window,cache", [(0, None), (40, None), (40, 8)])
+def test_stream_output_does_not_depend_on_the_pushes(cpu, window, cache):
     model = tiny(5, **CAUSAL)
     audio = clip(4800)
     outputs = [
         run(
-            model.stream(lookahead_frames=2, window_frames=window, crossfade_frames=10),
+            model.stream(
+                lookahead_frames=2,
+                window_frames=window,
+                crossfade_frames=10,
+                cache_frames=cache,
+            ),
             audio,
             sizes,
         )

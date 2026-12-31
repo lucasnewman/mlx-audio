@@ -48,15 +48,17 @@ class _AttentionCache:
         return self.cos[start:stop], self.sin[start:stop]
 
     def mask(self, frames: int, first: int, slots: int) -> mx.array:
-        """Which of a buffer's ``slots`` each of the ``frames`` new frames,
-        written from slot ``first``, sees: itself and what precedes it, back
-        over ``self.frames`` slots before the block and within the trained
-        window. Slots never written, or already out of reach, are masked."""
+        """Each query sees itself and up to ``self.frames`` earlier keys.
+
+        The trained window includes the query itself. Both limits apply to
+        each frame independently of how the input was split into blocks.
+        """
         positions = np.arange(slots)[None, :]
         queries = (first + np.arange(frames))[:, None]
-        mask = (positions <= queries) & (positions >= first - min(first, self.frames))
+        lag = queries - positions
+        mask = (lag >= 0) & (lag <= self.frames)
         if self.window:
-            mask &= positions > queries - self.window
+            mask &= lag < self.window
         return mx.array(mask)
 
 
