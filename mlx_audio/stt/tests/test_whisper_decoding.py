@@ -63,10 +63,12 @@ def _load_whisper_decoding(monkeypatch):
     [
         (8, [10, 11], None, None, (1, 2, 3, 10, 11)),
         (8, [10, 11], None, 5, (1, 2, 3, 10, 11)),
-        (8, [10, 11, 12, 13, 14, 15], None, None, (1, 2, 3, 11, 12, 13, 14, 15)),
-        (8, "10 11 12", [5, 6, 7, 8], None, (4, 6, 7, 8, 1, 2, 3, 12)),
+        (8, [10, 11, 12, 13, 14, 15], None, None, (1, 2, 3, 14, 15)),
+        (12, "10 11 12", [5, 6], None, (4, 5, 6, 1, 2, 3, 12)),
+        (8, "10 11 12", [5, 6, 7, 8], None, (4, 6, 7, 8, 1, 2, 3)),
         (6, [10, 11], [5, 6], None, (4, 5, 6, 1, 2, 3)),
         (8, [10, 11, 12], None, 2, (1, 2, 3, 11, 12)),
+        (12, [10, 11, 12], [5, 6, 7, 8], 4, (4, 5, 6, 7, 8, 1, 2, 3, 12)),
     ],
 )
 def test_prefix_fits_after_prompt_and_start_tokens(
@@ -89,6 +91,36 @@ def test_prefix_fits_after_prompt_and_start_tokens(
 
     task = decoding.DecodingTask(model, options)
     assert task.initial_tokens == expected
+
+
+@pytest.mark.parametrize("sample_len", [None, 8])
+def test_long_prefix_leaves_room_for_timestamp_and_text(monkeypatch, sample_len):
+    decoding = _load_whisper_decoding(monkeypatch)
+
+    class Model(_FakeModel):
+        def decoder(self, tokens, audio_features, kv_cache=None):
+            # Timestamp rules force 100 on the first step, then text wins.
+            logits = mx.full((*tokens.shape, self.dims.n_vocab), -mx.inf)
+            logits[..., 100] = 0.0
+            logits[..., 7] = 1.0
+            return logits, True, None
+
+    model = Model()
+    model.tokenizer.sot_prev = 4
+    model.tokenizer.timestamp_begin = 100
+    model.tokenizer.no_timestamps = None
+    result = decoding.decode(
+        model,
+        mx.zeros((3, 4)),
+        language="en",
+        prompt=[5],
+        prefix=[10, 11, 12, 13],
+        sample_len=sample_len,
+        suppress_blank=False,
+        suppress_tokens=(),
+    )
+
+    assert result.tokens == [100, 7, 7, 7]
 
 
 def test_best_of_expands_tokens_and_audio_features(monkeypatch):

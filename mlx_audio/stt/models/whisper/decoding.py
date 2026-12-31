@@ -597,9 +597,10 @@ class DecodingTask:
                 if isinstance(prefix, str)
                 else prefix
             )
-            # Keep the prompt and control tokens intact. A zero slice limit
-            # would otherwise keep the entire prefix (tokens[-0:]).
-            available = self.n_ctx - len(tokens)
+            # Reserve up to the default half-window for generation. The initial
+            # pass predicts the first token, which can be a mandatory timestamp.
+            reserved = max(0, min(self.sample_len, self.n_ctx // 2) - 1)
+            available = self.n_ctx - len(tokens) - reserved
             prefix_limit = self.n_ctx // 2 - self.sample_len
             if prefix_limit > 0:
                 available = min(available, prefix_limit)
