@@ -131,13 +131,11 @@ def test_supported_layout_rejects_incompatible_flow_and_codec(flow_type, width, 
 def synthetic_pipeline(stop, limit):
     """Use split keys as packets so an incorrect lookahead is observable."""
     pipeline = object.__new__(Pipeline)
-    pipeline._local = threading.local()
+    pipeline._decode_stream = mx.new_thread_local_stream(mx.gpu)
     pipeline._speaker = None
-    pipeline._prompt_layers = None
     pipeline.flow = SimpleNamespace(layers=range(6))
     pipeline.width = 256
     pipeline.count = 28
-    pipeline.worker = ThreadPoolExecutor(max_workers=1)
 
     class Conditioner:
         def prepare(self, text):
@@ -163,11 +161,9 @@ def synthetic_pipeline(stop, limit):
     return pipeline
 
 
-def synthetic_stream(stop, limit, pipeline=None, *, local=False):
+def synthetic_stream(stop, limit, pipeline=None):
     if pipeline is None:
         pipeline = synthetic_pipeline(stop, limit)
-    if local:
-        pipeline._local.stream = mx.new_stream(mx.gpu)
     lm = SimpleNamespace(
         conditioner=lambda x: x.tokens, _conditioning_embedding=mx.zeros(256)
     )
@@ -179,11 +175,10 @@ def synthetic_stream(stop, limit, pipeline=None, *, local=False):
 
 
 @pytest.mark.parametrize("stop", [0, 1, 2, 28, 29, 30, 57, 58, 70, 100])
-@pytest.mark.parametrize("local", [False, True])
-def test_packet_keys_and_rng_respect_stop_and_limit(stop, local):
+def test_packet_keys_and_rng_respect_stop_and_limit(stop):
     mx.random.seed(123)
     key, _ = mx.random.split(mx.random.key(123))  # prefill
-    packets = list(synthetic_stream(stop, 70, local=local))
+    packets = list(synthetic_stream(stop, 70))
     assert len(packets) == min(stop, 70)
     for packet in packets:
         key, expected = mx.random.split(key)
@@ -193,10 +188,9 @@ def test_packet_keys_and_rng_respect_stop_and_limit(stop, local):
     np.testing.assert_array_equal(mx.random.state[0], key)
 
 
-@pytest.mark.parametrize("local", [False, True])
-def test_close_consumes_only_delivered_packets(local):
+def test_close_consumes_only_delivered_packets():
     mx.random.seed(77)
-    stream = synthetic_stream(83, 100, local=local)
+    stream = synthetic_stream(83, 100)
     for _ in range(7):
         next(stream)
     stream.close()
@@ -206,11 +200,10 @@ def test_close_consumes_only_delivered_packets(local):
     np.testing.assert_array_equal(mx.random.state[0], key)
 
 
-@pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("consumed", [1, 7, 29])
-def test_reseed_invalidates_lookahead_at_group_boundary(local, consumed):
+def test_reseed_invalidates_lookahead_at_group_boundary(consumed):
     mx.random.seed(42)
-    stream = synthetic_stream(60, 70, local=local)
+    stream = synthetic_stream(60, 70)
     for _ in range(consumed):
         next(stream)
     mx.random.seed(11)
@@ -542,18 +535,13 @@ def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
         # Run a real dispatch on the compiler thread, without public RNG draws.
         mx.eval(kernels.normalize(mx.ones((1, 128)), mx.ones(256)))
 
-    def prime(*, local=False):
-        if local:
-            assert calls == ["compile", "prime"]
-            return
+    def prime():
         assert kernels._warmup.get() is None
         calls.append("prime")
         if failure == "prime":
             raise RuntimeError("Graph preparation failed")
 
-    pipeline = SimpleNamespace(
-        count=28, warmup=warmup, prime=prime, worker=ThreadPoolExecutor(max_workers=1)
-    )
+    pipeline = SimpleNamespace(count=28, warmup=warmup, prime=prime)
 
     def prepare(model, count):
         if failure == "setup":
@@ -562,6 +550,7 @@ def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
 
     if failure == "keys":
         monkeypatch.setattr(kernels, "compatible_keys", lambda count: count == 1)
+    monkeypatch.setattr(phonon, "_WARMUP_BUDGET", 10)
     monkeypatch.setattr(phonon, "prepare", prepare)
     mx.random.seed(123)
     key = mx.random.state[0]
@@ -578,7 +567,7 @@ def test_warmup_preserves_rng_and_falls_back_on_failure(monkeypatch, failure):
 
 
 @pytest.mark.parametrize("eager", [False, True])
-def test_decode_primes_first_packet_and_defers_groups(monkeypatch, eager):
+def test_decode_primes_on_loader_and_runs_on_calling_thread(monkeypatch, eager):
     from mlx_audio.tts.models.pocket_tts import phonon
 
     pipeline = synthetic_pipeline(30, 70)
@@ -596,107 +585,55 @@ def test_decode_primes_first_packet_and_defers_groups(monkeypatch, eager):
 
     pipeline.first = observe(pipeline.first, 1)
     pipeline.block = observe(pipeline.block, 28)
-    with pipeline.worker, ThreadPoolExecutor(1) as audio:
+    with ThreadPoolExecutor(1) as audio:
+        loader = threading.get_ident()
+        caller = audio.submit(threading.get_ident).result()
         monkeypatch.setattr(phonon, "_WARMUP_BUDGET", 10)
         before = mx.random.state[0]
         job = phonon.Warmup(None, 28, eager=eager)
         assert job.wait(timeout=10) is pipeline
         assert mx.random.state[0] is before
-        worker = calls[0][1]
-        loader = threading.get_ident()
-        # The decoder must never be blocked on speculative compilation at exit.
-        assert len(compilers) == 1 and compilers[0] not in (loader, worker)
-        assert worker not in (loader, audio.submit(threading.get_ident).result())
-        assert calls == ([(1, worker), (1, loader)] if eager else [(1, worker)])
+        assert len(compilers) == 1 and compilers[0] not in (loader, caller)
+        assert calls == ([(1, loader)] if eager else [])
         calls.clear()
         assert len(list(synthetic_stream(30, 70, pipeline))) == 30
         result = audio.submit(lambda: list(synthetic_stream(30, 70, pipeline)))
         assert len(result.result(timeout=10)) == 30
         assert [n for n, _ in calls] == [1, 28, 28] * 2
-        assert [tid for _, tid in calls] == [loader if eager else worker] * 3 + [
-            worker
-        ] * 3
-
-
-def test_local_prime_failure_keeps_worker_available(monkeypatch):
-    from mlx_audio.tts.models.pocket_tts import phonon
-
-    pipeline = synthetic_pipeline(30, 70)
-    pipeline.warmup = lambda: None
-    monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
-    monkeypatch.setattr(phonon, "_WARMUP_BUDGET", 10)
-    prime = pipeline.prime
-
-    def fail_local(*, local=False):
-        if local:
-            raise RuntimeError("Unavailable local stream")
-        prime()
-
-    pipeline.prime = fail_local
-    with pipeline.worker:
-        job = phonon.Warmup(None, 28)
-        assert job.pipeline is pipeline
-        assert not hasattr(pipeline._local, "stream")
-        assert len(list(synthetic_stream(30, 70, pipeline))) == 30
+        assert [tid for _, tid in calls] == [loader] * 3 + [caller] * 3
 
 
 @pytest.mark.parametrize("offset", [0, 125])
-def test_compiled_prompt_only_reads_live_tokens_and_current_speaker(offset):
-    from mlx_audio.tts.models.pocket_tts.phonon import _compile_prompt, _prefill
+@pytest.mark.parametrize("length", [1, 7, 9, 31, 32, 33, 34, 64, 65, 256])
+def test_prompt_cache_matches_growing_cache(length, offset):
+    from mlx_audio.tts.models.pocket_tts.phonon import _prefill
+    from mlx_audio.tts.models.pocket_tts.rope import apply_rope
     from mlx_audio.tts.models.pocket_tts.transformer import StreamingTransformer
 
     transformer = StreamingTransformer(256, 4, 6, 480)
-    layers = transformer.layers
-    flow = [
-        SimpleNamespace(
-            norms=[
-                mx.concatenate([ln.weight, ln.bias])
-                for ln in (layer.norm1, layer.norm2)
-            ]
-        )
-        for layer in layers
-    ]
-    angles = kernels.prompt_angles(512)
-    mx.eval(transformer.parameters(), angles)
-    run = _compile_prompt(layers, angles, flow)
-    for n in (9, 31, 32, 33, 34, 64, 34):
-        x = mx.random.normal((1, n, 256))
-        prefix = (
-            tuple(
-                tuple(mx.random.normal((1, 4, offset, 64)) for _ in range(2))
-                for _ in layers
-            )
-            if offset
-            else ()
-        )
-        expected = _prefill(
-            SimpleNamespace(transformer=transformer), x, 512, prefix, angles=angles
-        )
-        actual = run(x, prefix)
-        assert len(actual) == len(expected)
-        for a, b in zip(actual, expected):
-            np.testing.assert_array_equal(a[:, : offset + n], b[:, : offset + n])
-
-
-@pytest.mark.parametrize("length", [1, 7, 34, 65, 256])
-def test_prompt_cache_matches_growing_cache(length):
-    from mlx_audio.tts.models.pocket_tts.phonon import _prefill
-    from mlx_audio.tts.models.pocket_tts.transformer import StreamingTransformer
-
-    transformer = StreamingTransformer(256, 4, 2, 480)
     x = mx.random.normal((1, length, 256), key=mx.random.key(42))
     caches = transformer.make_cache()
+    prefix = ()
+    if offset:
+        speaker = mx.random.normal((1, offset, 256), key=mx.random.key(43))
+        transformer(speaker, caches)
+        prefix = tuple(cache.state for cache in caches)
+    packed = _prefill(SimpleNamespace(transformer=transformer), x, 512, prefix)
+    # A single token normally selects the decoder's fast RoPE, which rounds
+    # differently at nonzero positions. Compare against prompt RoPE throughout.
+    if length == 1 and offset:
+        for layer in transformer.layers:
+            layer.self_attn.rope = apply_rope
     transformer(x, caches)
-    packed = _prefill(SimpleNamespace(transformer=transformer), x, 512)
+    live = offset + length
+    assert len(packed) == len(caches)
     for layer, cache in zip(packed, caches):
         assert layer.shape == (1, 512, 512)
-        for actual, expected in zip(
-            mx.split(layer[0, :length], 2, axis=-1), cache.state
-        ):
+        for actual, expected in zip(mx.split(layer[0, :live], 2, axis=-1), cache.state):
             np.testing.assert_array_equal(
-                actual.reshape(length, 4, 64), expected[0].transpose(1, 0, 2)
+                actual.reshape(live, 4, 64), expected[0].transpose(1, 0, 2)
             )
-        np.testing.assert_array_equal(layer[0, length:], 0)
+        np.testing.assert_array_equal(layer[0, live:], 0)
 
 
 @pytest.mark.parametrize("width", [256, 384])
@@ -805,16 +742,15 @@ def test_reload_abandons_warmup_before_priming(monkeypatch):
     pipeline.warmup = hold
     pipeline.prime = lambda: pytest.fail("A discarded checkpoint should not be primed")
     monkeypatch.setattr(phonon, "prepare", lambda model, count: pipeline)
-    with pipeline.worker:
-        job = phonon.Warmup(None, 28)
-        try:
-            assert entered.wait(timeout=10)
-            job.cancel()
-        finally:
-            release.set()
-        assert job.wait(timeout=10) is None
-        assert not job.pending
-        assert job.pipeline is None
+    job = phonon.Warmup(None, 28)
+    try:
+        assert entered.wait(timeout=10)
+        job.cancel()
+    finally:
+        release.set()
+    assert job.wait(timeout=10) is None
+    assert not job.pending
+    assert job.pipeline is None
 
 
 def test_shutdown_stops_warmup_between_shaders(monkeypatch):
@@ -839,15 +775,14 @@ def test_shutdown_stops_warmup_between_shaders(monkeypatch):
     monkeypatch.setattr(mx, "async_eval", lambda outputs: submitted.append(outputs))
     pipeline.warmup = warmup
     pipeline.prime = lambda: pytest.fail("No priming during shutdown")
-    with pipeline.worker:
-        job = phonon.Warmup(None, 28)
-        assert job.wait(timeout=10) is None
-        assert not job.pending
-        assert len(submitted) == 1
-        assert job.pipeline is None
+    job = phonon.Warmup(None, 28)
+    assert job.wait(timeout=10) is None
+    assert not job.pending
+    assert len(submitted) == 1
+    assert job.pipeline is None
 
 
-def test_decode_worker_errors_reach_caller():
+def test_lookahead_errors_reach_caller():
     pipeline = synthetic_pipeline(70, 70)
     block = pipeline.block
     calls = 0
@@ -860,12 +795,10 @@ def test_decode_worker_errors_reach_caller():
         return block(*args)
 
     pipeline.block = fail_lookahead
-    with pipeline.worker:
-        stream = synthetic_stream(70, 70, pipeline)
-        for _ in range(29):
-            next(stream)
-        with pytest.raises(RuntimeError, match="lookahead failed"):
-            next(stream)
+    stream = synthetic_stream(70, 70, pipeline)
+    next(stream)
+    with pytest.raises(RuntimeError, match="lookahead failed"):
+        next(stream)
 
 
 @pytest.mark.parametrize("count,initial", [(1, True), (1, False), (28, False)])

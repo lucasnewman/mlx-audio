@@ -1,4 +1,5 @@
 import math
+from copy import copy
 from dataclasses import replace
 
 import mlx.core as mx
@@ -48,6 +49,18 @@ class DummyQuantizer(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         return self.output_proj(x)
+
+
+def _new_stream(layer):
+    """Copy the streaming wrappers, sharing their stateless convolution weights."""
+    if isinstance(layer, list):
+        return [_new_stream(child) for child in layer]
+    if not isinstance(layer, nn.Module) or not hasattr(layer, "step"):
+        return layer
+    stream = copy(layer)
+    for name, child in layer.items():
+        stream[name] = _new_stream(child)
+    return stream
 
 
 class MimiAdapter(nn.Module):
@@ -104,12 +117,26 @@ class MimiAdapter(nn.Module):
         self.encoder_cache = (
             self.encoder_transformer.make_cache() if encoder is not None else []
         )
-        # Upsampled frames contain multiple rows. RotatingKVCache keeps
-        # context - 1 past rows plus the entire new block in temporal order.
-        context = decoder_transformer.transformer.cfg.context
-        self.decoder_cache = self.decoder_transformer.make_cache()
-        if context and encoder_frame_rate > frame_rate:
-            self.decoder_cache = [RotatingKVCache(context) for _ in self.decoder_cache]
+        self.decoder_cache = self._make_decoder_cache()
+
+    def _make_decoder_cache(self):
+        # Keep context - 1 past rows plus the entire upsampled block in order.
+        transformer = self.decoder_transformer.transformer
+        context = transformer.cfg.context
+        if context and self.upsample is not None:
+            return [RotatingKVCache(context) for _ in transformer.layers]
+        return self.decoder_transformer.make_cache()
+
+    def decoder_stream(self):
+        """Share model weights but keep attention and convolution history local."""
+        stream = copy(self)
+        stream.decoder_cache = self._make_decoder_cache()
+        stream.decoder = _new_stream(self.decoder)
+        stream.decoder.reset_state()
+        if self.upsample is not None:
+            stream.upsample = _new_stream(self.upsample)
+            stream.upsample.reset_state()
+        return stream
 
     @property
     def frame_size(self) -> int:

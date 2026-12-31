@@ -306,28 +306,32 @@ class Codec:
 
     def decode(self, latents, ctl, state, *, initial=False):
         x = k.upsample(latents, self.taps)
-        update = []
-        for i, layer in enumerate(self.layers):
-            x, kv = layer.batch(x, ctl, cache=state[i], initial=initial)
-            update.append(kv)
+        # Keep the flat MLX trace inputs, with one attention cache per layer
+        # and two convolution histories per upsampling stage.
+        attention = state[: len(self.layers)]
+        prev, initial_history, *stages = state[len(self.layers) :]
+        updated = []
+        for layer, cache in zip(self.layers, attention, strict=True):
+            x, kv = layer.batch(x, ctl, cache=cache, initial=initial)
+            updated.append(kv)
 
         # The first convolution consumes the transformer output. Subsequent
         # convolutions write the next layer's history directly into the
         # leading rows, avoiding a concatenation of each full activation.
-        prev = state[len(update)]
-        update.append(x[..., -prev.shape[-2] :, :])
+        updated.append(x[..., -prev.shape[-2] :, :])
 
-        def conv(x, layer, *, save_context=True, **kw):
+        def conv(x, layer, history=None, **kw):
             w, b = layer
-            history = state[len(update)] if save_context else None
             outputs = k.matrix(x, w, bias=b, act=2, history=history, **kw)
             if history is not None:
-                update.append(outputs[0][..., -history.shape[-2] :, :])
+                updated.append(outputs[0][..., -history.shape[-2] :, :])
             return outputs
 
-        x = conv(mx.concatenate([prev, x], axis=-2), self.initial)[0]
-        for up, first, last in self.stages:
-            x, residual = conv(x, up, keep=True)
-            x = conv(x, first, save_context=False)[0]
-            x = conv(x, last, skip=residual)[0]
-        return k.waveform(x, self.final), update
+        x = conv(mx.concatenate([prev, x], axis=-2), self.initial, initial_history)[0]
+        for (up, first, last), up_history, residual_history in zip(
+            self.stages, stages[::2], stages[1::2], strict=True
+        ):
+            x, residual = conv(x, up, up_history, keep=True)
+            x = conv(x, first)[0]
+            x = conv(x, last, residual_history, skip=residual)[0]
+        return k.waveform(x, self.final), updated
