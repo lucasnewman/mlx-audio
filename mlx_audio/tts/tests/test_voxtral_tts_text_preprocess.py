@@ -34,6 +34,18 @@ from mlx_audio.tts.models.voxtral_tts.text_preprocess import (
             "They raised one thousand two hundred fifty point seven-five million "
             "dollars, mostly in bonds.",
         ),
+        ("Revenue hit $3.5M", "Revenue hit three point five million dollars."),
+        (
+            "Fees fell to $20k, then rose.",
+            "Fees fell to twenty thousand dollars, then rose.",
+        ),
+        ("It has €1.2bn in debt.", "It has one point two billion euros in debt."),
+        ("The market is worth $2T.", "The market is worth two trillion dollars."),
+        ("A $50K salary", "A fifty thousand dollar salary."),
+        (
+            "The budget was $1M and admission was $2.50.",
+            "The budget was one million dollars and admission was two fifty.",
+        ),
         ("They signed a $5 million deal.", "They signed a five million dollar deal."),
         ("A €1 billion telescope", "A one billion euro telescope."),
         ("Their £2 million investment", "Their two million pound investment."),
