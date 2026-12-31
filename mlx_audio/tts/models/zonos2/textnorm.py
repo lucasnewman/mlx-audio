@@ -173,8 +173,12 @@ _UNIT_RE = re.compile(
 # stock"), except before a word that fits a size ("6 in wide", "2 in of snow").
 _PREPOSITION_IN_RE = re.compile(
     r"[ \t]+(?!(?:above|and|apart|below|by|deep|diameter|from|high|long|of|or|per|"
-    r"screens?|tall|thick|to|wide|x)\b)\w",
+    r"screens?|tall|thick|to|wide|x|in[ \t]+(?:depth|diameter|height|length|width))\b)\w",
     re.IGNORECASE,
+)
+# The last "in" in "4 in by 6 in photos" or "5 ft 10 in" is still a unit.
+_INCH_PREFIX_RE = re.compile(
+    r"\d[ \t]*(?:ft|in[ \t]*(?:[x×]|by))[ \t]*(?=\d)", re.IGNORECASE
 )
 _FRACTION_RE = re.compile(r"(?<!\w)(?P<numerator>\d+)/(?P<denominator>\d+)(?!\w)")
 _ORDINAL_RE = re.compile(
@@ -391,7 +395,7 @@ def _replace_percent(match: re.Match[str]) -> str:
     return f"{_number_to_words(match.group('number'))} percent"
 
 
-def _replace_unit(match: re.Match[str]) -> str:
+def _replace_unit(match: re.Match[str], inch_starts: set[int]) -> str:
     number = match.group("number")
     unit = match.group("unit").lower()
     # Uppercase "G" is not the gram symbol ("5G network").
@@ -401,8 +405,10 @@ def _replace_unit(match: re.Match[str]) -> str:
         unit == "in"
         and match.string[match.start("unit") - 1].isspace()
         and _PREPOSITION_IN_RE.match(match.string, match.end())
+        and match.start() not in inch_starts
     ):
-        return match.group(0)
+        # Keep "IN" out of the later acronym expansion.
+        return f"{number} in"
     singular, plural = _UNITS[unit]
     unit_words = singular if _numeric_is_one(number) else plural
     return f"{_number_to_words(number)} {unit_words}"
@@ -446,7 +452,8 @@ def normalize_english_text(text: str) -> str:
     text = _PHONE_RE.sub(_replace_phone, text)
     text = _MONEY_RE.sub(_replace_money, text)
     text = _PERCENT_RE.sub(_replace_percent, text)
-    text = _UNIT_RE.sub(_replace_unit, text)
+    inch_starts = {m.end() for m in _INCH_PREFIX_RE.finditer(text)}
+    text = _UNIT_RE.sub(lambda m: _replace_unit(m, inch_starts), text)
     text = _FRACTION_RE.sub(_replace_fraction, text)
     text = _ORDINAL_RE.sub(_replace_ordinal, text)
     text = _DECIMAL_RE.sub(lambda m: _number_to_words(m.group("number")), text)
