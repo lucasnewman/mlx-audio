@@ -76,8 +76,9 @@ def _pack_batch(
 
         cond_mask_row = inp["audio_mask"]
         if pad_len > 0:
+            # Padding uses the audio mask ID, which can exceed the text vocabulary.
             cond_mask_row = mx.concatenate(
-                [cond_mask_row, mx.zeros((1, pad_len), dtype=mx.bool_)], axis=1
+                [cond_mask_row, mx.ones((1, pad_len), dtype=mx.bool_)], axis=1
             )
         cond_mask_rows.append(cond_mask_row)
 
