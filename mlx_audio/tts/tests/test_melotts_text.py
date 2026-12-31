@@ -49,6 +49,9 @@ class TestMeloTTSCurrencyNormalization(unittest.TestCase):
     def test_percent_sign_is_spoken(self):
         cases = [
             ("Save 50% today.", "save fifty percent today."),
+            ("50%OFF", "fifty percent off"),
+            ("100%cotton", "one hundred percent cotton"),
+            ("50%50%", "fifty percent fifty percent"),
             ("It rose 3.05%.", "it rose three point zero five percent."),
             ("a 5 % share", "a five percent share"),
             ("-2% to 1,200%", "minus two percent to one thousand two hundred percent"),

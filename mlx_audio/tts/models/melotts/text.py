@@ -284,6 +284,11 @@ def _remove_commas(m):
     return m.group(0).replace(",", "")
 
 
+def _expand_percent(m):
+    next_char = m.string[m.end() : m.end() + 1]
+    return " percent " if next_char.isalnum() else " percent"
+
+
 def _expand_decimal(m):
     num = m.group(0)
     parts = num.split(".")
@@ -400,7 +405,7 @@ def text_normalize(text: str) -> str:
     text = re.sub(_comma_number_re, _remove_commas, text)
     text = re.sub(_currency_re, _expand_currency, text)
     text = re.sub(_minus_sign_re, "minus ", text)
-    text = re.sub(_percent_re, " percent", text)
+    text = re.sub(_percent_re, _expand_percent, text)
     text = re.sub(_decimal_number_re, _expand_decimal, text)
     text = re.sub(_ordinal_re, _expand_ordinal, text)
     text = re.sub(_number_re, _expand_number, text)
