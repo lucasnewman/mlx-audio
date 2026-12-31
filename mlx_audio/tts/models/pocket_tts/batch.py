@@ -2,21 +2,13 @@
 
 import math
 import time
-from typing import NamedTuple
 
 import mlx.core as mx
 
 from mlx_audio.tts.models.base import BatchGenerationResult
 
 from .conditioners import TokenizedText
-from .pocket_tts import _AudioChunkBuffer, _format_duration, _SamplingParams
-
-
-class _Request(NamedTuple):
-    text: str
-    voice: str | None
-    ref_audio: str | mx.array | None
-    sampling: _SamplingParams
+from .pocket_tts import _AudioChunkBuffer, _format_duration, _Request
 
 
 def _prefill(pipeline, rows, capacity):
@@ -114,7 +106,7 @@ def _packets(model, pipeline, rows, sampling):
 
 
 def _prepare_batch(model, requests, tail, verbose, kwargs):
-    # A single row and per-request sampling overrides use generate().
+    # A single row and per-request sampling overrides use the serial path.
     if (
         len(requests) == 1
         or not model._can_accelerate()
@@ -123,22 +115,33 @@ def _prepare_batch(model, requests, tail, verbose, kwargs):
         or kwargs.get("eos_threshold") is not None
     ):
         return None
-    pipeline = model._ensure_phonon_warmup().wait()
-    if pipeline is None:
-        return None
     sentences = [list(model._sentences(req.text, tail)) for req in requests]
     if any(not s.supported for parts in sentences for s in parts):
         return None
-    speakers = [
-        model._prepare_speaker(
-            model._resolve_audio_prompt(req.voice, req.ref_audio, verbose),
-            pipeline,
-            batched=True,
-        )
-        for req in requests
-    ]
-    if any(not speaker.supported for speaker in speakers):
+
+    # Keep loaded prompts for serial fallback. Don't wait for compilation,
+    # prefill a speaker or advance the RNG until all rows fit.
+    job = model._phonon_warmup
+    pipeline = job.pipeline if job is not None else None
+    defaults = {}
+    for req in requests:
+        prompt = model._resolve_audio_prompt(req.voice, req.ref_audio, verbose)
+        req.source = model._load_speaker(prompt, pipeline, defaults=defaults)
+        if not req.source.supported:
+            return None
+
+    if pipeline is None:
+        pipeline = model._ensure_phonon_warmup().wait()
+    if pipeline is None:
         return None
+    speakers = []
+    for req in requests:
+        speaker = model._prepare_speaker(req.source, pipeline)
+        # A true batch skips the prefill draw for the checkpoint default.
+        if speaker.prefix and speaker.default_key is None:
+            mx.random.normal((1, model.flow_lm.ldim))
+        speakers.append(speaker)
+        req.source = None
     return pipeline, sentences, speakers
 
 
@@ -207,16 +210,8 @@ def generate(
     batch = _prepare_batch(model, requests, frames_after_eos, verbose, kwargs)
     if batch is None:
         for i, req in enumerate(requests):
-            for part in model.generate(
-                req.text,
-                voice=req.voice,
-                ref_audio=req.ref_audio,
-                temperature=req.sampling.temperature,
-                stream=stream,
-                streaming_interval=streaming_interval,
-                frames_after_eos=frames_after_eos,
-                verbose=verbose,
-                **kwargs,
+            for part in model._generate_request(
+                req, stream, streaming_interval, frames_after_eos, verbose
             ):
                 yield BatchGenerationResult(
                     audio=part.audio,
@@ -240,7 +235,10 @@ def generate(
     ]
     for j in range(max(map(len, sentences))):
         indices = [i for i, parts in enumerate(sentences) if j < len(parts)]
-        rows = [(sentences[i][j], *speakers[i]) for i in indices]
+        rows = [
+            (sentences[i][j], speakers[i].embedding, speakers[i].prefix)
+            for i in indices
+        ]
         # A later sentence can have fewer active rows in a different layout.
         active_sampling = [requests[i].sampling for i in indices]
         for offset, pcm, stops in _packets(model, pipeline, rows, active_sampling):

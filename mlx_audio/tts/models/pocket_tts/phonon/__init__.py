@@ -3,9 +3,8 @@
 import itertools
 import logging
 import threading
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError
 from functools import partial
-from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -22,8 +21,6 @@ _YIELD_TIMEOUT = 0.15
 # Share a warmed trace across short and medium sentences. A prompt and
 # its generation allowance can exceed 256 positions even for 16 words.
 _MIN_CAPACITY = 512
-_SHORT_PROMPT_SIZE = 32
-_PROMPT_SIZE = 64
 _TILE_FRAMES = 4
 
 
@@ -98,10 +95,11 @@ class Warmup:
         try:
             if model is not None and model.flow_lm.voice_name is None:
                 pipeline.prime_speaker(model)
-            pipeline.prime(local=True)
+            pipeline.prime()
         except Exception:
+            self._pipeline = None
             logging.getLogger(__name__).warning(
-                "Phonon will use the prepared worker", exc_info=True
+                "Phonon priming failed, using grouped MLX", exc_info=True
             )
 
     @property
@@ -158,10 +156,7 @@ class Warmup:
                 pipeline.warmup()
             finally:
                 kernels._warmup.reset(token)
-            # MLX traces belong to the thread that will decode. Keep the
-            # shader dispatch hook outside mx.compile.
             self._yield_to_request()
-            pipeline.worker.submit(pipeline.prime).result()
             self._pipeline = pipeline
         except CancelledError:
             return
@@ -181,7 +176,7 @@ def _residual(x, layer, value):
 
 def _prefill(lm, prompt, capacity, prefix=(), *, angles=None):
     """Run the prompt transformer up to the last KV projection."""
-    n = prompt.shape[1]
+    size, n, width = prompt.shape
     offset = prefix[0][0].shape[2] if prefix else 0
     length = offset + n
     if angles is None:
@@ -189,26 +184,13 @@ def _prefill(lm, prompt, capacity, prefix=(), *, angles=None):
     if length > min(capacity, angles.shape[0]):
         raise ValueError("Phonon prompt exceeds the prepared capacity")
     layers = lm.transformer.layers
-    mid = min(2, len(layers))
-    x, caches = _prompt_stage(layers, 0, mid, angles, capacity, prompt, prefix)
-    if mid < len(layers):
-        mx.async_eval(x, caches)
-        _, tail = _prompt_stage(layers, mid, len(layers), angles, capacity, x, prefix)
-        caches.extend(tail)
-    return caches
-
-
-def _prompt_stage(layers, start, end, angles, capacity, x, prefix, *, norms=None):
-    size, n, width = x.shape
-    length = n + (prefix[0][0].shape[2] if prefix else 0)
     mask = "causal" if n > 1 else None
     empty = mx.zeros((size, width // 64, 0, 64))
     caches = []
-    for i in range(start, end):
-        layer = layers[i]
+    x = prompt
+    for i, layer in enumerate(layers):
         attn = layer.self_attn
-        norm1, norm2 = norms[i] if norms is not None else (layer.norm1, layer.norm2)
-        qkv = attn.in_proj(norm1(x))
+        qkv = attn.in_proj(layer.norm1(x))
         query, kv = kernels.pack_prompt(
             qkv, angles, prefix[i] if prefix else (empty, empty), capacity
         )
@@ -223,48 +205,11 @@ def _prompt_stage(layers, start, end, angles, capacity, x, prefix, *, norms=None
             query.swapaxes(1, 2), keys, values, scale=attn.scale, mask=mask
         )
         x = _residual(x, attn.out_proj, out.swapaxes(1, 2).reshape(x.shape))
-        x = _residual(x, layer.linear2, layer.activation(layer.linear1(norm2(x))))
-    return x, caches
-
-
-def _compile_prompt(layers, angles, flow_layers):
-    """Reuse two-layer traces within each prompt length range."""
-    # All activations here are FP32. Reuse the flow decoder's FP32 norm
-    # parameters and keep the original model and its projections untouched.
-    params = [[mx.split(pair, 2) for pair in layer.norms] for layer in flow_layers]
-    mx.eval(params)
-
-    def norm(pair, eps):
-        return lambda x: mx.fast.layer_norm(x, *pair, eps)
-
-    norms = [
-        (norm(first, layer.norm1.eps), norm(second, layer.norm2.eps))
-        for layer, (first, second) in zip(layers, params)
-    ]
-    stages = [
-        _compile_for_weights(
-            partial(_prompt_stage, layers, i, i + 2, angles, _MIN_CAPACITY, norms=norms)
-        )
-        for i in range(0, len(layers), 2)
-    ]
-
-    def run(x, prefix):
-        # Causal attention cannot see right padding. The flow decoder gets
-        # the true length and overwrites the first padded slot on step zero.
-        # Crossing 32 rows can change FP32 rounding for live tokens in MLX.
-        n = x.shape[1]
-        size = _SHORT_PROMPT_SIZE if n <= _SHORT_PROMPT_SIZE else _PROMPT_SIZE
-        if n < size:
-            x = mx.pad(x, [(0, 0), (0, size - n), (0, 0)])
-        caches = []
-        for stage in stages:
-            x, kv = stage(x, prefix)
-            caches.extend(kv)
-            if stage is not stages[-1]:
-                mx.async_eval(x, kv)
-        return caches
-
-    return run
+        x = _residual(x, layer.linear2, layer.activation(layer.linear1(layer.norm2(x))))
+        if i == 1:
+            # Start the first two layers while building the rest of the prompt.
+            mx.async_eval(x, caches)
+    return caches
 
 
 _graph_ids = itertools.count()
@@ -279,7 +224,7 @@ def _compile_for_weights(fn):
 
     def run(*args):
         # MLX owns a compile cache per thread. Keep the matching Python
-        # wrapper there too, so it can release its trace at worker teardown.
+        # wrapper there too, so it can release its trace when the caller exits.
         if not hasattr(local, "compiled"):
             local.compiled = mx.compile(lambda _graph_id, *xs: fn(*xs))
         return local.compiled(graph_id, *args)
@@ -413,11 +358,6 @@ class Pipeline:
         self.angles = kernels.prompt_angles(_MAX_PREFIX_FRAMES + _MAX_PROMPT_TOKENS)
         mx.eval(self.angles)
         self.prefill = partial(_prefill, lm, angles=self.angles)
-        self._prompt_layers = None
-        if not any(
-            isinstance(w, Packed) for layer in self.flow.layers for w in layer.weights
-        ):
-            self._prompt_layers = lm.transformer.layers
         self.voices = None
         if lm.voice_name is not None:
             self.voices = tuple(
@@ -426,18 +366,10 @@ class Pipeline:
             )
             mx.eval(self.voices)
         self._speaker = None
-        self._default_voice = (
-            Path(model.config.model_path) / "default-voice.safetensors"
-            if lm.voice_name is None and model.config.model_path
-            else None
-        )
         self.first = _compile_block(self.flow, self.codec, 1, initial=True)
         self.block = _compile_block(self.flow, self.codec, count)
         self.batch_block = _compile_group(self.flow, self.codec, batched=True)
-        # A local stream is valid only on the thread that primed it. Other
-        # callers share the worker's already prepared MLX traces.
-        self._local = threading.local()
-        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phonon")
+        self._decode_stream = mx.new_thread_local_stream(mx.gpu)
 
     def warmup(self):
         # One frame visits every projection. Use only private state and no
@@ -462,10 +394,10 @@ class Pipeline:
         mx.eval(self.codec.decode(pair, ctl, self.empty))
         mx.eval(self.codec.decode(pair, ctl, self.empty, initial=True))
 
-    def prime(self, *, local=False):
+    def prime(self):
         """Prime first audio on this thread without running scratch decoder groups."""
-        # The full group can trace after the first packet, on the thread
-        # that actually uses it. Keep both warmup calls off the public RNG.
+        # Trace the full group only after the first packet. Use a private
+        # key here so priming leaves the public RNG untouched.
         args = (
             mx.zeros((self.width,)),
             mx.array([0, 1, 1, 0, 4], mx.float32),
@@ -477,95 +409,28 @@ class Pipeline:
             mx.array(1.0),
         )
         mx.eval(args)
-        if not local:
-            mx.eval(self.first(*args))
-            return
-
         # Prime tokenization and embedding lookup as well as the transformer
         # near the normal 50-token chunk size. No user text or voice is used.
         tokens = self.conditioner.prepare(" test" * 48)
         prompt = self.conditioner(tokens).astype(mx.float32)
-        prefix = self._speaker[1] if self._speaker is not None else ()
+        prefix = self._speaker.prefix if self._speaker is not None else ()
         offset = prefix[0][0].shape[2] if prefix else 0
         length = offset + prompt.shape[1]
-        fast_prompt = None
-        if (
-            self._prompt_layers is not None
-            and 8 < prompt.shape[1] <= _PROMPT_SIZE
-            and offset + _PROMPT_SIZE <= _MIN_CAPACITY
-        ):
-            fast_prompt = _compile_prompt(
-                self._prompt_layers, self.angles, self.flow.layers
-            )
-            if prompt.shape[1] > _SHORT_PROMPT_SIZE:
-                mx.async_eval(fast_prompt(prompt[:, :_SHORT_PROMPT_SIZE], prefix))
-            cache = fast_prompt(prompt, prefix)
-        else:
-            cache = self.prefill(prompt, max(_MIN_CAPACITY, length), prefix)
+        cache = self.prefill(prompt, max(_MIN_CAPACITY, length), prefix)
         mx.eval(cache, self.first(*args))
-        stream = mx.new_stream(mx.gpu)
-        self._local.prompt = fast_prompt
-        self._local.offset = offset
-        self._local.stream = stream
-
-    def default_prefix(self, model, path):
-        # Only the checkpoint's own sidecar may be retained by the pipeline.
-        if path != self._default_voice:
-            return None
-        stat = path.stat()
-        key = (
-            stat.st_dev,
-            stat.st_ino,
-            stat.st_size,
-            stat.st_mtime_ns,
-            stat.st_ctime_ns,
-        )
-        cached = self._speaker
-        if cached is not None and cached[0] == key:
-            return cached[1]
-
-        prompt = model._load_audio_prompt(path)
-        if not 0 < prompt.shape[1] <= _MAX_PREFIX_FRAMES:
-            return None
-        caches = model.flow_lm.make_cache()
-        model.flow_lm.transformer(prompt.astype(mx.float32), caches)
-        prefix = tuple(c.state for c in caches)
-        # Materialize before publishing to a caller on another stream.
-        mx.eval(prefix)
-        self._speaker = (key, prefix)
-        return prefix
 
     def prime_speaker(self, model):
         # A missing or malformed optional sidecar must not break other voices.
-        if self._default_voice is not None and self._default_voice.is_file():
+        path = model._default_voice
+        if path is not None and path.is_file():
             try:
-                self.default_prefix(model, self._default_voice)
+                source = model._load_speaker(path, self)
+                if source.supported:
+                    model._prepare_speaker(source, self)
             except Exception:
                 logging.getLogger(__name__).debug(
                     "Unable to prepare the default voice", exc_info=True
                 )
-
-    def _decode(self, *args):
-        batch = self.block(*args)
-        # Only materialized arrays may leave the decoder thread.
-        mx.eval(batch)
-        return batch
-
-    def _submit(self, stream, *args):
-        """Return a callable that waits for this group, including on close."""
-        if stream is None:
-            return self.worker.submit(self._decode, *args).result
-
-        with mx.stream(stream):
-            batch = self.block(*args)
-            mx.async_eval(batch)
-
-        def finish():
-            with mx.stream(stream):
-                mx.eval(batch)
-            return batch
-
-        return finish
 
     def _start(self, model, voice, prepared, limit, tail, sampling, key, prefix):
         lm = model.flow_lm
@@ -577,18 +442,7 @@ class Pipeline:
         required = limit + max(n, self.count - 1)
         capacity = _capacity(required)
         ctl = mx.array([0, n, limit, tail, sampling.eos_threshold], mx.float32)
-        fast_prompt = getattr(self._local, "prompt", None)
-        # Short prompts use a different attention implementation. Keep them,
-        # larger caches and other speaker lengths on the exact-shape path.
-        if (
-            fast_prompt is not None
-            and 8 < prompt.shape[1] <= _PROMPT_SIZE
-            and capacity == _MIN_CAPACITY
-            and n - prompt.shape[1] == self._local.offset
-        ):
-            cache = fast_prompt(prompt, prefix)
-        else:
-            cache = self.prefill(prompt, capacity, prefix)
+        cache = self.prefill(prompt, capacity, prefix)
         # Prefill preserves the request axis. This decoder consumes one row.
         cache = [layer.squeeze(0) for layer in cache]
         # Start GPU prefill while the caller builds the first decoder graph.
@@ -610,42 +464,37 @@ class Pipeline:
     def generate(self, model, voice, prepared, limit, tail, sampling, prefix=()):
         # Keep public RNG draws on the caller, including the text prefill draw.
         mx.random.normal((1, 32))
-        rng = mx.random.state
-        stream = getattr(self._local, "stream", None)
-        inputs = (model, voice, prepared, limit, tail, sampling, rng[0], prefix)
-        if stream is None:
-            # Resolve caller-owned lazy values before handing them off.
-            mx.eval(prefix if voice is None else voice, prepared.tokens, rng[0])
-            batch, cond, std = self.worker.submit(self._start, *inputs).result()
-        else:
-            batch, cond, std = self._start(*inputs)
+        batch, cond, std = self._start(
+            model, voice, prepared, limit, tail, sampling, mx.random.state[0], prefix
+        )
         start = 0
-        pending = None
-        try:
-            while start < limit:
-                frames, ctl, raw, prev, cache, state, key = batch
-                stop = int(ctl.tolist()[2])
-                end = start + len(frames)
-                # Deliver the first packet without waiting for another batch.
-                # Subsequently overlap at most one group with packet delivery.
-                args = (cond, ctl, raw, prev, cache, state)
-                if start and end < stop:
-                    pending = self._submit(stream, *args, key, std)
+        while start < limit:
+            frames, ctl, raw, prev, cache, state, key = batch
+            stop = int(ctl.tolist()[2])
+            end = start + len(frames)
+            args = (cond, ctl, raw, prev, cache, state)
+            # Deliver the first packet immediately. Later groups can overlap
+            # playback without handing MLX arrays to a different thread.
+            pending = None
+            if start and end < stop:
+                with mx.stream(self._decode_stream):
+                    pending = self.block(*args, key, std)
+                    mx.async_eval(pending)
+            try:
                 replacement = yield from _emit_frames(frames, start, stop, limit)
-                if end >= stop:
-                    return
-                job, pending = pending, None
-                if replacement is not None:
-                    key = replacement
-                    if job is not None:
-                        # Drain stale lookahead, surfacing any decoder error.
-                        job()
-                        job = None
-                if job is None:
-                    job = self._submit(stream, *args, key, std)
-                batch = job()
-                start = end
-        finally:
-            # Iterator.close() must also drain any in-flight work.
-            if pending is not None:
-                pending()
+            finally:
+                # Also drain on close or when the consumer changes the RNG.
+                if pending is not None:
+                    with mx.stream(self._decode_stream):
+                        mx.eval(pending)
+            if end >= stop:
+                return
+            if replacement is not None:
+                key = replacement
+                pending = None
+            if pending is None:
+                with mx.stream(self._decode_stream):
+                    pending = self.block(*args, key, std)
+                    mx.eval(pending)
+            batch = pending
+            start = end
