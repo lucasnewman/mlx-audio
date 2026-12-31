@@ -258,6 +258,8 @@ _time_re = re.compile(
 # A minus sign before a number: at the start, or after a space, an opening bracket
 # or a quote. A hyphen after a digit or a letter ("5-10", "covid-19") is not a sign.
 _minus_sign_re = re.compile(r"(?<![^\s(\[{\"'])-(?=\d)")
+# G2P has no phones for "%", so a percent sign left in the text is not spoken.
+_percent_re = re.compile(r"(?<=\d)\s*%")
 
 _ordinal_words = {
     "one": "first",
@@ -398,6 +400,7 @@ def text_normalize(text: str) -> str:
     text = re.sub(_comma_number_re, _remove_commas, text)
     text = re.sub(_currency_re, _expand_currency, text)
     text = re.sub(_minus_sign_re, "minus ", text)
+    text = re.sub(_percent_re, " percent", text)
     text = re.sub(_decimal_number_re, _expand_decimal, text)
     text = re.sub(_ordinal_re, _expand_ordinal, text)
     text = re.sub(_number_re, _expand_number, text)

@@ -46,6 +46,19 @@ class TestMeloTTSCurrencyNormalization(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(text_normalize(text), expected)
 
+    def test_percent_sign_is_spoken(self):
+        cases = [
+            ("Save 50% today.", "save fifty percent today."),
+            ("It rose 3.05%.", "it rose three point zero five percent."),
+            ("a 5 % share", "a five percent share"),
+            ("-2% to 1,200%", "minus two percent to one thousand two hundred percent"),
+            ("20%-30%", "twenty percent-thirty percent"),
+        ]
+
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(text_normalize(text), expected)
+
     def test_plain_amounts_are_unchanged(self):
         cases = [
             ("$5", "five dollars"),
