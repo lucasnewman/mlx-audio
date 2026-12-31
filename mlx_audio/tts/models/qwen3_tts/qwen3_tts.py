@@ -1190,6 +1190,24 @@ class Model(nn.Module):
 
         return Qwen3TTSBatchSession(self, options)
 
+    def _empty_stream_chunk(self) -> GenerationResult:
+        """Close a stream when splitting left no text for the decoder."""
+        return GenerationResult(
+            audio=mx.zeros((0,), dtype=mx.float32),
+            samples=0,
+            sample_rate=self.sample_rate,
+            segment_idx=0,
+            token_count=0,
+            audio_duration=format_duration(0.0),
+            real_time_factor=0.0,
+            prompt={"tokens": 0, "tokens-per-sec": 0.0},
+            audio_samples={"samples": 0, "samples-per-sec": 0.0},
+            processing_time_seconds=0.0,
+            peak_memory_usage=mx.get_peak_memory() / 1e9,
+            is_streaming_chunk=True,
+            is_final_chunk=True,
+        )
+
     def generate(
         self,
         text: str,
@@ -1266,6 +1284,8 @@ class Model(nn.Module):
             segments = [text]
 
         def generate_segments(generate, **options):
+            if stream and not segments:
+                yield self._empty_stream_chunk()
             for index, segment in enumerate(segments):
                 for result in generate(text=segment, **options):
                     result.segment_idx = index
@@ -1365,6 +1385,9 @@ class Model(nn.Module):
                     else ""
                 )
             )
+
+        if stream and not segments:
+            yield self._empty_stream_chunk()
 
         total_samples = 0
         total_tokens = 0

@@ -1716,6 +1716,32 @@ class TestQwen3TTSStreamFinalChunk(unittest.TestCase):
                         [(i, 3) for i in range(len(expected))],
                     )
 
+    def test_empty_split_stream_yields_only_a_final_marker(self):
+        for model_type, kwargs in (
+            ("custom_voice", {"voice": "Vivian"}),
+            ("voice_design", {"instruct": "Warm voice"}),
+            ("base", {"ref_audio": mx.zeros(2400), "ref_text": "Reference"}),
+            ("base", {}),
+        ):
+            model, decoder = self._model(1)
+            model.config.tts_model_type = model_type
+            model.config.tts_model_size = "1b7"
+            model.supported_speakers = ["Vivian"]
+            model.speech_tokenizer.has_encoder = True
+            for text, separator in ((" \n\t", "\n"), ("||", "|")):
+                with self.subTest(
+                    model_type=model_type, options=list(kwargs), text=text
+                ):
+                    options = dict(text=text, split_pattern=separator, **kwargs)
+                    results = list(model.generate(stream=True, **options))
+                    self.assertEqual(len(results), 1)
+                    self._assert_stream(results, 0)
+                    self.assertEqual(results[0].audio.size, 0)
+                    self.assertEqual(results[0].sample_rate, model.sample_rate)
+                    self.assertEqual(results[0].segment_idx, 0)
+                    self.assertEqual(list(model.generate(**options)), [])
+                    self.assertEqual(decoder.events, [])
+
     def test_custom_voice_stream_only_finishes_after_last_line(self):
         for count in (7, 10):
             with self.subTest(count=count):
