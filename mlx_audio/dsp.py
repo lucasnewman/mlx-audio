@@ -639,8 +639,14 @@ def mel_filters(
     if precise:
         # float64 isn't supported on the GPU stream — compute on CPU then cast.
         with mx.stream(mx.cpu):
-            return _build(mx.float64).astype(mx.float32)
-    return _build(mx.float32)
+            filters = _build(mx.float64).astype(mx.float32)
+    else:
+        filters = _build(mx.float32)
+
+    # The cache is shared across threads, but the stream that built the filters
+    # belongs to this thread. Finish the graph before publishing the array.
+    mx.eval(filters)
+    return filters
 
 
 class ISTFTCache:
