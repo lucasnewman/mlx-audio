@@ -3,6 +3,7 @@
 import hashlib
 import json
 from dataclasses import asdict
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -349,11 +350,13 @@ def test_generate_stops_on_delayed_eos_without_decoding_specials(
         sequence = np.array([[1, 2, 3]] * 4 + [[8, 2, 3]] + [[1, 2, 3]] * 3, np.int32)
     with (
         patch.object(Model, "__call__", side_effect=forward),
+        patch("mlx_audio.tts.models.zonos3.model.time") as clock,
         patch(
             "mlx_audio.tts.models.zonos3.model.sample_row",
             side_effect=[mx.array(row) for row in sequence],
         ),
     ):
+        clock.perf_counter.side_effect = count(step=0.25)
         results = list(
             model.generate(
                 "hello",
@@ -367,6 +370,10 @@ def test_generate_stops_on_delayed_eos_without_decoding_specials(
         )
     audio = np.concatenate([np.array(r.audio) for r in results])
     assert len(audio) == (4 + silence_frames) * 4
+    # Only the first result includes the prefill interval.
+    assert results[0].processing_time_seconds == 0.5
+    assert all(r.processing_time_seconds == 0.25 for r in results[1:])
+    assert all(r.prompt["time"] == 0.25 for r in results)
     assert results[-1].is_final_chunk
     assert all(r.is_streaming_chunk == stream for r in results)
 

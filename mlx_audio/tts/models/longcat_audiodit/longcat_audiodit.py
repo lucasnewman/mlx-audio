@@ -206,7 +206,6 @@ class Model(nn.Module):
         total_frames = pred_latent.shape[1]
         prev_tail = None
         chunk_idx = 0
-        cumulative_samples = 0
 
         start = 0
         while start < total_frames:
@@ -254,9 +253,8 @@ class Model(nn.Module):
 
             mx.eval(output)
             num_samples = output.shape[0]
-            cumulative_samples += num_samples
             processing_time = time_module.time() - start_time
-            audio_dur = cumulative_samples / sr
+            audio_dur = num_samples / sr
 
             yield GenerationResult(
                 audio=output,
@@ -280,6 +278,7 @@ class Model(nn.Module):
             if is_last:
                 break
 
+            start_time = time_module.time()
             chunk_idx += 1
             start += hop_frames
 

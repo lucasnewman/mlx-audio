@@ -205,16 +205,24 @@ def test_streaming_matches_offline_and_resets_on_cancellation():
         offline = list(model.generate("Hello.", max_tokens=10, temperature=0))
         assert offline[0].prompt["tokens-per-sec"] > 0
         model._steps = 0
-        chunks = list(
-            model.generate(
-                "Hello.",
-                max_tokens=10,
-                temperature=0,
-                stream=True,
-                streaming_interval=0.16,
+        with patch("mlx_audio.tts.models.maya2.maya2.time") as clock:
+            clock.perf_counter.side_effect = [0, 0.125, 0.25, 10, 10.25, 20, 20.5]
+            chunks = list(
+                model.generate(
+                    "Hello.",
+                    max_tokens=10,
+                    temperature=0,
+                    stream=True,
+                    streaming_interval=0.16,
+                )
             )
-        )
         assert len(chunks) == 3
+        assert [r.processing_time_seconds for r in chunks] == [0.25, 0.25, 0.5]
+        for chunk in chunks:
+            assert chunk.prompt["time"] == 0.125
+            assert chunk.real_time_factor == pytest.approx(
+                chunk.processing_time_seconds / (chunk.audio.size / model.sample_rate)
+            )
         assert [c.is_final_chunk for c in chunks] == [False, False, True]
         np.testing.assert_array_equal(
             np.array(mx.concatenate([c.audio for c in chunks])),

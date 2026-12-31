@@ -609,6 +609,27 @@ class TestKittenTTSModel(unittest.TestCase):
 
 
 class TestBarkModel(unittest.TestCase):
+    def test_generate_counts_waveform_samples(self):
+        from mlx_audio.tts.models.bark import bark
+
+        model = SimpleNamespace(
+            tokenizer=None, config=SimpleNamespace(sample_rate=24000)
+        )
+        with (
+            patch.object(bark, "Pipeline") as pipeline,
+            patch.object(bark, "time") as clock,
+        ):
+            pipeline.return_value.return_value = [(mx.zeros((1, 24000)), [1, 2])]
+            clock.time.side_effect = [0, 0.75]
+            result = next(bark.Model.generate(model, "Hello"))
+
+        self.assertEqual(result.audio.shape, (24000,))
+        self.assertEqual(result.samples, 24000)
+        self.assertEqual(result.audio_samples["samples"], 24000)
+        self.assertEqual(result.audio_samples["samples-per-sec"], 32000)
+        self.assertEqual(result.audio_duration, "00:00:01.000")
+        self.assertEqual(result.real_time_factor, 0.75)
+
     @patch("mlx_audio.tts.models.bark.bark.BertTokenizer")
     def test_init(self, mock_tokenizer):
         """Test BarkModel initialization."""
@@ -7287,6 +7308,24 @@ class TestAudioDiTModel(unittest.TestCase):
         self.assertEqual(latent.shape[1], prompt_dur)
         self.assertGreater(prompt_dur, 0)
 
+    def test_stream_decode_times_only_emitted_samples(self):
+        # With six frames of overlap, the two outputs have 18 and 24 frames.
+        latent = mx.zeros((1, 42, self.cfg.latent_dim))
+        sr = self.cfg.sampling_rate
+        with patch(
+            "mlx_audio.tts.models.longcat_audiodit.longcat_audiodit.time_module"
+        ) as clock:
+            clock.time.side_effect = [0.25, 10, 10.5]
+            results = list(
+                self.model._stream_decode(
+                    latent, sr, 0.0, chunk_seconds=0.008, overlap_seconds=0.002
+                )
+            )
+        self.assertEqual([r.processing_time_seconds for r in results], [0.25, 0.5])
+        self.assertEqual(results[1].audio_duration, "00:00:00.008")
+        self.assertAlmostEqual(results[1].real_time_factor, 0.5 / 0.008)
+        self.assertEqual(results[1].audio_samples["samples-per-sec"], 384)
+
     def test_stream_decode_emits_each_frame_once(self):
         ratio = self.cfg.vae_config.downsampling_ratio
         sr = self.cfg.sampling_rate
@@ -8885,6 +8924,26 @@ class TestMeloTTSConfig(unittest.TestCase):
 
 class TestMeloTTSModel(unittest.TestCase):
     """Tests for MeloTTS model instantiation and components."""
+
+    def test_stream_timing_excludes_previous_chunks(self):
+        from mlx_audio.tts.models.melotts import Model
+
+        model = Model(self._default_config)
+        hop = int(np.prod(model.config.upsample_rates))
+        model._prepare_inputs = MagicMock(
+            return_value=(mx.zeros((1, 32, 6)), None, {"phone_ids": [1, 2]})
+        )
+        model.dec = lambda z, g: mx.zeros((1, 1, z.shape[-1] * hop))
+        with patch("mlx_audio.tts.models.melotts.melotts.time") as clock:
+            clock.time.side_effect = [0, 0.25, 10, 10.5, 20]
+            results = list(
+                model.generate(
+                    "Hello", stream=True, streaming_interval=4 * hop / model.sample_rate
+                )
+            )
+        self.assertEqual([r.processing_time_seconds for r in results], [0.25, 0.5])
+        self.assertEqual(results[1].samples, 2 * hop)
+        self.assertEqual(results[1].audio_samples["samples-per-sec"], 4 * hop)
 
     @property
     def _default_config(self):

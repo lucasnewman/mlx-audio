@@ -1,4 +1,5 @@
 import inspect
+from unittest.mock import patch
 
 import pytest
 
@@ -332,21 +333,24 @@ def test_stream_flushes_at_exact_interval_and_resets_state(monkeypatch):
     )
     model.lm_head = Head()
 
-    chunks = list(
-        model.generate(
-            "test", temperature=0, top_k=0, stream=True, streaming_interval=2.0
+    with patch("mlx_audio.tts.models.breeze_tts.breeze_tts.time") as clock:
+        clock.perf_counter.side_effect = [0, 0.25, 10, 10.5]
+        chunks = list(
+            model.generate(
+                "test", temperature=0, top_k=0, stream=True, streaming_interval=2.0
+            )
         )
-    )
     assert len(chunks) == 2
+    assert [r.processing_time_seconds for r in chunks] == [0.25, 0.5]
     assert chunks[0].token_count == 2
     assert chunks[0].prompt["tokens"] == 2
     assert chunks[0].prompt["tokens-per-sec"] >= 0
-    assert chunks[0].audio_samples["samples-per-sec"] >= 0
+    assert chunks[0].audio_samples["samples-per-sec"] == 8
     assert not chunks[0].is_final_chunk
     assert chunks[1].token_count == 1
     assert chunks[1].prompt["tokens"] == 1
     assert chunks[1].prompt["tokens-per-sec"] >= 0
-    assert chunks[1].audio_samples["samples-per-sec"] >= 0
+    assert chunks[1].audio_samples["samples-per-sec"] == 2
     assert chunks[1].is_final_chunk
     assert model.audio_tokenizer.decoder.reset_calls == 2
 

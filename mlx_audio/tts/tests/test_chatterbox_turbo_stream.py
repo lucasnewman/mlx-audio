@@ -6,6 +6,7 @@ stubbed, so the chunking and end-of-stream logic is exercised without weights.
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
 import numpy as np
@@ -107,6 +108,33 @@ def expected_audio(*speech):
 
 def joined_audio(results):
     return np.concatenate([np.array(r.audio) for r in results])
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_timing_excludes_previous_audio_and_consumer_delay(streaming):
+    # Two chunks of one sentence, or two independently rendered sentences.
+    script = [*range(1, 16), EOS]
+    model, _, _ = build(script, script)
+    with patch.object(chatterbox_turbo, "time") as clock:
+        # The caller resumes the generator at t=10 after the first yield.
+        clock.time.side_effect = [0, 0.25, 10, 10.5, 20]
+        results = list(
+            model.generate(
+                "One one." if streaming else "One one. Two two.",
+                max_tokens=16,
+                stream=streaming,
+                streaming_interval=STREAMING_INTERVAL,
+                watermark=False,
+            )
+        )
+
+    assert [r.processing_time_seconds for r in results] == [0.25, 0.5]
+    for result in results:
+        elapsed = result.processing_time_seconds
+        duration = result.audio.size / model.sample_rate
+        assert result.real_time_factor == round(elapsed / duration, 2)
+        assert result.audio_samples["samples-per-sec"] == result.audio.size / elapsed
+        assert result.prompt["tokens-per-sec"] == result.prompt["tokens"] / elapsed
 
 
 @pytest.mark.parametrize("direct", [False, True], ids=["generate", "stream_generate"])

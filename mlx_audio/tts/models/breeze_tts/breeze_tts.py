@@ -1231,6 +1231,7 @@ class Model(nn.Module):
                     yield stream_result(
                         self._audio_vector(stream_audio), len(chunk), final=False
                     )
+                    started = time.perf_counter()
                 codebooks = mx.array(frame, dtype=mx.int32)[None, None, :]
                 cond_hidden = self.backbone_model(
                     input_ids=codebooks, cache=cond_cache
