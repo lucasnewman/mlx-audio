@@ -74,12 +74,10 @@ def checkpoint_path(model_path, mode="offline", revision=None, force_download=Fa
             force_download=force_download,
             allow_patterns=[MODE_FILES[mode]],
         )
-    if (path / MODE_FILES[mode]).is_file():
-        return path / MODE_FILES[mode]
-    files = sorted(path.glob("*.safetensors"))
-    if len(files) != 1:
-        raise FileNotFoundError(f"No {MODE_FILES[mode]} checkpoint found in {path}")
-    return files[0]
+    checkpoint = path / MODE_FILES[mode]
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"Missing {mode} checkpoint: {checkpoint}")
+    return checkpoint
 
 
 class Model(nn.Module):

@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import asdict
+from unittest.mock import patch
 
 import mlx.core as mx
 import numpy as np
@@ -11,7 +12,13 @@ from mlx.utils import tree_flatten, tree_map
 from mlx_audio import audio_io
 from mlx_audio.registry import classify_model
 from mlx_audio.sts import load
-from mlx_audio.sts.models.voice_isolator import Model, ModelConfig, Stream
+from mlx_audio.sts.models.voice_isolator import (
+    MODE_FILES,
+    REPO_ID,
+    Model,
+    ModelConfig,
+    Stream,
+)
 from mlx_audio.sts.models.voice_isolator.mamba import selective_scan
 from mlx_audio.sts.models.voice_isolator.model import overlap_add
 from mlx_audio.sts.utils import _is_voice_isolator
@@ -157,6 +164,25 @@ def test_released_layout_loads_strictly_by_mode(tmp_path):
     )
     with pytest.raises(ValueError):
         load(str(folder))
+
+
+@pytest.mark.parametrize(
+    "available,requested", [("offline", "streaming"), ("streaming", "offline")]
+)
+@pytest.mark.parametrize("hub", [False, True])
+def test_missing_mode_never_loads_the_other_checkpoint(
+    tmp_path, available, requested, hub
+):
+    model = tiny(**CAUSAL) if available == "streaming" else tiny()
+    save_release(tmp_path / MODE_FILES[available], model)
+    with patch(
+        "mlx_audio.sts.models.voice_isolator.model.get_model_path",
+        return_value=tmp_path,
+    ) as download:
+        with pytest.raises(FileNotFoundError, match=MODE_FILES[requested]):
+            load(REPO_ID if hub else tmp_path, mode=requested)
+    if hub:
+        assert download.call_args.kwargs["allow_patterns"] == [MODE_FILES[requested]]
 
 
 def test_detection_by_repository_and_file_name(tmp_path):
