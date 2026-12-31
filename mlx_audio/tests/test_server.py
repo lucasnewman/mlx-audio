@@ -1056,27 +1056,20 @@ def test_realtime_ws_server_vad_auto_commits(client, mock_model_provider, monkey
     assert events[-1]["transcript"] == "bonjour"
 
 
-def test_realtime_ws_server_vad_feeds_final_chunk_before_commit(
-    client, mock_model_provider, monkeypatch
+def _record_server_vad_turn(
+    client, mock_model_provider, monkeypatch, probs, packets, prefix_padding_ms=300
 ):
-    """The append that triggers speech_stopped still contains the end of the
-    utterance. It must reach the transcription session before close()."""
     import base64
-
-    from mlx_audio.realtime_vad import VAD_FRAME_SIZE
 
     session = _RecordingRealtimeSession()
     mock_model_provider.load_model = MagicMock(
         return_value=_RecordingRealtimeModel(session)
     )
-    probs = [0.9] * 4 + [0.0] * 5
     monkeypatch.setattr(
         "mlx_audio.server._load_realtime_vad_model",
         lambda name: _FakeVadModel(probs),
     )
 
-    frames = 9
-    pcm16 = np.arange(frames * VAD_FRAME_SIZE, dtype=np.int16)
     with client.websocket_connect("/v1/realtime?model=fake-stt") as ws:
         assert ws.receive_json()["type"] == "session.created"
         ws.send_json(
@@ -1088,6 +1081,7 @@ def test_realtime_ws_server_vad_feeds_final_chunk_before_commit(
                             "format": {"type": "audio/pcm", "rate": 16000},
                             "turn_detection": {
                                 "type": "server_vad",
+                                "prefix_padding_ms": prefix_padding_ms,
                                 "silence_duration_ms": 160,
                             },
                         }
@@ -1096,25 +1090,62 @@ def test_realtime_ws_server_vad_feeds_final_chunk_before_commit(
             }
         )
         assert ws.receive_json()["type"] == "session.updated"
-        split = 4 * VAD_FRAME_SIZE - 100
-        for part in (pcm16[:split], pcm16[split:]):
+        for part in packets:
             ws.send_json(
                 {
                     "type": "input_audio_buffer.append",
                     "audio": base64.b64encode(part.tobytes()).decode(),
                 }
             )
-        while True:
-            evt = ws.receive_json()
-            if evt["type"] == "conversation.item.input_audio_transcription.completed":
-                break
+        # The update acts as a barrier even if no turn was committed.
+        ws.send_json({"type": "session.update", "session": {}})
+        events = []
+        while (evt := ws.receive_json())["type"] != "session.updated":
+            assert evt["type"] != "error", evt
+            events.append(evt["type"])
 
+    assert "conversation.item.input_audio_transcription.completed" in events
     assert session.close_calls == 1
     assert session.feeds, "server_vad closed the turn without feeding the final audio"
     assert session.operations[-1] == "close"
-    fed = np.concatenate(session.feeds)
+    return np.concatenate(session.feeds)
+
+
+def test_realtime_ws_server_vad_feeds_final_chunk_before_commit(
+    client, mock_model_provider, monkeypatch
+):
+    """The append that triggers speech_stopped still contains the end of the
+    utterance. It must reach the transcription session before close()."""
+    from mlx_audio.realtime_vad import VAD_FRAME_SIZE
+
+    probs = [0.9] * 4 + [0.0] * 5
+    pcm16 = np.arange(len(probs) * VAD_FRAME_SIZE, dtype=np.int16)
+    split = 4 * VAD_FRAME_SIZE - 100
+    fed = _record_server_vad_turn(
+        client, mock_model_provider, monkeypatch, probs, (pcm16[:split], pcm16[split:])
+    )
     expected = pcm16.astype(np.float32) / 32768.0
     np.testing.assert_allclose(fed, expected, rtol=0, atol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "silent_frames, packet_size, prefix_ms",
+    [(4, 800, 20), (12, 640, 300), (4, 160, 0), (4, 512, 0)],
+)
+def test_realtime_ws_server_vad_preserves_preroll(
+    client, mock_model_provider, monkeypatch, silent_frames, packet_size, prefix_ms
+):
+    """A split onset frame must not consume any of the requested lead-in."""
+    from mlx_audio.realtime_vad import VAD_FRAME_SIZE, VAD_SAMPLE_RATE
+
+    probs = [0.0] * silent_frames + [0.9] * 4 + [0.0] * 5
+    pcm16 = np.arange(len(probs) * VAD_FRAME_SIZE, dtype=np.int16)
+    packets = (pcm16[i : i + packet_size] for i in range(0, len(pcm16), packet_size))
+    fed = _record_server_vad_turn(
+        client, mock_model_provider, monkeypatch, probs, packets, prefix_ms
+    )
+    start = silent_frames * VAD_FRAME_SIZE - prefix_ms * VAD_SAMPLE_RATE // 1000
+    np.testing.assert_array_equal(fed, pcm16[start:].astype(np.float32) / 32768.0)
 
 
 @pytest.mark.parametrize(

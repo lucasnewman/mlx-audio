@@ -1818,18 +1818,22 @@ async def realtime_ws(websocket: WebSocket):
 
     def _remember_preroll(chunk: np.ndarray) -> None:
         nonlocal preroll_samples
-        if chunk.size == 0 or turn_config is None:
+        if turn_detector is None or turn_config is None:
             return
-        preroll_target = int(
-            session.input_sample_rate * turn_config.prefix_padding_ms / 1000
-        )
-        preroll.append(chunk)
-        preroll_samples += int(chunk.shape[0])
-        while (
-            len(preroll) > 1
-            and preroll_samples - int(preroll[0].shape[0]) >= preroll_target
-        ):
-            preroll_samples -= int(preroll.pop(0).shape[0])
+        if chunk.size:
+            preroll.append(chunk)
+            preroll_samples += chunk.size
+
+        # A partial frame may be the start of speech. Keep it in addition to
+        # the lead-in until the VAD classifies the whole frame as silence.
+        if turn_detector.pending_samples:
+            return
+        target = session.input_sample_rate * turn_config.prefix_padding_ms // 1000
+        while preroll and preroll_samples - preroll[0].size >= target:
+            preroll_samples -= preroll.pop(0).size
+        if preroll and preroll_samples > target:
+            preroll[0] = preroll[0][preroll_samples - target :]
+            preroll_samples = target
 
     async def _feed_samples(chunk: np.ndarray) -> None:
         if chunk.size == 0:
