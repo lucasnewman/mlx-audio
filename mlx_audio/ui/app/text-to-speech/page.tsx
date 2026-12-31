@@ -48,6 +48,29 @@ function RangeInput({
   )
 }
 
+// Check the new recording without interrupting playback or losing the last download.
+async function prepareSpeechUrl(blob: Blob, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const probe = new Audio()
+  const url = URL.createObjectURL(blob)
+  try {
+    await new Promise<void>((resolve, reject) => {
+      probe.oncanplay = () => resolve()
+      probe.onerror = () => reject(new Error("Speech response was not playable"))
+      signal.onabort = () => reject(signal.reason)
+      probe.src = url
+    })
+    return url
+  } catch (error) {
+    URL.revokeObjectURL(url)
+    throw error
+  } finally {
+    signal.onabort = null
+    probe.removeAttribute("src")
+    probe.load()
+  }
+}
+
 export default function SpeechSynthesis() {
   const [text, setText] = useState("But I also have other interests, such as playing tic-tac-toe.")
   const [isPlaying, setIsPlaying] = useState(false)
@@ -93,23 +116,18 @@ export default function SpeechSynthesis() {
 
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const pending = useRef<AbortController | null>(null)
-  const [speech, setSpeech] = useState<{ blob: Blob; label: string } | null>(null)
+  const [speechLabel, setSpeechLabel] = useState<string | null>(null)
   const preview = `${selectedVoice}: ${text.length > 20 ? text.slice(0, 20) + "..." : text}`
-
-  useEffect(() => () => pending.current?.abort(), [])
 
   useEffect(() => {
     const player = audioRef.current
-    if (!player || !speech) return
-
-    // Keep the same recording available for replay and download after playback ends.
-    const url = URL.createObjectURL(speech.blob)
-    player.src = url
     return () => {
+      pending.current?.abort()
+      if (!player?.src) return
       player.pause()
-      URL.revokeObjectURL(url)
+      URL.revokeObjectURL(player.src)
     }
-  }, [speech])
+  }, [])
 
   // Helper function to check if the model is a Marvis model
   const isMarvisModel = (modelName: string) => {
@@ -187,7 +205,8 @@ export default function SpeechSynthesis() {
   }
 
   const handleGenerate = async () => {
-    if (pending.current) return
+    const player = audioRef.current
+    if (!player || pending.current) return
     const controller = new AbortController()
     pending.current = controller
     setIsGenerating(true)
@@ -218,7 +237,12 @@ export default function SpeechSynthesis() {
 
       const blob = await response.blob()
       if (!blob.size) throw new Error("Speech response was empty")
-      setSpeech({ blob, label: preview })
+      const url = await prepareSpeechUrl(blob, controller.signal)
+      if (player.src) URL.revokeObjectURL(player.src)
+      // Changing src can cancel the previous pause event, even if autoplay fails.
+      setIsPlaying(false)
+      player.src = url
+      setSpeechLabel(preview)
     } catch (error) {
       if (!controller.signal.aborted) console.error("Error generating speech:", error)
     } finally {
@@ -240,7 +264,7 @@ export default function SpeechSynthesis() {
     <button
       className="rounded-md border border-gray-200 dark:border-gray-700 p-1 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-50"
       aria-label="Download speech"
-      disabled={!speech || isGenerating}
+      disabled={!speechLabel || isGenerating}
       onClick={handleDownload}
     >
       <Download className="h-4 w-4 text-gray-500 dark:text-gray-400" />
@@ -549,7 +573,7 @@ export default function SpeechSynthesis() {
           <button
             className="flex h-14 w-14 items-center justify-center rounded-full bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 ml-4"
             aria-label={isPlaying ? "Pause speech" : "Play speech"}
-            disabled={!speech && isGenerating}
+            disabled={!speechLabel && isGenerating}
             onClick={handlePlayPause}
           >
             {isPlaying ? <Pause className="h-6 w-6" /> : <Play className="h-6 w-6" />}
@@ -558,7 +582,7 @@ export default function SpeechSynthesis() {
           <div className="flex flex-col justify-between h-full flex-1 px-4 py-2">
             <div className="flex items-center justify-between w-full">
               <div className="text-sm">
-                {speech?.label ?? preview}
+                {speechLabel ?? preview}
               </div>
               <div className="flex items-center space-x-2">
                 <div className="text-xs text-gray-500 dark:text-gray-400 mr-2">How did this sound?</div>
