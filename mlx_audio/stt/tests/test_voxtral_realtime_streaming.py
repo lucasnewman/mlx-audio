@@ -389,8 +389,15 @@ class TestChunkedEncodeDownsample(unittest.TestCase):
         for sliding_window, n_samples in cases:
             audio = _make_audio(n_samples)
             for stream in (False, True):
-                with self.subTest(
-                    sliding_window=sliding_window, n_samples=n_samples, stream=stream
+                # Metal can use different precision for single-row and batched
+                # projections. Compare on CPU to keep the strict tolerance.
+                with (
+                    mx.stream(mx.cpu),
+                    self.subTest(
+                        sliding_window=sliding_window,
+                        n_samples=n_samples,
+                        stream=stream,
+                    ),
                 ):
                     model = self._make_model(sliding_window)
                     mel, _ = model._prepare_mel(audio)
