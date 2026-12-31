@@ -167,8 +167,11 @@ def run_stt_wer_eval(
         "total_audio_duration_sec": audio_duration_total,
         "rtf": rtf,
     }
+    cer_path = output_path / "cer.jsonl"
     if "cer" in metrics:
-        summary.update(_write_character_scores(output_path, records))
+        summary.update(_write_character_scores(cer_path, records))
+    else:
+        cer_path.unlink(missing_ok=True)
     if summary_metadata:
         summary.update(summary_metadata)
 
@@ -350,12 +353,12 @@ def _audio_duration_seconds(path: Path) -> Optional[float]:
 
 
 def _write_character_scores(
-    output_path: Path, records: list[dict[str, Any]]
+    report_path: Path, records: list[dict[str, Any]]
 ) -> dict[str, float]:
     # A separate report also covers predictions cached before CER was requested.
     total_edits = total_chars = 0
     sum_rates = 0.0
-    with (output_path / "cer.jsonl").open("w", encoding="utf-8") as report:
+    with report_path.open("w", encoding="utf-8") as report:
         for record in records:
             reference = record["reference_normalized"]
             hypothesis = record["hypothesis_normalized"]

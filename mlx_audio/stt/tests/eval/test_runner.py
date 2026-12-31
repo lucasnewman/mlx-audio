@@ -412,6 +412,24 @@ def test_character_scores_include_cached_predictions(tmp_path):
     assert "CER micro: 44.444%" in (tmp_path / "summary.txt").read_text()
 
 
+@pytest.mark.parametrize("skip_existing", [False, True])
+def test_wer_only_rerun_removes_stale_cer_report(tmp_path, skip_existing):
+    model = FakeModel("cat")
+    audio = tmp_path / "sample.wav"
+    sample = STTEvalSample("utt", audio, "car")
+    run_stt_wer_eval(model, [sample], tmp_path, dataset_name="custom", metrics=["cer"])
+    report = tmp_path / "cer.jsonl"
+    assert json.loads(report.read_text())["cer"] == pytest.approx(1 / 3)
+
+    corrected = STTEvalSample("utt", audio, "cat")
+    summary = run_stt_wer_eval(
+        model, [corrected], tmp_path, dataset_name="custom", skip_existing=skip_existing
+    )
+    assert summary["num_skipped"] == int(skip_existing)
+    assert summary["wer_micro"] == 0.0
+    assert not report.exists()
+
+
 def test_character_insertions_on_empty_references(tmp_path):
     model = FakeModel()
     samples = [
