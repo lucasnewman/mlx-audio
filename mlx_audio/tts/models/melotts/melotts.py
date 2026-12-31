@@ -364,6 +364,7 @@ class Model(nn.Module):
                     is_final_chunk=is_final,
                 )
 
+                start_time = time.time()
                 segment_idx += 1
                 pos = chunk_end
 

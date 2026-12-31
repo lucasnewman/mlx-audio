@@ -338,8 +338,7 @@ class Model(nn.Module):
                 segment_idx=segment,
                 token_count=total_frames,
                 audio_duration=f"{duration:.2f}s",
-                real_time_factor=elapsed
-                / max(total_frames / self.config.frame_rate, 1e-6),
+                real_time_factor=elapsed / duration if duration else 0.0,
                 prompt={
                     "tokens": embeddings.shape[1],
                     "time": prompt_time,
@@ -398,6 +397,7 @@ class Model(nn.Module):
                 mx.eval(codes)
                 if stream and len(pending) >= chunk_frames:
                     yield result(False)
+                    start = time.perf_counter()
                 pending.append(decoder.decode_frames(codes[:, :, None]))
                 mx.eval(pending[-1])
                 history.append(cb0.item())

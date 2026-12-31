@@ -471,7 +471,7 @@ class Model(nn.Module):
             # Track per-segment generation time
             segment_time = time.time() - start_time
 
-            samples = audio.shape[0] if audio is not None else 0
+            samples = audio.shape[-1] if audio is not None else 0
             assert samples > 0, "No audio generated"
 
             # Calculate token count
@@ -479,12 +479,7 @@ class Model(nn.Module):
 
             # Calculate audio duration in seconds
             sample_rate = self.config.sample_rate
-            audio_duration_seconds = samples / sample_rate * audio.shape[1]
-
-            # Calculate milliseconds per sample
-            ms_per_sample = (
-                1000 / sample_rate
-            )  # This gives 0.0417 ms per sample at 24kHz
+            audio_duration_seconds = samples / sample_rate
 
             # Calculate real-time factor (RTF)
             rtf = (

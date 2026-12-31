@@ -294,6 +294,34 @@ def test_wave_encoder_frame_count():
     assert encoder(mx.ones(2940 * 3 + 1)).shape == (4, 16)
 
 
+def test_stream_timing_includes_prefill_only_in_first_chunk():
+    model = Model(ModelConfig(lm=asdict(TINY), wave_encoder={"stages": []}))
+    model._tokenizer = FakeTokenizer()
+    model.lm.hidden = Mock(return_value=mx.zeros((1, TINY.dim)))
+    model.lm.audio_logits = Mock()
+    model._decoder = Mock()
+    model._decoder.output_gain.return_value = 1.0
+    codec = model._decoder.stream.return_value
+    codec.decode.side_effect = lambda codes: np.zeros(len(codes) * 2940, np.float32)
+    codec.flush.return_value = np.zeros(0, np.float32)
+    # Three frames yield a two-frame chunk and a one-frame final chunk.
+    rows = [
+        [EOA if step - c == 3 else 1 for c in range(N_CODEBOOKS)]
+        for step in range(3 + N_CODEBOOKS)
+    ]
+    with (
+        patch.object(AudioSpan, "sample", side_effect=rows),
+        patch("mlx_audio.tts.models.zonos3_small.model.time") as clock,
+    ):
+        clock.perf_counter.side_effect = [0, 0.125, 0.25, 10, 10.5]
+        results = list(model.generate("Hello", stream=True, streaming_interval=2 / 15))
+
+    assert [r.processing_time_seconds for r in results] == [0.25, 0.5]
+    assert [r.samples for r in results] == [5880, 2940]
+    assert results[1].audio_samples["samples-per-sec"] == 5880
+    assert results[1].prompt["time"] == 0.125
+
+
 def test_audio_span_aligns_the_delay_pattern():
     span, out = AudioSpan(max_frames=50), []
     frames = 4

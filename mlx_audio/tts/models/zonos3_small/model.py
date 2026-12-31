@@ -258,6 +258,7 @@ class Model(nn.Module):
                     frames.clear()
                     if len(audio):
                         yield result(audio, False)
+                        start = time.perf_counter()
                 if span.complete:
                     break
                 hidden = self.lm.hidden(mx.array([row + [TEXT_PAD]]), state)[-1]
