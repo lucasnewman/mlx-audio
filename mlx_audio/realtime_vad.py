@@ -227,6 +227,11 @@ class StreamingVad:
         return events
 
     @property
+    def pending_samples(self) -> int:
+        """Number of samples buffered for the next VAD frame."""
+        return self._buffer.size
+
+    @property
     def in_speech(self) -> bool:
         return self._detector.in_speech
 

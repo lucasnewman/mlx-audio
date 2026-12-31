@@ -46,6 +46,8 @@ def model_type_from_config(config: dict) -> Optional[str]:
         return "nemotron_reuse"
     if model_type is None and config.get("format") == "mtsidon":
         return "mt_sidon"
+    if model_type is None and config.get("model_name") == "LLaDA3.0-Live":
+        return "llada3_live"
     if model_type is None and {"flow_lm", "mimi"}.issubset(config):
         return "pocket_tts"
     if model_type in {None, "qwen2", "mimo_audio"} and (

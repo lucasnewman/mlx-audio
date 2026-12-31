@@ -384,7 +384,7 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
     model_type = identifiers[0]
     if model_type in {"pocket_tts", "gradium_phonon_tts"}:
         return Domain.TTS
-    if model_type in {"mimo_audio", "mt_sidon"}:
+    if model_type in {"mimo_audio", "mt_sidon", "llada3_live", "llada3_live_talker"}:
         return Domain.STS
 
     # 1. Path pattern matching

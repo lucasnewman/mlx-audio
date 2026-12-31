@@ -53,7 +53,9 @@ class Attention(nn.Module):
         self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         self.rope = nn.RoPE(self.head_dim, traditional=False, base=config.rope_theta)
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def __call__(
+        self, x: mx.array, attention_mask: Optional[mx.array] = None
+    ) -> mx.array:
         B, S, _ = x.shape
         q = (
             self.q_proj(x)
@@ -76,8 +78,9 @@ class Attention(nn.Module):
         q = self.rope(q)
         k = self.rope(k)
 
-        # NO causal mask — full bidirectional attention
-        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=None)
+        out = mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=self.scale, mask=attention_mask
+        )
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
         return self.o_proj(out)
 
@@ -107,8 +110,10 @@ class DecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        h = x + self.self_attn(self.input_layernorm(x))
+    def __call__(
+        self, x: mx.array, attention_mask: Optional[mx.array] = None
+    ) -> mx.array:
+        h = x + self.self_attn(self.input_layernorm(x), attention_mask)
         return h + self.mlp(self.post_attention_layernorm(h))
 
 
@@ -126,10 +131,7 @@ class OmniVoiceBackbone(nn.Module):
         inputs_embeds: mx.array,
         attention_mask: Optional[mx.array] = None,
     ) -> mx.array:
-        assert (
-            attention_mask is None
-        ), "Padding masks not supported in bidirectional NAR backbone"
         h = inputs_embeds
         for layer in self.layers:
-            h = layer(h)
+            h = layer(h, attention_mask)
         return self.norm(h)

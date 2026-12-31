@@ -83,6 +83,7 @@ _TENS = {
     90: "ninety",
 }
 _SCALES = ["", "thousand", "million", "billion", "trillion", "quadrillion"]
+_SCALE_SUFFIXES = {"k": "thousand", "m": "million", "b": "billion", "t": "trillion"}
 
 _TOKEN_RE = re.compile(
     r"""
@@ -90,7 +91,10 @@ _TOKEN_RE = re.compile(
     (?P<currency>
         (?P<symbol>[$£€¥₹¢])
         (?P<amount>\d+(?:,\d+)*(?:\.\d+)?)
-        (?:\s+(?P<scale>(?i:thousand|million|billion|trillion))\b)?
+        (?:
+            \s+(?P<scale>(?i:thousand|million|billion|trillion))\b
+            | (?P<suffix>(?i:k|m|bn?|t))\b
+        )?
     )
     |
     (?P<number>
@@ -405,7 +409,8 @@ def _verbalize_scaled_currency_en(match: re.Match[str]) -> str:
     else:
         modifies_noun = _CURRENCY_HEAD_NOUN_RE.match(match.string, match.end())
     unit = singular if modifies_noun else plural
-    return f"{words} {match.group('scale').lower()} {unit}"
+    scale = match.group("scale") or _SCALE_SUFFIXES[match.group("suffix")[0].lower()]
+    return f"{words} {scale.lower()} {unit}"
 
 
 def _auto_verbalize_safe_numbers_in_text(text: str) -> str:
@@ -421,7 +426,7 @@ def _auto_verbalize_safe_numbers_in_text(text: str) -> str:
             short = only_dollars and seen_currency
             seen_currency = True
             try:
-                if match.group("scale"):
+                if match.group("scale") or match.group("suffix"):
                     words = _verbalize_scaled_currency_en(match)
                 else:
                     words = _verbalize_currency_en(match.group("currency"), short=short)

@@ -1,13 +1,10 @@
 include requirements.txt
 recursive-include mlx_audio/ *.py
-recursive-include mlx_audio/stt *.md
 recursive-include mlx_audio/tts *.html
 recursive-include mlx_audio/tts *.json
 recursive-include mlx_audio/tts *.tsx
 recursive-include mlx_audio/tts *.mjs
 recursive-include mlx_audio/tts *.css
-recursive-include mlx_audio/tts *.md
-recursive-include mlx_audio/sts *.md
 
 # Exclude large directories
 prune mlx_audio/ui/node_modules

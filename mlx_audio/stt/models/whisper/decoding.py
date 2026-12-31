@@ -579,17 +579,6 @@ class DecodingTask:
     def _get_initial_tokens(self) -> Tuple[int]:
         tokens = list(self.sot_sequence)
 
-        if prefix := self.options.prefix:
-            prefix_tokens = (
-                self.tokenizer.encode(" " + prefix.strip())
-                if isinstance(prefix, str)
-                else prefix
-            )
-            if self.sample_len is not None:
-                max_prefix_len = self.n_ctx // 2 - self.sample_len
-                prefix_tokens = prefix_tokens[-max_prefix_len:]
-            tokens = tokens + prefix_tokens
-
         if prompt := self.options.prompt:
             prompt_tokens = (
                 self.tokenizer.encode(" " + prompt.strip())
@@ -601,6 +590,22 @@ class DecodingTask:
                 + prompt_tokens[-(self.n_ctx // 2 - 1) :]
                 + tokens
             )
+
+        if prefix := self.options.prefix:
+            prefix_tokens = (
+                self.tokenizer.encode(" " + prefix.strip())
+                if isinstance(prefix, str)
+                else prefix
+            )
+            # Reserve up to the default half-window for generation. The initial
+            # pass predicts the first token, which can be a mandatory timestamp.
+            reserved = max(0, min(self.sample_len, self.n_ctx // 2) - 1)
+            available = self.n_ctx - len(tokens) - reserved
+            prefix_limit = self.n_ctx // 2 - self.sample_len
+            if prefix_limit > 0:
+                available = min(available, prefix_limit)
+            if available > 0:
+                tokens.extend(prefix_tokens[-available:])
 
         return tuple(tokens)
 

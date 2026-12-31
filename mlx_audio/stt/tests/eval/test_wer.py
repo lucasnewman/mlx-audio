@@ -55,3 +55,19 @@ def test_aggregate_wer_reports_micro_and_macro():
     assert aggregate["wer_micro"] == 2 / 3
     assert aggregate["wer_macro"] == 0.75
     assert aggregate["total_reference_tokens"] == 3
+
+
+@pytest.mark.parametrize(
+    "pairs,wer_micro,insertion_rate",
+    [
+        ([("", "hello world"), ("", "")], 1.0, 1.0),
+        ([("", ""), ("", "")], 0.0, 0.0),
+        # The words of the other references are the denominator.
+        ([("", "hello world"), ("a b c d", "a b c")], 3 / 4, 2 / 4),
+    ],
+)
+def test_aggregate_wer_with_empty_references(pairs, wer_micro, insertion_rate):
+    aggregate = aggregate_wer([compute_wer(*pair) for pair in pairs])
+    assert aggregate["wer_micro"] == wer_micro
+    assert aggregate["insertion_rate"] == insertion_rate
+    assert aggregate["substitution_rate"] == 0.0

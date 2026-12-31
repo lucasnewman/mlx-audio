@@ -174,6 +174,7 @@ class Model(nn.Module):
         overlap_duration: Optional[float] = None,
         chunk_callback: Optional[Callable] = None,
         stream: bool = False,
+        batch_size: Optional[int] = None,
         **kwargs,
     ) -> AlignedResult | Generator[StreamingResult, None, None]:
         """
@@ -187,8 +188,12 @@ class Model(nn.Module):
             overlap_duration: Optional overlap between chunks in seconds.
                 Defaults to 2.0s for non-streaming chunking and 1.0s for
                 streaming.
-            chunk_callback: A function to call back when chunk is processed, called with (current_position, total_position)
+            chunk_callback: Called with (end_sample, total_samples) after each
+                chunk is decoded and merged into the transcript.
             stream: If True, yields streaming results instead of returning final result
+            batch_size: Chunks decoded together when chunking (default 1). All
+                chunks but the last have the same length, so a batch needs no
+                padding.
 
         Returns:
             Transcription result with aligned tokens and sentences, or a generator of StreamingResult if stream=True
@@ -197,6 +202,9 @@ class Model(nn.Module):
         kwargs.pop("max_tokens", None)
         kwargs.pop("generation_stream", None)
         verbose = kwargs.pop("verbose", False)
+        batch_size = 1 if batch_size is None else batch_size
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
 
         if stream:
             return self.stream_generate(
@@ -236,46 +244,65 @@ class Model(nn.Module):
         chunk_samples = int(chunk_duration * self.preprocessor_config.sample_rate)
         overlap_samples = int(overlap_duration * self.preprocessor_config.sample_rate)
 
-        all_tokens = []
-
-        for start in tqdm(
-            range(0, len(audio_data), chunk_samples - overlap_samples),
-            disable=not verbose,
-        ):
+        spans = []
+        for start in range(0, len(audio_data), chunk_samples - overlap_samples):
             end = min(start + chunk_samples, len(audio_data))
-
-            if chunk_callback is not None:
-                chunk_callback(end, len(audio_data))
-
-            chunk_audio = audio_data[start:end]
-            chunk_mel = self._log_mel_spectrogram(chunk_audio)
-
-            chunk_result = self.decode(chunk_mel)[0]
-
-            chunk_offset = start / self.preprocessor_config.sample_rate
-            for sentence in chunk_result.sentences:
-                for token in sentence.tokens:
-                    token.start += chunk_offset
-                    token.end = token.start + token.duration
-
-            chunk_tokens = []
-            for sentence in chunk_result.sentences:
-                chunk_tokens.extend(sentence.tokens)
-
-            if all_tokens:
-                try:
-                    all_tokens = merge_longest_contiguous(
-                        all_tokens, chunk_tokens, overlap_duration=overlap_duration
-                    )
-                except RuntimeError:
-                    all_tokens = merge_longest_common_subsequence(
-                        all_tokens, chunk_tokens, overlap_duration=overlap_duration
-                    )
-            else:
-                all_tokens = chunk_tokens
-
+            spans.append((start, end))
             if end == len(audio_data):
                 break
+
+        # Consecutive chunks of equal length (all but usually the last) are
+        # decoded together.
+        batches = []
+        for start, end in spans:
+            last = batches[-1] if batches else None
+            if (
+                last is not None
+                and len(last) < batch_size
+                and last[0][1] - last[0][0] == end - start
+            ):
+                last.append((start, end))
+            else:
+                batches.append([(start, end)])
+
+        all_tokens = []
+        progress = tqdm(total=len(spans), disable=not verbose)
+        for batch in batches:
+            mel = mx.concatenate(
+                [
+                    self._log_mel_spectrogram(audio_data[start:end])
+                    for start, end in batch
+                ]
+            )
+            batch_results = self.decode(mel)
+
+            for (start, end), chunk_result in zip(batch, batch_results):
+                chunk_offset = start / self.preprocessor_config.sample_rate
+                for sentence in chunk_result.sentences:
+                    for token in sentence.tokens:
+                        token.start += chunk_offset
+                        token.end = token.start + token.duration
+
+                chunk_tokens = []
+                for sentence in chunk_result.sentences:
+                    chunk_tokens.extend(sentence.tokens)
+
+                if all_tokens:
+                    try:
+                        all_tokens = merge_longest_contiguous(
+                            all_tokens, chunk_tokens, overlap_duration=overlap_duration
+                        )
+                    except RuntimeError:
+                        all_tokens = merge_longest_common_subsequence(
+                            all_tokens, chunk_tokens, overlap_duration=overlap_duration
+                        )
+                else:
+                    all_tokens = chunk_tokens
+
+                if chunk_callback is not None:
+                    chunk_callback(end, len(audio_data))
+            progress.update(len(batch))
+        progress.close()
 
         result = sentences_to_result(tokens_to_sentences(all_tokens))
 

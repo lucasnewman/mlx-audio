@@ -281,7 +281,7 @@ export default function AudioSeparationPage() {
   }
 
   // Handle seeking on waveform click
-  const handleWaveformClick = (e: React.MouseEvent<HTMLCanvasElement>, index: number) => {
+  const handleWaveformClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = e.currentTarget
     const rect = canvas.getBoundingClientRect()
     const clickX = e.clientX - rect.left
@@ -646,7 +646,7 @@ export default function AudioSeparationPage() {
                           <canvas
                             ref={(el) => { waveformCanvasRefs.current[index] = el }}
                             className="w-full h-8 mt-1 rounded cursor-pointer hover:opacity-80 transition-opacity"
-                            onClick={(e) => handleWaveformClick(e, index)}
+                            onClick={handleWaveformClick}
                             style={{ display: 'block' }}
                           />
                         ) : track.url ? (

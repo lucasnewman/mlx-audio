@@ -523,6 +523,70 @@ def test_tts_speech_load_failure_returns_500(client, mock_model_provider):
     assert "some-model" in body["detail"]
 
 
+@pytest.fixture
+def speak(mock_model_provider):
+    with TestClient(app, raise_server_exceptions=False) as client:
+
+        def post(generate, stream, response_format="pcm"):
+            mock_model_provider.load_model.return_value = SimpleNamespace(
+                generate=generate
+            )
+            return client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "test",
+                    "input": "Hello",
+                    "response_format": response_format,
+                    "stream": stream,
+                },
+            )
+
+        yield post
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_speech_without_audio_returns_error(speak, stream):
+    response = speak(lambda text, **kwargs: iter(()), stream)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "No audio generated"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("response_format", ["pcm", "wav"])
+def test_speech_with_zero_samples_returns_error(speak, stream, response_format):
+    def generate(text, **kwargs):
+        yield MockAudioResult(np.empty(0, dtype=np.float32), 24000)
+
+    response = speak(generate, stream, response_format)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "No audio generated"}
+    assert "content-disposition" not in response.headers
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_speech_failure_before_first_chunk_returns_error(speak, stream):
+    def generate(text, **kwargs):
+        raise RuntimeError("decoder failed")
+
+    response = speak(generate, stream)
+    assert response.status_code == 500
+    assert "content-disposition" not in response.headers
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_speech_preserves_first_and_subsequent_audio(speak, stream):
+    def generate(text, **kwargs):
+        for samples in ([100, -200], [300, -400]):
+            yield MockAudioResult(np.array(samples, dtype=np.int16), 24000)
+
+    response = speak(generate, stream)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/pcm"
+    assert (
+        response.content == np.array([100, -200, 300, -400], dtype=np.int16).tobytes()
+    )
+
+
 def test_stt_transcriptions_bad_model_returns_404(client, mock_model_provider):
     """Same silent-200 hazard applies to the default ndjson streaming response."""
 
@@ -1416,6 +1480,42 @@ class _CountingStreamingModel:
         return self._session
 
 
+class _RecordingRealtimeSession:
+    input_sample_rate = 16000
+
+    def __init__(self):
+        self.feeds = []
+        self.close_calls = 0
+        self.operations = []
+        self._emitted = False
+
+    def feed(self, samples):
+        self.feeds.append(np.array(samples, copy=True))
+        self.operations.append("feed")
+
+    def close(self):
+        self.close_calls += 1
+        self.operations.append("close")
+
+    def step(self, max_decode_tokens=4):
+        if self.close_calls and not self._emitted:
+            self._emitted = True
+            return ["done"]
+        return []
+
+    @property
+    def done(self):
+        return bool(self.close_calls and self._emitted)
+
+
+class _RecordingRealtimeModel:
+    def __init__(self, session):
+        self._session = session
+
+    def create_streaming_session(self, *, temperature=0.0, **kwargs):
+        return self._session
+
+
 class _FakeVadModel:
     """Returns a scripted speech probability per consumed 512-sample frame."""
 
@@ -1497,6 +1597,172 @@ def test_realtime_ws_server_vad_auto_commits(client, mock_model_provider, monkey
         "input_audio_buffer.speech_stopped"
     )
     assert events[-1]["transcript"] == "bonjour"
+
+
+def _record_server_vad_turn(
+    client, mock_model_provider, monkeypatch, probs, packets, prefix_padding_ms=300
+):
+    import base64
+
+    session = _RecordingRealtimeSession()
+    mock_model_provider.load_model = MagicMock(
+        return_value=_RecordingRealtimeModel(session)
+    )
+    monkeypatch.setattr(
+        "mlx_audio.server._load_realtime_vad_model",
+        lambda name: _FakeVadModel(probs),
+    )
+
+    with client.websocket_connect("/v1/realtime?model=fake-stt") as ws:
+        assert ws.receive_json()["type"] == "session.created"
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcm", "rate": 16000},
+                            "turn_detection": {
+                                "type": "server_vad",
+                                "prefix_padding_ms": prefix_padding_ms,
+                                "silence_duration_ms": 160,
+                            },
+                        }
+                    }
+                },
+            }
+        )
+        assert ws.receive_json()["type"] == "session.updated"
+        for part in packets:
+            ws.send_json(
+                {
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(part.tobytes()).decode(),
+                }
+            )
+        # The update acts as a barrier even if no turn was committed.
+        ws.send_json({"type": "session.update", "session": {}})
+        events = []
+        while (evt := ws.receive_json())["type"] != "session.updated":
+            assert evt["type"] != "error", evt
+            events.append(evt["type"])
+
+    assert "conversation.item.input_audio_transcription.completed" in events
+    assert session.close_calls == 1
+    assert session.feeds, "server_vad closed the turn without feeding the final audio"
+    assert session.operations[-1] == "close"
+    return np.concatenate(session.feeds)
+
+
+def test_realtime_ws_server_vad_feeds_final_chunk_before_commit(
+    client, mock_model_provider, monkeypatch
+):
+    """The append that triggers speech_stopped still contains the end of the
+    utterance. It must reach the transcription session before close()."""
+    from mlx_audio.realtime_vad import VAD_FRAME_SIZE
+
+    probs = [0.9] * 4 + [0.0] * 5
+    pcm16 = np.arange(len(probs) * VAD_FRAME_SIZE, dtype=np.int16)
+    split = 4 * VAD_FRAME_SIZE - 100
+    fed = _record_server_vad_turn(
+        client, mock_model_provider, monkeypatch, probs, (pcm16[:split], pcm16[split:])
+    )
+    expected = pcm16.astype(np.float32) / 32768.0
+    np.testing.assert_allclose(fed, expected, rtol=0, atol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "silent_frames, packet_size, prefix_ms",
+    [(4, 800, 20), (12, 640, 300), (4, 160, 0), (4, 512, 0)],
+)
+def test_realtime_ws_server_vad_preserves_preroll(
+    client, mock_model_provider, monkeypatch, silent_frames, packet_size, prefix_ms
+):
+    """A split onset frame must not consume any of the requested lead-in."""
+    from mlx_audio.realtime_vad import VAD_FRAME_SIZE, VAD_SAMPLE_RATE
+
+    probs = [0.0] * silent_frames + [0.9] * 4 + [0.0] * 5
+    pcm16 = np.arange(len(probs) * VAD_FRAME_SIZE, dtype=np.int16)
+    packets = (pcm16[i : i + packet_size] for i in range(0, len(pcm16), packet_size))
+    fed = _record_server_vad_turn(
+        client, mock_model_provider, monkeypatch, probs, packets, prefix_ms
+    )
+    start = silent_frames * VAD_FRAME_SIZE - prefix_ms * VAD_SAMPLE_RATE // 1000
+    np.testing.assert_array_equal(fed, pcm16[start:].astype(np.float32) / 32768.0)
+
+
+@pytest.mark.parametrize(
+    "packet_size, silence_frames", [(None, 7), (320, 5), (1948, 5)]
+)
+def test_realtime_ws_server_vad_separates_turns(
+    client, mock_model_provider, monkeypatch, packet_size, silence_frames
+):
+    """Each turn gets its own audio even when packets split VAD frames."""
+    import base64
+
+    from mlx_audio.realtime_vad import VAD_FRAME_SIZE
+
+    sessions = []
+
+    class _MultiSessionModel:
+        def create_streaming_session(self, *, temperature=0.0, **kwargs):
+            session = _RecordingRealtimeSession()
+            sessions.append(session)
+            return session
+
+    mock_model_provider.load_model = MagicMock(return_value=_MultiSessionModel())
+    probs = [0.9] * 4 + [0.0] * silence_frames + [0.9] * 4 + [0.0] * 5
+    monkeypatch.setattr(
+        "mlx_audio.server._load_realtime_vad_model",
+        lambda name: _FakeVadModel(probs),
+    )
+
+    frames = len(probs)
+    pcm16 = np.arange(frames * VAD_FRAME_SIZE, dtype=np.int16)
+    with client.websocket_connect("/v1/realtime?model=fake-stt") as ws:
+        assert ws.receive_json()["type"] == "session.created"
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcm", "rate": 16000},
+                            "turn_detection": {
+                                "type": "server_vad",
+                                "silence_duration_ms": 160,
+                            },
+                        }
+                    }
+                },
+            }
+        )
+        assert ws.receive_json()["type"] == "session.updated"
+        size = packet_size or len(pcm16)
+        for start in range(0, len(pcm16), size):
+            packet = pcm16[start : start + size]
+            ws.send_json(
+                {
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(packet.tobytes()).decode(),
+                }
+            )
+        completed = 0
+        while completed < 2:
+            evt = ws.receive_json()
+            if evt["type"] == "conversation.item.input_audio_transcription.completed":
+                completed += 1
+
+    assert len(sessions) == 3
+    assert sessions[0].feeds
+    assert sessions[1].feeds
+    first = np.concatenate(sessions[0].feeds)
+    second = np.concatenate(sessions[1].feeds)
+    expected = pcm16.astype(np.float32) / 32768.0
+    np.testing.assert_allclose(first, expected[: 9 * VAD_FRAME_SIZE], rtol=0, atol=1e-7)
+    np.testing.assert_allclose(
+        second, expected[9 * VAD_FRAME_SIZE :], rtol=0, atol=1e-7
+    )
 
 
 def test_realtime_ws_server_vad_idle_during_silence(
@@ -1876,6 +2142,34 @@ def _http_scope(version="2.4"):
 
 
 @pytest.mark.parametrize("version", ["2.3", "2.4"])
+async def test_disconnect_before_first_audio_cancels_inference(monkeypatch, version):
+    waiting = asyncio.Event()
+    broker = MagicMock()
+    handle = broker.submit.return_value
+
+    async def wait_for_audio(handle):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    async def disconnect():
+        await waiting.wait()
+        return {"type": "http.disconnect"}
+
+    monkeypatch.setattr(server, "_preflight_model_load", AsyncMock())
+    monkeypatch.setattr(server, "get_inference_broker", lambda: broker)
+    monkeypatch.setattr(server, "_next_inference_chunk", wait_for_audio)
+    send = AsyncMock()
+    async with asyncio.timeout(5):
+        response = await server.tts_speech(
+            server.SpeechRequest(model="test", input="Hello", stream=True),
+        )
+        await response(_http_scope(version), disconnect, send)
+
+    handle.cancel.assert_called_once()
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("version", ["2.3", "2.4"])
 @pytest.mark.parametrize("after_first", [False, True])
 async def test_disconnect_while_waiting_for_inference(
     monkeypatch, version, after_first
@@ -2205,6 +2499,33 @@ def test_tts_seeded_requests_bypass_both_batch_paths():
         assert not supports(_tts_inference_request(model, seed=0))
 
 
+@pytest.mark.parametrize("model_type", ["custom_voice", "base"])
+def test_qwen_tts_only_batches_single_line_requests(model_type, tmp_path):
+    from mlx_audio.server import TTSExecutionAdapter
+    from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model
+
+    model = Model.__new__(Model)
+    model.config = SimpleNamespace(tts_model_type=model_type)
+    model.speech_tokenizer = SimpleNamespace(has_encoder=True)
+    if model_type == "base":
+        reference = tmp_path / "reference.wav"
+        audio_write(reference, np.zeros(1600, dtype=np.int16), 16000)
+        request = _tts_inference_request(
+            model, ref_audio=str(reference), ref_text="Reference"
+        )
+    else:
+        request = _tts_inference_request(model, voice="Vivian")
+
+    adapter = TTSExecutionAdapter()
+    assert adapter.supports_batch(request)
+    assert adapter.supports_continuous_batch(request) == (model_type == "custom_voice")
+
+    for text in ("Hello!\nHow are you?", "   ", ""):
+        request.payload.request.input = text
+        assert not adapter.supports_batch(request)
+        assert not adapter.supports_continuous_batch(request)
+
+
 @pytest.mark.parametrize("kind", ["tts", "stt"])
 @pytest.mark.parametrize("outcome", ["complete", "cancel", "error"])
 def test_seeded_requests_restore_rng_after_generator_cleanup(
@@ -2394,6 +2715,32 @@ def test_tts_run_batch_joins_bfloat16_chunks():
             sign * np.repeat([8191, 16383], 8),
         )
         assert request.result_queue.get_nowait().kind == "done"
+
+
+def test_tts_run_batch_rejects_only_sequences_without_samples():
+    samples = np.array([100, -200], dtype=np.int16)
+
+    def batch_generate(texts):
+        yield SimpleNamespace(audio=samples, sample_rate=16000, sequence_idx=1)
+        for idx in range(len(texts)):
+            yield SimpleNamespace(
+                audio=mx.zeros((0,)), sample_rate=16000, sequence_idx=idx
+            )
+
+    model = SimpleNamespace(batch_generate=batch_generate)
+    requests = [_tts_inference_request(model, response_format="pcm") for _ in range(2)]
+    server.TTSExecutionAdapter().run_batch(requests)
+
+    empty, valid = requests
+    failure = empty.result_queue.get_nowait()
+    assert failure.kind == "error"
+    assert failure.error.status_code == 400
+    assert failure.error.detail == "No audio generated"
+    assert empty.result_queue.get_nowait().kind == "done"
+    chunk = valid.result_queue.get_nowait()
+    assert chunk.kind == "data"
+    assert chunk.payload == samples.tobytes()
+    assert valid.result_queue.get_nowait().kind == "done"
 
 
 def test_tts_run_batch_uses_generate_config():

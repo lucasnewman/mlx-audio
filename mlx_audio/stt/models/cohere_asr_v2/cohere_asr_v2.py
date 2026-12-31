@@ -482,6 +482,31 @@ class Model(nn.Module):
             {"self": KVCache(), "cross": None} for _ in self.model["decoder"].layers
         ]
 
+    def _decode_chunk(self, prompt, memory, valid, budget):
+        if budget <= 0:
+            return []
+        cache = self.make_cache()
+
+        def step(ids):
+            logits = self.decode(ids, memory, valid, cache)
+            token = mx.argmax(logits[:, -1], axis=-1)
+            mx.async_eval(token)
+            return token
+
+        tokens = []
+        pending = step(mx.array([prompt]))
+        for i in range(budget):
+            current = pending
+            # Queue at most one step ahead before reading the current token.
+            if i + 1 < budget:
+                pending = step(current[:, None])
+            token = int(current.item())
+            if token == self.config.eos_token_id:
+                mx.eval(pending)  # Finish outstanding work before clearing the cache.
+                break
+            tokens.append(token)
+        return tokens
+
     def prompt_tokens(self, language="en", transcript_mode="verbatim"):
         if language not in (
             "auto",
@@ -609,11 +634,10 @@ class Model(nn.Module):
             end = min(position + chunk_size, len(waveform))
             if end < len(waveform):
                 start = end - search_size
-                candidates = range(start, end - window, window)
-                end = min(
-                    candidates,
-                    key=lambda i: float(mx.mean(waveform[i : i + window] ** 2).item()),
-                )
+                # The reference excludes the last window and takes the first tie.
+                windows = waveform[start : end - window].reshape(-1, window)
+                energies = mx.mean(windows**2, axis=1).tolist()
+                end = start + window * energies.index(min(energies))
             features, lengths = self._frontend([waveform[position:end]])
             dtype = self.model["encoder"].subsampler.layers[0].weight.dtype
             features = features.astype(dtype)
@@ -621,15 +645,7 @@ class Model(nn.Module):
                 features, lengths, timestamps=word_timestamps
             )
             memory = self.model["decoder"].proj(encoded)
-            cache, ids, tokens = self.make_cache(), mx.array([prompt]), []
-            for _ in range(budget):
-                logits = self.decode(ids, memory, valid, cache)
-                next_token = mx.argmax(logits[:, -1], axis=-1)
-                token = int(next_token.item())
-                if token == self.config.eos_token_id:
-                    break
-                tokens.append(token)
-                ids = next_token[:, None]
+            tokens = self._decode_chunk(prompt, memory, valid, budget)
             text = self._tokenizer.decode(tokens, skip_special_tokens=True).strip()
             segment = {
                 "start": position / self.sample_rate,

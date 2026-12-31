@@ -8007,6 +8007,12 @@ class TestOmniVoiceGenerate(unittest.TestCase):
 
 
 class TestOmniVoiceCloneUtils(unittest.TestCase):
+    def test_blank_transcript_does_not_add_a_text_prefix(self):
+        from mlx_audio.tts.models.omnivoice.omnivoice import _combine_text
+
+        self.assertEqual(_combine_text("Hello", " \t\n"), _combine_text("Hello"))
+        self.assertEqual(_combine_text("Hello", "  Reference.  "), "Reference. Hello")
+
     def test_remove_silence_matches_omnivoice_gap_policy(self):
         from mlx_audio.tts.models.omnivoice.utils import _remove_silence
 
@@ -8716,6 +8722,36 @@ class TestOmniVoiceIterativeUnmaskBatch(unittest.TestCase):
         )
         return Model(cfg)
 
+    def test_padding_does_not_change_greedy_tokens(self):
+        from mlx_audio.tts.models.omnivoice.generation import iterative_unmask_batch
+        from mlx_audio.tts.models.omnivoice.omnivoice import _pack_batch
+
+        mx.random.seed(42)
+        model = self._make_model()
+
+        def generate(rows):
+            inputs = [
+                model._prepare_inference_inputs(
+                    mx.array([1]), mx.array([2]), target_len, mx.full((ref_len, 8), 3)
+                )
+                for ref_len, target_len in rows
+            ]
+            packed = _pack_batch(
+                inputs,
+                [target_len for _, target_len in rows],
+                model.config.audio_mask_id,
+            )
+            return iterative_unmask_batch(
+                model, packed, num_steps=4, position_temperature=0, t_shift=1.0
+            )[0]
+
+        row = (24, 8)
+        alone = generate([row])
+        # Vary only the conditioned length, then only the guidance target length.
+        for neighbor in [(56, 8), (8, 24)]:
+            with self.subTest(neighbor=neighbor):
+                self.assertTrue(mx.array_equal(generate([row, neighbor]), alone).item())
+
     def test_returns_list_of_correct_shapes(self):
         from mlx_audio.tts.models.omnivoice.generation import iterative_unmask_batch
         from mlx_audio.tts.models.omnivoice.omnivoice import _pack_batch
@@ -8809,6 +8845,40 @@ class TestOmniVoiceGenerateBatch(unittest.TestCase):
 
 
 class TestOmniVoiceBatchEdgeCases(TestOmniVoiceGenerateBatch):
+    def test_long_reference_is_trimmed_only_without_a_transcript(self):
+        from mlx_audio.audio_io import write
+
+        model = self._make_model()
+        sr = model.sample_rate
+        tokenizer = MagicMock()
+        tokenizer.encode.return_value = mx.zeros((1, 2, 8), dtype=mx.int32)
+        tokenizer.decode.return_value = mx.zeros((960,))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "reference.wav"
+            write(str(path), np.full(21 * sr, 0.25, dtype=np.float32), sr)
+            options = dict(
+                ref_audio=path, tokenizer=tokenizer, duration_s=0.04, num_steps=2
+            )
+
+            for transcript, seconds in [("Full transcript", 21), (" \t\n", 10)]:
+                with self.subTest(mode="single", transcript=transcript):
+                    next(model.generate("Hello", ref_text=transcript, **options))
+                    self.assertEqual(
+                        tokenizer.encode.call_args.args[0].shape[1], seconds * sr
+                    )
+
+            with self.subTest(mode="batch"):
+                tokenizer.encode.reset_mock()
+                model.generate_batch(
+                    ["Hello", "Goodbye", "Again"],
+                    ref_text=["", "Full transcript", " \t\n"],
+                    **options,
+                )
+                self.assertEqual(
+                    [call.args[0].shape[1] for call in tokenizer.encode.call_args_list],
+                    [10 * sr, 21 * sr, 10 * sr],
+                )
+
     def test_mismatched_list_lengths_raises(self):
         from mlx_audio.tts.models.omnivoice.omnivoice import _ensure_list
 

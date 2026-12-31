@@ -19,7 +19,7 @@ import uuid
 import warnings
 import webbrowser
 from collections import OrderedDict
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextlib import ExitStack, aclosing, asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -49,6 +49,7 @@ from starlette.types import Message, Receive, Scope, Send
 from mlx_audio.audio_io import read as audio_read
 from mlx_audio.audio_io import write as audio_write
 from mlx_audio.realtime_vad import (
+    VAD_FRAME_SIZE,
     VAD_SAMPLE_RATE,
     ServerVadConfig,
     StreamingVad,
@@ -481,6 +482,12 @@ class STTExecutionAdapter(BaseModelExecutionAdapter):
                 exclude={"model", "seed"}, exclude_none=True
             )
             signature = inspect.signature(stt_model.generate)
+            if (
+                "prompt" in gen_kwargs
+                and "prompt" not in signature.parameters
+                and "initial_prompt" in signature.parameters
+            ):
+                gen_kwargs["initial_prompt"] = gen_kwargs.pop("prompt")
             accepts_extra_kwargs = any(
                 param.kind == inspect.Parameter.VAR_KEYWORD
                 for param in signature.parameters.values()
@@ -854,7 +861,6 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         audio_chunks = []
         sample_rate = None
         generate_kwargs = {
-            "voice": speech_request.voice,
             "speed": speech_request.speed,
             "gender": speech_request.gender,
             "pitch": speech_request.pitch,
@@ -868,6 +874,9 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             **_resolve_max_tokens(model, speech_request),
             "verbose": speech_request.verbose,
         }
+
+        if speech_request.voice is not None:
+            generate_kwargs["voice"] = speech_request.voice
 
         generate = model.generate
         seed = speech_request.seed
@@ -883,16 +892,17 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             for result in results:
                 if request.cancel_event.is_set():
                     break
+                # Empty final markers can encode as a header without audio.
+                if result.audio.size == 0:
+                    continue
 
                 if speech_request.stream:
-                    # An empty final chunk would encode as a header without audio.
-                    if result.audio.size > 0:
-                        self._emit_audio(
-                            request,
-                            speech_request,
-                            result.audio,
-                            result.sample_rate,
-                        )
+                    self._emit_audio(
+                        request,
+                        speech_request,
+                        result.audio,
+                        result.sample_rate,
+                    )
                 else:
                     audio_chunks.append(promote_bfloat16_audio(result.audio))
                     if sample_rate is None:
@@ -972,7 +982,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             if sequence_idx < 0 or sequence_idx >= len(requests):
                 continue
             request = requests[sequence_idx]
-            if request.cancel_event.is_set():
+            if request.cancel_event.is_set() or result.audio.size == 0:
                 continue
             audio_chunks_by_sequence[sequence_idx].append(
                 promote_bfloat16_audio(result.audio)
@@ -1152,6 +1162,24 @@ class _InferenceStreamingResponse(StreamingResponse):
             await self.background()
 
 
+class _SpeechResponse(_InferenceStreamingResponse):
+    """Wait for audio before committing HTTP 200 while watching for disconnects."""
+
+    async def stream_response(self, send: Send) -> None:
+        async with aclosing(self.body_iterator) as chunks:
+            first = await anext(chunks, None)
+            if first is None:
+                raise HTTPException(status_code=400, detail="No audio generated")
+
+            async def audio():
+                yield first
+                async for chunk in chunks:
+                    yield chunk
+
+            self.body_iterator = audio()
+            await super().stream_response(send)
+
+
 async def _await_inference_result(handle: InferenceHandle):
     result = None
     try:
@@ -1246,7 +1274,7 @@ async def tts_speech(payload: SpeechRequest):
         normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
         stream=payload.stream,
     )
-    return _InferenceStreamingResponse(
+    return _SpeechResponse(
         handle,
         media_type=f"audio/{payload.response_format}",
         headers={
@@ -1849,6 +1877,34 @@ def _resample_pcm16_to_rate(
     return np.interp(dst_x, src_x, samples).astype(np.float32)
 
 
+def _split_realtime_append(
+    samples: np.ndarray, vad_samples: np.ndarray, pending_samples: int
+):
+    """Split one append into duration-aligned model/VAD chunks.
+
+    The VAD consumes at most one frame per chunk, so turn boundaries inside a
+    large client append can be applied to the matching audio instead of to the
+    append as a whole. ``samples`` and ``vad_samples`` are resampled separately,
+    so proportional offsets avoid introducing resampling boundary artifacts.
+    """
+    if vad_samples.size == 0:
+        if samples.size:
+            yield samples, vad_samples
+        return
+
+    sample_pos = 0
+    # The first frame may have started in the previous append.
+    for frame_start in range(-pending_samples, vad_samples.size, VAD_FRAME_SIZE):
+        vad_pos = max(0, frame_start)
+        vad_end = min(frame_start + VAD_FRAME_SIZE, vad_samples.size)
+        if vad_end == vad_samples.size:
+            sample_end = samples.size
+        else:
+            sample_end = int(round(samples.size * vad_end / vad_samples.size))
+        yield samples[sample_pos:sample_end], vad_samples[vad_pos:vad_end]
+        sample_pos = sample_end
+
+
 def _resolve_realtime_model_name(requested_model: Optional[str]) -> Optional[str]:
     """Return the requested model ID, or the server-configured default.
 
@@ -1976,6 +2032,40 @@ async def realtime_ws(websocket: WebSocket):
     feeding: bool = False
     preroll: list = []
     preroll_samples: int = 0
+
+    def _remember_preroll(chunk: np.ndarray) -> None:
+        nonlocal preroll_samples
+        if turn_detector is None or turn_config is None:
+            return
+        if chunk.size:
+            preroll.append(chunk)
+            preroll_samples += chunk.size
+
+        # A partial frame may be the start of speech. Keep it in addition to
+        # the lead-in until the VAD classifies the whole frame as silence.
+        if turn_detector.pending_samples:
+            return
+        target = session.input_sample_rate * turn_config.prefix_padding_ms // 1000
+        while preroll and preroll_samples - preroll[0].size >= target:
+            preroll_samples -= preroll.pop(0).size
+        if preroll and preroll_samples > target:
+            preroll[0] = preroll[0][preroll_samples - target :]
+            preroll_samples = target
+
+    async def _feed_samples(chunk: np.ndarray) -> None:
+        if chunk.size == 0:
+            return
+        async with REALTIME_INFERENCE_LOCK:
+            session.feed(chunk)
+
+    async def _flush_preroll() -> None:
+        nonlocal preroll, preroll_samples
+        if preroll:
+            async with REALTIME_INFERENCE_LOCK:
+                for chunk in preroll:
+                    session.feed(chunk)
+        preroll = []
+        preroll_samples = 0
 
     def _new_item_id() -> str:
         return f"item_{uuid.uuid4().hex[:16]}"
@@ -2176,75 +2266,74 @@ async def realtime_ws(websocket: WebSocket):
                 vad_samples = _resample_pcm16_to_rate(
                     pcm16, client_input_rate, VAD_SAMPLE_RATE
                 )
-                async with REALTIME_INFERENCE_LOCK:
-                    # Inline (see drain_deltas): VAD MLX must share the
-                    # transcription thread, or MLX streams collide.
-                    turn_events = turn_detector.process(vad_samples)
 
-                for turn_event in turn_events:
-                    if turn_event.kind is TurnEventKind.SPEECH_STARTED:
-                        # Deltas only flow once a turn opens, so the item is created
-                        # here rather than on the first (possibly silent) append.
-                        if current_item_id is None:
-                            current_item_id = _new_item_id()
+                for model_chunk, vad_chunk in _split_realtime_append(
+                    samples, vad_samples, turn_detector.pending_samples
+                ):
+                    async with REALTIME_INFERENCE_LOCK:
+                        # Inline (see drain_deltas): VAD MLX must share the
+                        # transcription thread, or MLX streams collide.
+                        turn_events = turn_detector.process(vad_chunk)
+
+                    chunk_handled = False
+                    for turn_event in turn_events:
+                        if turn_event.kind is TurnEventKind.SPEECH_STARTED:
+                            # Deltas only flow once a turn opens, so the item is created
+                            # here rather than on the first (possibly silent) append.
+                            if current_item_id is None:
+                                current_item_id = _new_item_id()
+                                await send_event(
+                                    {
+                                        "type": "conversation.item.added",
+                                        "item": {
+                                            "id": current_item_id,
+                                            "object": "realtime.item",
+                                            "type": "message",
+                                            "role": "user",
+                                            "content": [{"type": "input_audio"}],
+                                        },
+                                    }
+                                )
+                            # The VAD confirms speech a few frames after it began; flush
+                            # the buffered lead-in so the model keeps the first phoneme.
+                            await _flush_preroll()
+                            feeding = True
                             await send_event(
                                 {
-                                    "type": "conversation.item.added",
-                                    "item": {
-                                        "id": current_item_id,
-                                        "object": "realtime.item",
-                                        "type": "message",
-                                        "role": "user",
-                                        "content": [{"type": "input_audio"}],
-                                    },
+                                    "type": "input_audio_buffer.speech_started",
+                                    "audio_start_ms": turn_event.audio_ms,
+                                    "item_id": current_item_id,
                                 }
                             )
-                        # The VAD confirms speech a few frames after it began; flush
-                        # the buffered lead-in so the model keeps the first phoneme.
-                        if preroll:
-                            async with REALTIME_INFERENCE_LOCK:
-                                for chunk in preroll:
-                                    session.feed(chunk)
-                            preroll = []
-                            preroll_samples = 0
-                        feeding = True
-                        await send_event(
-                            {
-                                "type": "input_audio_buffer.speech_started",
-                                "audio_start_ms": turn_event.audio_ms,
-                                "item_id": current_item_id,
-                            }
-                        )
+                            await _feed_samples(model_chunk)
+                            chunk_handled = True
+                        else:
+                            await send_event(
+                                {
+                                    "type": "input_audio_buffer.speech_stopped",
+                                    "audio_end_ms": turn_event.audio_ms,
+                                    "item_id": current_item_id,
+                                }
+                            )
+                            if feeding:
+                                await _feed_samples(model_chunk)
+                            await finalize_turn()
+                            turn_detector.reset_turn()
+                            feeding = False
+                            chunk_handled = True
+
+                    if chunk_handled:
+                        continue
+                    if feeding:
+                        await _feed_samples(model_chunk)
                     else:
-                        await send_event(
-                            {
-                                "type": "input_audio_buffer.speech_stopped",
-                                "audio_end_ms": turn_event.audio_ms,
-                                "item_id": current_item_id,
-                            }
-                        )
-                        await finalize_turn()
-                        turn_detector.reset_turn()
-                        feeding = False
+                        # Silence between turns: retain a rolling pre-roll of
+                        # ``prefix_padding_ms`` (the OpenAI lead-in knob) so the next
+                        # onset isn't clipped, and feed the model nothing at all.
+                        _remember_preroll(model_chunk)
 
                 if feeding:
-                    async with REALTIME_INFERENCE_LOCK:
-                        session.feed(samples)
                     await drain_deltas(max_decode_tokens=8)
-                else:
-                    # Silence between turns: retain a rolling pre-roll of
-                    # ``prefix_padding_ms`` (the OpenAI lead-in knob) so the next
-                    # onset isn't clipped, and feed the model nothing at all.
-                    preroll_target = int(
-                        session.input_sample_rate * turn_config.prefix_padding_ms / 1000
-                    )
-                    preroll.append(samples)
-                    preroll_samples += int(samples.shape[0])
-                    while (
-                        len(preroll) > 1
-                        and preroll_samples - int(preroll[0].shape[0]) >= preroll_target
-                    ):
-                        preroll_samples -= int(preroll.pop(0).shape[0])
 
             elif msg_type == "input_audio_buffer.commit":
                 if current_item_id is None:

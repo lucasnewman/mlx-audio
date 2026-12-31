@@ -13,7 +13,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_audio.stt.models.base import STTOutput
-from mlx_audio.stt.utils import _filter_generate_kwargs, load_model, wired_limit
+from mlx_audio.stt.utils import _filter_generate_kwargs, is_tinyasr_source, load_model
 
 
 def parse_args(argv: Optional[List[str]] = None):
@@ -322,9 +322,17 @@ def _transcribe(
     if model is None:
         raise ValueError("Model path or model instance must be provided.")
 
+    gen_kwargs = kwargs.pop("gen_kwargs", None)
+    if gen_kwargs:
+        kwargs.update(gen_kwargs)
+
     if isinstance(model, str):
-        # Load model
-        model = load_model(model)
+        if is_tinyasr_source(model):
+            # Select one pack before downloading. Let a local pack supply its default language.
+            kwargs.setdefault("language", None)
+            model = load_model(model, language=kwargs["language"])
+        else:
+            model = load_model(model)
 
     mx.reset_peak_memory()
     start_time = time.time()
@@ -333,11 +341,6 @@ def _transcribe(
         print(f"\033[94mAudio path:\033[0m {audio}")
         print(f"\033[94mOutput path:\033[0m {output_path}")
         print(f"\033[94mFormat:\033[0m {format}")
-
-    # Handle gen_kwargs (additional generate parameters as JSON)
-    gen_kwargs = kwargs.pop("gen_kwargs", None)
-    if gen_kwargs:
-        kwargs.update(gen_kwargs)
 
     # Add text to kwargs if provided (for forced alignment)
     if text:
