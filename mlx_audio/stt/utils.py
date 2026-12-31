@@ -114,6 +114,7 @@ MODEL_REMAPPING = {
     "voxtral": "voxtral",
     "voxtral_realtime": "voxtral_realtime",
     "vibevoice": "vibevoice_asr",
+    "whisper": "whisper",
     "qwen3_asr": "qwen3_asr",
     "phonon": "phonon",
     "phonon2": "phonon2",

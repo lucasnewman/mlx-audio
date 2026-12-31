@@ -873,7 +873,9 @@ def _make_transcription_audio_buffer():
     return buffer
 
 
-def _post_transcription(client, mock_model_provider, mock_return, *, response_format):
+def _post_transcription(
+    client, mock_model_provider, mock_return, *, response_format, **fields
+):
     mock_stt_model = MagicMock()
     mock_stt_model.generate = MagicMock(return_value=mock_return)
     mock_model_provider.load_model = MagicMock(return_value=mock_stt_model)
@@ -881,7 +883,7 @@ def _post_transcription(client, mock_model_provider, mock_return, *, response_fo
     return client.post(
         "/v1/audio/transcriptions",
         files={"file": ("test.mp3", _make_transcription_audio_buffer(), "audio/mp3")},
-        data={"model": "test_stt_model", "response_format": response_format},
+        data={"model": "test_stt_model", "response_format": response_format, **fields},
     )
 
 
@@ -2181,6 +2183,86 @@ def test_stt_prompt_dropped_for_models_without_prompt(client, mock_model_provide
 
     assert response.status_code == 200
     assert "prompt" not in captured_kwargs
+
+
+@pytest.mark.parametrize(
+    "fields, align_words, granularity",
+    [
+        ({}, False, None),
+        ({"timestamp_granularities[]": "word"}, True, "word"),
+        ({"timestamp_granularities[]": ["word", "segment"]}, True, "word"),
+        ({"timestamp_granularities[]": ["segment", "word"]}, True, "word"),
+        ({"timestamp_granularities": "word"}, True, "word"),
+        ({"timestamp_granularities": ["word", "segment"]}, True, "word"),
+        ({"timestamp_granularities[]": "segment"}, False, "segment"),
+        (
+            {"timestamp_granularities[]": "segment", "word_timestamps": "true"},
+            True,
+            "segment",
+        ),
+    ],
+)
+def test_stt_timestamp_granularities_select_word_alignment(
+    client, mock_model_provider, fields, align_words, granularity
+):
+    def generate(path, *, word_timestamps=False, timestamp_granularities=None):
+        pass
+
+    kwargs = _post_transcription_capturing_kwargs(
+        client, mock_model_provider, generate, fields
+    )
+    assert kwargs["word_timestamps"] is align_words
+    assert kwargs.get("timestamp_granularities") == granularity
+
+
+def test_stt_verbose_word_granularity_preserves_segments(client, mock_model_provider):
+    first = {"word": "Hello", "start": 0.0, "end": 0.5, "probability": 0.99}
+    last = {"word": " world.", "start": 0.8, "end": 1.0}
+    segments = [
+        {"text": "Hello", "words": [first]},
+        {"text": ""},
+        {"text": " world.", "words": [last]},
+    ]
+    payload = {"text": "Hello world.", "segments": segments}
+    response = _post_transcription(
+        client,
+        mock_model_provider,
+        payload,
+        response_format="verbose_json",
+        **{"timestamp_granularities[]": ["word", "segment"]},
+    )
+    assert response.status_code == 200
+    assert response.json() == {**payload, "words": [first, last]}
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"text": "Hi", "segments": [{"text": "Hi"}]},
+        {
+            "text": "Hi",
+            "language": "en",
+            "words": [{"word": "Hi", "start": 0.0, "end": 0.3}],
+        },
+        {
+            "text": "Hi",
+            "segments": [{"text": "Hi", "words": []}],
+            "words": [{"word": "Hi", "start": 0.0, "end": 0.3}],
+        },
+    ],
+)
+def test_stt_verbose_word_granularity_preserves_native_output(
+    client, mock_model_provider, result
+):
+    response = _post_transcription(
+        client,
+        mock_model_provider,
+        result,
+        response_format="verbose_json",
+        timestamp_granularities="word",
+    )
+    assert response.status_code == 200
+    assert response.json() == result
 
 
 def test_stt_word_timestamps_verbose_json_words_passthrough(

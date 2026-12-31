@@ -1347,7 +1347,10 @@ async def stt_transcriptions(
     prompt: Optional[str] = Form(None),
     response_format: str = Form("ndjson"),
     word_timestamps: bool = Form(False),
-    timestamp_granularities: Optional[str] = Form(None),
+    timestamp_granularities: Optional[List[str]] = Form(None),
+    timestamp_granularities_array: Optional[List[str]] = Form(
+        None, alias="timestamp_granularities[]"
+    ),
 ):
     """Transcribe audio using an STT model.
 
@@ -1362,10 +1365,17 @@ async def stt_transcriptions(
     * ``json`` -- ``application/json`` body shaped ``{"text": "..."}``.
     * ``verbose_json`` -- ``application/json`` body with the full payload
       from the underlying model (``text``, ``segments``, ``language``,
-      ...), passed through unchanged.
+      ...). Request ``timestamp_granularities[]=word`` for top-level
+      ``words`` when the model supplies word timings.
 
     See https://platform.openai.com/docs/api-reference/audio/createTranscription
     """
+    # The OpenAI client repeats timestamp_granularities[] for each selection.
+    granularities = (timestamp_granularities or []) + (
+        timestamp_granularities_array or []
+    )
+    # Keep the adapter kwarg scalar. Word alignment also provides segments.
+    granularity = "word" if "word" in granularities else next(iter(granularities), None)
     payload = TranscriptionRequest(
         model=model,
         language=language,
@@ -1380,8 +1390,8 @@ async def stt_transcriptions(
         prefill_step_size=prefill_step_size,
         text=text,
         prompt=prompt,
-        word_timestamps=word_timestamps,
-        timestamp_granularities=timestamp_granularities,
+        word_timestamps=word_timestamps or granularity == "word",
+        timestamp_granularities=granularity,
     )
     audio, sr = await _read_upload(file)
 
@@ -1438,7 +1448,16 @@ async def stt_transcriptions(
             return PlainTextResponse((full.get("text") or "").strip())
         if response_format == "json":
             return JSONResponse({"text": (full.get("text") or "").strip()})
-        # verbose_json: full payload (text, segments, language, ...) as-is
+        # Whisper stores words on each segment. Keep those and any native
+        # top-level words, while making timed words available to SDK clients.
+        if granularity == "word" and full.get("words") is None:
+            groups = [
+                segment["words"]
+                for segment in full.get("segments") or []
+                if isinstance(segment, dict) and isinstance(segment.get("words"), list)
+            ]
+            if groups:
+                full["words"] = [word for group in groups for word in group]
         return JSONResponse(full)
 
     return _InferenceStreamingResponse(

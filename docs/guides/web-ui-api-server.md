@@ -145,9 +145,25 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
 | `max_tokens` | int | `null` | Maximum output tokens. When omitted, the larger of 1024 and the model's own `generate()` default (8192 for Qwen3-ASR) |
 | `stream` | bool | `false` | Stream results as NDJSON |
 | `context` | string | `null` | Hotwords or metadata to guide transcription |
+| `response_format` | string | `ndjson` | Choose `ndjson`, `text`, `json` or `verbose_json` |
+| `word_timestamps` | bool | `false` | Request word alignment from models that support it |
+| `timestamp_granularities[]` | string | `null` | Repeat for `word` and `segment`. The server also accepts `timestamp_granularities` |
 | `verbose` | bool | `false` | Include extra details |
 
 Send `seed` as a multipart form field for repeatable sampling in complete and streamed transcriptions. For models that default to greedy decoding, also send a positive `temperature` to enable sampling. Reuse the same model, audio, settings, response mode, and runtime to repeat the sampling draws.
+
+To read word timings from an OpenAI client, use `response_format="verbose_json"` and
+`timestamp_granularities=["word"]`. With models such as Whisper, the server keeps
+the words on each segment and also returns them in order as `result.words`.
+You can send the same request with curl.
+
+```bash
+curl http://localhost:8000/v1/audio/transcriptions \
+  -F "file=@audio.wav" \
+  -F "model=mlx-community/whisper-tiny-asr-fp16" \
+  -F "response_format=verbose_json" \
+  -F "timestamp_granularities[]=word"
+```
 
 ### Audio Source Separation
 
