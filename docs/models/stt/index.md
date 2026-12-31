@@ -80,3 +80,41 @@ All STT models share the same loading interface:
     - **Speaker diarization built-in**: MOSS-Transcribe-Diarize or VibeVoice-ASR
     - **Word-level alignment**: Qwen3-ForcedAligner
     - **Emotion / event detection**: SenseVoice
+
+## Evaluate transcription accuracy
+
+The evaluation harness reports word error rate (WER) by default. Add `cer` to
+measure character error rate (CER) alongside WER. For example, run the first
+ten English samples from Seed-TTS with both metrics.
+
+```bash
+python -m mlx_audio.stt.eval --model mlx-community/whisper-large-v3-turbo \
+    --limit 10 --metrics wer cer --output-dir results
+```
+
+To evaluate local recordings, supply one row per utterance.
+
+```python
+from mlx_audio.stt.eval import iter_standard_eval_samples, run_stt_wer_eval
+
+samples = iter_standard_eval_samples([
+    {"id": "01", "path": "greeting.wav", "text": "你好世界！"},
+])
+summary = run_stt_wer_eval(
+    "mlx-community/whisper-large-v3-turbo", samples, "greetings",
+    dataset_name="local", language="zh", metrics=["cer"],
+)
+print(summary["wer_micro"], summary["cer_micro"])
+```
+
+Both metrics count substitutions, deletions and insertions after lowercasing,
+removing punctuation except apostrophes and collapsing whitespace. WER splits
+on whitespace. CER counts Unicode code points, including single spaces. If
+the model returns `你好世介` for the example above, WER is 100% and CER is 25%.
+
+`cer.jsonl` records the character counts and error rate for each utterance.
+In `summary.json` and `summary.txt`, micro CER divides total edits by total
+reference characters. Macro CER averages the individual rates. With an empty
+reference, each inserted character counts as one error and the denominator is
+one. To score the same predictions again, reuse the output directory with
+`--skip-existing` or `skip_existing=True`.

@@ -54,8 +54,21 @@ def compute_wer(
 
     n = len(ref_tokens)
     m = len(hyp_tokens)
+
+    # Matching ends contribute no edits. Skip the quadratic work on those
+    # spans, especially when scoring a long transcript character by character.
+    shared = min(n, m)
+    start = end = 0
+    while start < shared and ref_tokens[start] == hyp_tokens[start]:
+        start += 1
+    while end < shared - start and ref_tokens[n - end - 1] == hyp_tokens[m - end - 1]:
+        end += 1
+    if start or end:
+        ref_tokens = ref_tokens[start : n - end]
+        hyp_tokens = hyp_tokens[start : m - end]
+
     # Each cell carries its edit counts, so the final score needs no traceback.
-    previous = [(j, 0, 0, j) for j in range(m + 1)]
+    previous = [(j, 0, 0, j) for j in range(len(hyp_tokens) + 1)]
 
     for i, ref_token in enumerate(ref_tokens, start=1):
         current = [(i, 0, i, 0)]
@@ -79,7 +92,7 @@ def compute_wer(
             current.append(best)
         previous = current
 
-    edits, substitutions, deletions, insertions = previous[m]
+    edits, substitutions, deletions, insertions = previous[-1]
     return WERResult(
         substitutions=substitutions,
         deletions=deletions,
