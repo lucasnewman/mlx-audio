@@ -86,7 +86,7 @@ python -m mlx_audio.tts.generate \
 | `instruct` | `"None"` | Style instruction tag (model-specific) |
 | `duration_s` | `5.0` | Maximum output duration in seconds |
 | `ref_audio` | `None` | Path to reference WAV for voice cloning (any SR) |
-| `ref_text` | `None` | Transcript of the reference recording. Supplying it skips automatic duration trimming so the audio matches the transcript. |
+| `ref_text` | `None` | A nonblank transcript skips automatic duration trimming so the audio matches the transcript. Empty or whitespace-only text counts as missing. |
 | `ref_audio_max_duration_s` | `10.0` | Trim target in seconds for reference files longer than 20 seconds without a transcript. |
 | `num_steps` | `32` | Iterative unmasking steps (4-64; fewer = faster, lower quality) |
 | `guidance_scale` | `2.0` | CFG strength (`0` disables CFG) |

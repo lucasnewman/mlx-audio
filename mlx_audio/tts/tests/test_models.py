@@ -7993,6 +7993,12 @@ class TestOmniVoiceGenerate(unittest.TestCase):
 
 
 class TestOmniVoiceCloneUtils(unittest.TestCase):
+    def test_blank_transcript_does_not_add_a_text_prefix(self):
+        from mlx_audio.tts.models.omnivoice.omnivoice import _combine_text
+
+        self.assertEqual(_combine_text("Hello", " \t\n"), _combine_text("Hello"))
+        self.assertEqual(_combine_text("Hello", "  Reference.  "), "Reference. Hello")
+
     def test_remove_silence_matches_omnivoice_gap_policy(self):
         from mlx_audio.tts.models.omnivoice.utils import _remove_silence
 
@@ -8840,18 +8846,23 @@ class TestOmniVoiceBatchEdgeCases(TestOmniVoiceGenerateBatch):
                 ref_audio=path, tokenizer=tokenizer, duration_s=0.04, num_steps=2
             )
 
-            with self.subTest(mode="single"):
-                next(model.generate("Hello", ref_text="Full transcript", **options))
-                self.assertEqual(tokenizer.encode.call_args.args[0].shape[1], 21 * sr)
+            for transcript, seconds in [("Full transcript", 21), (" \t\n", 10)]:
+                with self.subTest(mode="single", transcript=transcript):
+                    next(model.generate("Hello", ref_text=transcript, **options))
+                    self.assertEqual(
+                        tokenizer.encode.call_args.args[0].shape[1], seconds * sr
+                    )
 
             with self.subTest(mode="batch"):
                 tokenizer.encode.reset_mock()
                 model.generate_batch(
-                    ["Hello", "Goodbye"], ref_text=["", "Full transcript"], **options
+                    ["Hello", "Goodbye", "Again"],
+                    ref_text=["", "Full transcript", " \t\n"],
+                    **options,
                 )
                 self.assertEqual(
                     [call.args[0].shape[1] for call in tokenizer.encode.call_args_list],
-                    [10 * sr, 21 * sr],
+                    [10 * sr, 21 * sr, 10 * sr],
                 )
 
     def test_mismatched_list_lengths_raises(self):

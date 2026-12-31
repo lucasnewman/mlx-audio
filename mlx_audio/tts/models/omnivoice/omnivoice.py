@@ -23,8 +23,9 @@ PackedBatchData = dict[str, mx.array | list[int]]
 
 def _combine_text(text: str, ref_text: Optional[str] = None) -> str:
     """Merge ref_text + text, normalise whitespace and CJK spacing."""
+    ref_text = (ref_text or "").strip()
     if ref_text:
-        full_text = ref_text.strip() + " " + text.strip()
+        full_text = ref_text + " " + text.strip()
     else:
         full_text = text.strip()
     full_text = re.sub(r"[\r\n]+", "", full_text)
@@ -363,7 +364,7 @@ class Model(nn.Module):
                     ref_tokens_list[i] = create_voice_clone_prompt(
                         str(ref_audio_list[i]),
                         tokenizer=tokenizer,
-                        ref_text=ref_text_list[i] or None,
+                        ref_text=ref_text_list[i],
                         max_duration_s=ref_audio_max_duration_s,
                     )
                 else:
@@ -529,7 +530,7 @@ class Model(nn.Module):
                 ref_tokens = create_voice_clone_prompt(
                     str(ref_audio),
                     tokenizer=tokenizer,
-                    ref_text=ref_text or None,
+                    ref_text=ref_text,
                     max_duration_s=ref_audio_max_duration_s,
                 )
             else:
