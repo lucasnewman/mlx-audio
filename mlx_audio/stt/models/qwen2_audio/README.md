@@ -27,6 +27,7 @@ print(result.text)
 ```bash
 mlx_audio.stt.generate --model mlx-community/Qwen2-Audio-7B-Instruct-4bit \
     --audio audio.wav \
+    --output-path - \
     --prompt "Transcribe the audio."
 ```
 

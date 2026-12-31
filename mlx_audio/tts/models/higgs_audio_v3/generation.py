@@ -7,7 +7,6 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_audio.lm.sample_utils import apply_top_k as _apply_top_k_logprobs
-from mlx_audio.lm.sample_utils import apply_top_p as _apply_top_p_logprobs
 
 STOP_CODE = -1
 
@@ -72,10 +71,12 @@ def _apply_top_k(logits: mx.array, top_k: Optional[int]) -> mx.array:
 def _apply_top_p(logits: mx.array, top_p: Optional[float]) -> mx.array:
     if top_p is None or float(top_p) <= 0.0 or float(top_p) >= 1.0:
         return logits
-    logprobs = nn.log_softmax(logits, axis=-1)
-    return _mask_logits_from_logprobs(
-        logits, _apply_top_p_logprobs(logprobs, float(top_p))
-    )
+    order = mx.argsort(-logits, axis=-1)
+    sorted_logits = mx.take_along_axis(logits, order, axis=-1)
+    probs = mx.softmax(sorted_logits.astype(mx.float32), axis=-1)
+    keep = mx.cumsum(probs, axis=-1, inclusive=False) < float(top_p)
+    keep = mx.put_along_axis(mx.zeros_like(keep), order, keep, axis=-1)
+    return mx.where(keep, logits, -mx.inf)
 
 
 def sample_independent(

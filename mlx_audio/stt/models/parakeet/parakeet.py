@@ -347,6 +347,8 @@ class Model(nn.Module):
 
         all_tokens = []
         previous_text = ""
+        previous_token_count = 0
+        end_time = 0.0
 
         for start in tqdm(
             range(0, total_samples, step_samples),
@@ -409,9 +411,17 @@ class Model(nn.Module):
             progress = end / total_samples
             audio_position = end / sample_rate
 
-            # Get start and end times from tokens
-            start_time = all_tokens[0].start if all_tokens else 0.0
-            end_time = all_tokens[-1].end if all_tokens else audio_position
+            # Standalone spaces can settle before the next word. They separate
+            # words in the transcript but should not advance the timestamps.
+            new_tokens = [
+                t for t in settled_tokens[previous_token_count:] if t.text.strip()
+            ]
+            previous_token_count = len(settled_tokens)
+            if new_tokens:
+                start_time = new_tokens[0].start
+                end_time = new_tokens[-1].end
+            else:
+                start_time = end_time
 
             # Get token IDs
             token_ids = [t.id for t in all_tokens]
@@ -560,84 +570,135 @@ class ParakeetTDT(Model):
         hidden_out = hidden_out.astype(feature.dtype)
         cell_out = cell_out.astype(feature.dtype)
 
-        joint_output = self.joint(feature, decoder_output)
-        pred_token = mx.argmax(joint_output[0, 0, :, : self.blank_id + 1]).astype(
+        joint_output = self.joint(feature, decoder_output)[:, 0, 0]
+        pred_token = mx.argmax(joint_output[:, : self.blank_id + 1], axis=-1).astype(
             mx.int32
         )
-        decision = mx.argmax(joint_output[0, 0, :, self.blank_id + 1 :]).astype(
+        decision = mx.argmax(joint_output[:, self.blank_id + 1 :], axis=-1).astype(
             mx.int32
         )
         return pred_token, decision, hidden_out, cell_out
 
-    def decode(self, mel: mx.array) -> list[AlignedResult]:
+    # Greedy decoding steps queued between checks for finished clips. Each check
+    # waits for the GPU, so checking every step leaves it idle; finished clips
+    # keep stepping (masked) until the next check.
+    decode_steps_per_sync: int = 8
+
+    def decode(
+        self, mel: mx.array, lengths: mx.array | None = None
+    ) -> list[AlignedResult]:
         """
-        Generate with skip token logic for the Parakeet model, handling batches and single input. Uses greedy decoding.
+        Greedy TDT decoding of one clip or a padded batch of clips.
         mel: [batch, sequence, mel_dim] or [sequence, mel_dim]
+        lengths: [batch] mel frames in each clip, before padding. Pass it for a
+            padded batch: the encoder then masks the padding, so each clip
+            decodes as it would on its own.
         """
-        batch_size: int = mel.shape[0]
-        if len(mel.shape) == 2:
-            batch_size = 1
+        if mel.ndim == 2:
             mel = mx.expand_dims(mel, 0)
 
-        batch_features, lengths = self.encoder(mel)
-        mx.eval(batch_features, lengths)
+        if lengths is None:
+            features, lengths = self.encoder(mel)
+        else:
+            # Match the encoder's own default length for a clip on its own.
+            lengths = lengths - int(self.encoder_config.mask_padding)
+            features, lengths = self.encoder(mel, lengths, mask_padding=True)
+        mx.eval(features, lengths)
+
+        return self._greedy_decode(features, lengths)
+
+    def _greedy_decode(
+        self, features: mx.array, lengths: mx.array
+    ) -> list[AlignedResult]:
+        """Decode all clips together. Each clip keeps its own frame position,
+        token and decoder state; a clip stops changing once it passes its
+        length. Per clip, the rules are those of NeMo's greedy TDT search."""
+        steps_per_sync = self.decode_steps_per_sync
+        if steps_per_sync <= 0:
+            raise ValueError("decode_steps_per_sync must be positive")
+
+        batch_size, num_frames = features.shape[:2]
+        if num_frames == 0:
+            return [
+                sentences_to_result(tokens_to_sentences([])) for _ in range(batch_size)
+            ]
+
+        lengths = lengths.astype(mx.int32)
+        durations = mx.array(self.durations, dtype=mx.int32)
+        time = mx.zeros((batch_size,), dtype=mx.int32)
+        new_symbols = mx.zeros((batch_size,), dtype=mx.int32)
+        last_token = mx.full((batch_size,), self.blank_id, dtype=mx.int32)
+        hidden, cell = self._make_initial_decoder_state(batch_size, features.dtype)
+        steps = []  # (token, frame, duration, emitted) for every step, each [batch]
+
+        def step():
+            nonlocal time, new_symbols, last_token, hidden, cell
+            active = time < lengths
+            frame = mx.minimum(time, num_frames - 1)
+            feature = mx.take_along_axis(features, frame[:, None, None], axis=1)
+            token, decision, next_hidden, next_cell = self._compiled_tdt_step(
+                feature, last_token[:, None], hidden, cell
+            )
+            duration = durations[decision]
+            emitted = active & (token != self.blank_id)
+            steps.append((token, time, duration, emitted))
+
+            # The prediction network only moves on when a token is emitted.
+            keep = emitted[None, :, None]
+            hidden = mx.where(keep, next_hidden, hidden)
+            cell = mx.where(keep, next_cell, cell)
+            last_token = mx.where(emitted, token, last_token)
+
+            # Zero-duration emissions stay on the frame, at most max_symbols
+            # times in a row before being forced one frame ahead.
+            count = new_symbols + 1
+            stay = duration == 0
+            if self.max_symbols is not None:
+                forced = stay & (count >= self.max_symbols)
+                stay = stay & ~forced
+                duration = duration + forced.astype(mx.int32)
+            time = mx.where(active, time + duration, time)
+            new_symbols = mx.where(active & stay, count, 0)
+
+        # Queue the next block of steps before reading whether the last block
+        # finished, so the GPU never waits for Python.
+        previous_done = None
+        while True:
+            for _ in range(steps_per_sync):
+                step()
+            done = mx.logical_not(mx.any(time < lengths))
+            mx.async_eval(done, time, new_symbols, last_token, hidden, cell)
+            if previous_done is not None and previous_done.item():
+                break
+            previous_done = done
+
+        columns = [mx.stack(column, axis=1) for column in zip(*steps)]
+        mx.eval(columns)
+        tokens, frames, step_durations, emitted = (c.tolist() for c in columns)
 
         results = []
         for b in range(batch_size):
-            features = batch_features[b : b + 1]
-            max_length = int(lengths[b])
-
-            last_token = self.blank_id
             hypothesis = []
-
-            time = 0
-            new_symbols = 0
-            decoder_hidden = self._make_initial_decoder_state(1, features.dtype)
-
-            while time < max_length:
-                feature = features[:, time : time + 1]
-
-                current_token = mx.array([[last_token]], dtype=mx.int32)
-                pred_token, decision, hidden, cell = self._compiled_tdt_step(
-                    feature, current_token, decoder_hidden[0], decoder_hidden[1]
+            for token, frame, duration, emit in zip(
+                tokens[b], frames[b], step_durations[b], emitted[b]
+            ):
+                if not emit or tokenizer.is_special_token(token, self.vocabulary):
+                    continue
+                hypothesis.append(
+                    AlignedToken(
+                        token,
+                        start=frame
+                        * self.encoder_config.subsampling_factor
+                        / self.preprocessor_config.sample_rate
+                        * self.preprocessor_config.hop_length,
+                        duration=duration
+                        * self.encoder_config.subsampling_factor
+                        / self.preprocessor_config.sample_rate
+                        * self.preprocessor_config.hop_length,
+                        text=tokenizer.decode([token], self.vocabulary),
+                    )
                 )
-                mx.eval(pred_token, decision, hidden, cell)
-
-                pred_token_i = int(pred_token)
-                decision_i = int(decision)
-                duration_i = self.durations[decision_i]
-
-                if pred_token_i != self.blank_id:
-                    last_token = pred_token_i
-                    decoder_hidden = (hidden, cell)
-                    if not tokenizer.is_special_token(last_token, self.vocabulary):
-                        hypothesis.append(
-                            AlignedToken(
-                                last_token,
-                                start=time
-                                * self.encoder_config.subsampling_factor
-                                / self.preprocessor_config.sample_rate
-                                * self.preprocessor_config.hop_length,
-                                duration=duration_i
-                                * self.encoder_config.subsampling_factor
-                                / self.preprocessor_config.sample_rate
-                                * self.preprocessor_config.hop_length,
-                                text=tokenizer.decode([last_token], self.vocabulary),
-                            )
-                        )
-
-                time += duration_i
-                new_symbols += 1
-
-                if duration_i != 0:
-                    new_symbols = 0
-                else:
-                    if self.max_symbols is not None and self.max_symbols <= new_symbols:
-                        time += 1
-                        new_symbols = 0
-
-            result = sentences_to_result(tokens_to_sentences(hypothesis))
-            results.append(result)
+            results.append(sentences_to_result(tokens_to_sentences(hypothesis)))
 
         return results
 
@@ -782,14 +843,15 @@ class ParakeetCTC(Model):
             hypothesis = []
             token_boundaries = []
             prev_token = -1
+            prev_frame = -1
 
             for t, token_id in enumerate(best_tokens):
                 token_idx = int(token_id)
 
-                if token_idx == len(self.vocabulary):
-                    continue
-
-                if token_idx == prev_token:
+                # A blank between two equal labels makes them separate tokens
+                repeated = token_idx == prev_frame
+                prev_frame = token_idx
+                if repeated or token_idx == len(self.vocabulary):
                     continue
 
                 if prev_token != -1 and not tokenizer.is_special_token(
@@ -826,7 +888,7 @@ class ParakeetCTC(Model):
             if prev_token != -1 and not tokenizer.is_special_token(
                 prev_token, self.vocabulary
             ):
-                last_non_blank = features_len - 1
+                last_non_blank = token_boundaries[-1][0]
                 for t in range(features_len - 1, token_boundaries[-1][0], -1):
                     if int(best_tokens[t]) != len(self.vocabulary):
                         last_non_blank = t

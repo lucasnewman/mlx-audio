@@ -15,10 +15,10 @@ _APOSTROPHES = {
 
 
 def normalize_for_wer(text: str) -> str:
-    """Normalize English text for Seed-TTS-style WER scoring.
+    """Normalize text for Seed-TTS-style WER scoring.
 
-    This intentionally keeps normalization small: lowercase, remove punctuation,
-    preserve apostrophes in contractions, and collapse whitespace.
+    Remove punctuation while preserving apostrophes in contractions, lowercase
+    the text, normalize it to NFC, and collapse whitespace.
     """
     if not text:
         return ""
@@ -35,5 +35,6 @@ def normalize_for_wer(text: str) -> str:
             continue
         chars.append(char)
 
-    normalized = "".join(chars).lower()
+    # Lowercasing can create new sequences that compose in NFC.
+    normalized = unicodedata.normalize("NFC", "".join(chars).lower())
     return _WHITESPACE_RE.sub(" ", normalized).strip()

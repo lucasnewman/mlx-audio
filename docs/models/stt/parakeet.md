@@ -35,7 +35,7 @@ result = model.generate("audio.wav")
 print(f"Text: {result.text}")
 ```
 
-### Sentence and Word Timestamps
+### Sentence Timestamps
 
 ```python
 result = model.generate("audio.wav")

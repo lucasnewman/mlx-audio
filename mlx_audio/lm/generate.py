@@ -34,8 +34,8 @@ def wired_limit(model: nn.Module, streams: Optional[List[mx.Stream]] = None):
     if model_bytes > 0.9 * max_rec_size:
         warnings.warn(
             "Generating with a model that requires "
-            f"{model_bytes / 1 << 30:.2f} GB, close to the maximum recommended "
-            f"size of {max_rec_size / 1 << 30:.2f} GB. This can be slow; see the "
+            f"{model_bytes / 2**30:.2f} GB, close to the maximum recommended "
+            f"size of {max_rec_size / 2**30:.2f} GB. This can be slow; see the "
             "MLX documentation on tuning the wired limit.",
             stacklevel=2,
         )

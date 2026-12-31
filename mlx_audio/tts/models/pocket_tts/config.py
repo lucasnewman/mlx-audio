@@ -57,6 +57,7 @@ class FlowLMConfig(BaseModelArgs):
     weights_path: Optional[str] = None
     ldim: Optional[int] = None
     time_rms_norm: str = "rms_var"
+    flow_type: str = "lsd"
 
     @classmethod
     def from_dict(cls, config: dict[str, Any]) -> "FlowLMConfig":
@@ -85,6 +86,7 @@ class FlowLMConfig(BaseModelArgs):
             weights_path=config.get("weights_path"),
             ldim=config.get("ldim"),
             time_rms_norm=config.get("time_rms_norm", "rms_var"),
+            flow_type=config.get("flow_type", "lsd"),
         )
 
 
@@ -151,6 +153,7 @@ class MimiConfig(BaseModelArgs):
     weights_path: Optional[str] = None
     encoder_enabled: bool = True
     gelu: str = "tanh"
+    decoder_dimension: int | None = None
 
     @classmethod
     def from_dict(cls, config: dict[str, Any]) -> "MimiConfig":
@@ -183,6 +186,7 @@ class MimiConfig(BaseModelArgs):
             weights_path=config.get("weights_path"),
             encoder_enabled=config.get("encoder_enabled", True),
             gelu=config.get("gelu", "tanh"),
+            decoder_dimension=config.get("decoder_dimension"),
         )
 
 

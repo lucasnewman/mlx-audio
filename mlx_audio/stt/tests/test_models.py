@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import ANY, MagicMock, PropertyMock, patch
+from unittest.mock import ANY, MagicMock, PropertyMock, call, patch
 
 import mlx.core as mx
 import numpy as np
@@ -135,7 +135,10 @@ class TestWhisperModel(unittest.TestCase):
                 path_or_hf_repo="mlx-community/whisper-tiny-asr-fp16", dtype=mx.float32
             )
 
-        load_processor.assert_called_once_with("dummy_path")
+        self.assertEqual(
+            [c.args[0] for c in load_processor.call_args_list],
+            ["dummy_path", "openai/whisper-tiny", "openai/whisper-tiny"],
+        )
         self.assertIsNone(model_instance._processor)
 
         self.assertIsInstance(model_instance, self.Model)
@@ -146,6 +149,114 @@ class TestWhisperModel(unittest.TestCase):
         mock_open.assert_any_call("dummy_path/config.json", "r")
         self.assertGreaterEqual(mock_open.call_count, 1)
         mock_mx_load.assert_called_once_with("dummy_path/weights.safetensors")
+
+    def test_post_load_hook_prefers_checkpoint_processor(self):
+        with tempfile.TemporaryDirectory() as model_path:
+            for n_vocab in (51866, 52000):
+                model = SimpleNamespace(dims=SimpleNamespace(n_vocab=n_vocab))
+                processor = SimpleNamespace(tokenizer=range(51866))
+                with (
+                    self.subTest(n_vocab=n_vocab),
+                    patch(
+                        "transformers.WhisperProcessor.from_pretrained",
+                        return_value=processor,
+                    ) as load_processor,
+                ):
+                    self.Model.post_load_hook(model, Path(model_path))
+                    load_processor.assert_called_once_with(model_path)
+                    self.assertIs(model._processor, processor)
+
+    def test_post_load_hook_falls_back_to_canonical_processor(self):
+        cases = {
+            51864: "openai/whisper-tiny.en",
+            51865: "openai/whisper-tiny",
+            51866: "openai/whisper-large-v3",
+        }
+        with tempfile.TemporaryDirectory() as model_path:
+            for n_vocab, repo in cases.items():
+                with self.subTest(n_vocab=n_vocab):
+                    model = SimpleNamespace(dims=SimpleNamespace(n_vocab=n_vocab))
+                    processor = SimpleNamespace(tokenizer=range(n_vocab))
+                    with patch(
+                        "transformers.WhisperProcessor.from_pretrained",
+                        side_effect=[OSError("missing"), processor],
+                    ) as load_processor:
+                        self.Model.post_load_hook(model, Path(model_path))
+
+                    self.assertEqual(
+                        [c.args[0] for c in load_processor.call_args_list],
+                        [model_path, repo],
+                    )
+                    self.assertTrue(
+                        load_processor.call_args_list[1].kwargs["local_files_only"]
+                    )
+                    self.assertIs(model._processor, processor)
+
+    def test_post_load_hook_uses_cached_turbo_before_downloading(self):
+        canonical = "openai/whisper-large-v3"
+        turbo = "openai/whisper-large-v3-turbo"
+        # Transformers can return a one-token tokenizer for a config-only cache.
+        partial = SimpleNamespace(tokenizer={"<|endoftext|>": 0})
+        for cached, misses in (
+            (True, [OSError("missing"), ValueError("incomplete cache")]),
+            (False, [OSError("missing"), ValueError("incomplete cache"), OSError()]),
+            (True, [OSError("missing"), partial]),
+            (False, [partial, partial, partial]),
+        ):
+            model = SimpleNamespace(dims=SimpleNamespace(n_vocab=51866))
+            processor = SimpleNamespace(tokenizer=range(51866))
+            with (
+                self.subTest(cached=cached, misses=misses),
+                tempfile.TemporaryDirectory() as model_path,
+                patch(
+                    "transformers.WhisperProcessor.from_pretrained",
+                    side_effect=[*misses, processor],
+                ) as load_processor,
+            ):
+                self.Model.post_load_hook(model, Path(model_path))
+                expected = [
+                    call(model_path),
+                    call(canonical, local_files_only=True),
+                    call(turbo, local_files_only=True),
+                ]
+                if not cached:
+                    expected.append(call(canonical))
+                self.assertEqual(load_processor.call_args_list, expected)
+                self.assertIs(model._processor, processor)
+
+    def test_post_load_hook_rejects_wrong_final_processor_vocabulary(self):
+        model = SimpleNamespace(dims=SimpleNamespace(n_vocab=51865))
+        wrong = SimpleNamespace(tokenizer=range(51864))
+        with (
+            tempfile.TemporaryDirectory() as model_path,
+            patch(
+                "transformers.WhisperProcessor.from_pretrained",
+                side_effect=[OSError("missing"), OSError("not cached"), wrong],
+            ) as load_processor,
+            pytest.warns(UserWarning, match="51864.*51865"),
+        ):
+            self.Model.post_load_hook(model, Path(model_path))
+        self.assertEqual(load_processor.call_args, call("openai/whisper-tiny"))
+        self.assertIsNone(model._processor)
+
+    def test_post_load_hook_keeps_none_when_no_processor_available(self):
+        with tempfile.TemporaryDirectory() as model_path:
+            for n_vocab, calls in ((51865, 3), (51866, 4), (52000, 1)):
+                with self.subTest(n_vocab=n_vocab):
+                    model = SimpleNamespace(dims=SimpleNamespace(n_vocab=n_vocab))
+                    with (
+                        patch(
+                            "transformers.WhisperProcessor.from_pretrained",
+                            side_effect=OSError("offline"),
+                        ) as load_processor,
+                        pytest.warns(
+                            UserWarning, match="Could not load WhisperProcessor"
+                        ),
+                    ):
+                        self.Model.post_load_hook(model, Path(model_path))
+
+                    self.assertEqual(load_processor.call_count, calls)
+                    self.assertIsNone(model._processor)
 
     @patch("mlx_audio.stt.models.whisper.whisper.pad_or_trim")
     @patch("mlx_audio.stt.models.whisper.whisper.tqdm.tqdm")
@@ -1219,6 +1330,44 @@ class TestGLMASRModel(unittest.TestCase):
         self.assertEqual(
             sanitized["audio_encoder.whisper.conv1.weight"].shape, (256, 3, 80)
         )
+
+    def test_preprocess_audio_uses_periodic_hann_window(self):
+        """GLM-ASR's official processor uses WhisperFeatureExtractor, whose Hann
+        window is periodic (transformers ``window_function(n_fft, "hann")``)."""
+        from mlx_audio.utils import mel_filters
+
+        model = self.GLMASRModel(self.model_config)
+        n_fft, hop, n_mels = 400, 160, self.whisper_config.num_mel_bins
+        rng = np.random.default_rng(0)
+        t = np.arange(16000) / 16000
+        audio = (
+            0.5 * np.sin(2 * np.pi * 440 * t)
+            + 0.3 * np.sin(2 * np.pi * 3000 * t)
+            + 0.05 * rng.standard_normal(t.size)
+        ).astype(np.float32)
+
+        def reference(window):
+            x = np.pad(audio.astype(np.float64), n_fft // 2, mode="reflect")
+            n_frames = 1 + (x.size - n_fft) // hop
+            frames = np.stack([x[i * hop : i * hop + n_fft] for i in range(n_frames)])
+            power = np.abs(np.fft.rfft(frames * window, axis=-1)) ** 2
+            filters = np.asarray(
+                mel_filters(
+                    model.sample_rate, n_fft, n_mels, norm="slaney", mel_scale=None
+                ),
+                np.float64,
+            )
+            log_spec = np.log10(np.maximum(power @ filters.T, 1e-10))[:-1]
+            log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
+            return (log_spec + 4.0) / 4.0
+
+        actual = np.asarray(model._preprocess_audio(mx.array(audio)))[0]
+
+        n = np.arange(n_fft)
+        periodic = 0.5 - 0.5 * np.cos(2 * np.pi * n / n_fft)
+        symmetric = 0.5 - 0.5 * np.cos(2 * np.pi * n / (n_fft - 1))
+        np.testing.assert_allclose(actual, reference(periodic), atol=1e-3)
+        self.assertFalse(np.allclose(actual, reference(symmetric), atol=1e-2))
 
     def test_model_forward_pass(self):
         """Test basic model forward pass."""

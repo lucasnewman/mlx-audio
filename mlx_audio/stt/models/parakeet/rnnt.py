@@ -55,7 +55,8 @@ class LSTM(nn.Module):
     def __call__(
         self, x: mx.array, h_c: tuple[mx.array, mx.array] | None = None
     ) -> tuple[mx.array, tuple[mx.array, mx.array]]:
-        if self.batch_first:
+        # mlx.nn.LSTM takes (batch, time, features) and steps along time.
+        if not self.batch_first:
             x = mx.transpose(x, (1, 0, 2))
 
         if h_c is None:
@@ -73,10 +74,10 @@ class LSTM(nn.Module):
 
             all_h_steps, all_c_steps = layer(outputs, hidden=h[i], cell=c[i])
             outputs = all_h_steps
-            next_h.append(all_h_steps[-1])
-            next_c.append(all_c_steps[-1])
+            next_h.append(all_h_steps[:, -1])
+            next_c.append(all_c_steps[:, -1])
 
-        if self.batch_first:
+        if not self.batch_first:
             outputs = mx.transpose(outputs, (1, 0, 2))
 
         final_h = mx.stack(next_h, axis=0)

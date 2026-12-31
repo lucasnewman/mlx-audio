@@ -34,3 +34,34 @@ def test_currency_singular_through_pipeline():
     # "one dollar and fifty cents", not "one dollars and fifty cents".
     pp = TextPreprocessor(remove_punctuation=False, lowercase=False)
     assert pp("It costs $1.50 today.") == "It costs one dollar and fifty cents today."
+
+
+@pytest.mark.parametrize(
+    ("input_text", "expected"),
+    [
+        ("$1.5 million was raised", "one point five million dollars was raised"),
+        ("$2 billion", "two billion dollars"),
+        ("$1.05 trillion", "one point zero five trillion dollars"),
+        ("€3 Million", "three Million euros"),
+        ("£1,500 thousand", "fifteen hundred thousand pounds"),
+        ("a $3 million-dollar home", "a three million-dollar home"),
+        ("$2 million dollars", "two million dollars"),
+        ("$2.5k", "two point five thousand dollars"),
+        ("$4bn", "four billion dollars"),
+        # Unchanged: uppercase suffixes and amounts without a scale.
+        ("$2.5M", "two point five million dollars"),
+        ("$85 K", "eighty-five thousand dollars"),
+        ("$5 more", "five dollars more"),
+        ("$5 millionaires", "five dollars millionaires"),
+    ],
+)
+def test_expand_currency_keeps_the_scale_with_the_number(input_text, expected):
+    assert expand_currency(input_text) == expected
+
+
+def test_scaled_currency_through_pipeline():
+    pp = TextPreprocessor(keep_punctuation=".!?")
+    assert (
+        pp("The company raised $1.5 million.")
+        == "the company raised one point five million dollars."
+    )

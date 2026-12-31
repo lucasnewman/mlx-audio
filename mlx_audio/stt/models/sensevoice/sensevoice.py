@@ -555,11 +555,11 @@ class SenseVoiceSmall(nn.Module):
     def sanitize(weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
         new_weights = {}
         for k, v in weights.items():
-            new_key = k
-            new_key = new_key.replace("ctc.ctc_lo.", "ctc_lo.")
-
-            if "fsmn_block.weight" in new_key and v.ndim == 3:
-                v = v.transpose(0, 2, 1)
+            new_key = k.replace("ctc.ctc_lo.", "ctc_lo.")
+            # Depthwise Conv1d uses (channels, 1, kernel) in PyTorch and
+            # (channels, kernel, 1) in MLX.
+            if k.endswith("fsmn_block.weight") and v.ndim == 3 and v.shape[1] == 1:
+                v = v.swapaxes(1, 2)
 
             new_weights[new_key] = v
         return new_weights

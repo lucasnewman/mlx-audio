@@ -314,7 +314,7 @@ class AudioEncoderV2(nn.Module):
         mask = make_non_pad_mask(x_len)
         mask_pad = mx.expand_dims(mask, axis=-1)  # (B, T, 1)
         mask = mask_to_bias(mask, x.dtype)
-        mask = mx.expand_dims(mask, axis=1)  # (B, 1, T)
+        mask = mx.expand_dims(mask, axis=(1, 2))  # (B, 1, 1, T)
 
         for block in self.blocks:
             x = block(x, mask, mask_pad, self._freqs_cis)
@@ -454,6 +454,8 @@ class S3TokenizerV2(nn.Module):
                     )
 
                     segment_idx += 1
+                    if end == audio_mel_len:
+                        break
                     start += frames_per_stride
 
                 # Update total_segments

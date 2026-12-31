@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -18,6 +19,7 @@ from mlx_audio.codec.models.mimi.modules.transformer import (
     ProjectedTransformer,
     TransformerConfig,
 )
+from mlx_audio.lm.models.cache import RotatingKVCache
 
 from .config import MimiConfig
 
@@ -58,6 +60,7 @@ class MimiAdapter(nn.Module):
         encoder_frame_rate: float,
         sample_rate: int,
         channels: int,
+        dimension: int,
         encoder_transformer: ProjectedTransformer | None,
         decoder_transformer: ProjectedTransformer,
     ):
@@ -71,7 +74,7 @@ class MimiAdapter(nn.Module):
         self.sample_rate = sample_rate
         self.channels = channels
         self.encoder_frame_rate = encoder_frame_rate
-        self.dimension = decoder_transformer.transformer.cfg.d_model
+        self.dimension = dimension
 
         if encoder_frame_rate != frame_rate:
             if encoder_frame_rate <= frame_rate:
@@ -101,7 +104,12 @@ class MimiAdapter(nn.Module):
         self.encoder_cache = (
             self.encoder_transformer.make_cache() if encoder is not None else []
         )
+        # Upsampled frames contain multiple rows. RotatingKVCache keeps
+        # context - 1 past rows plus the entire new block in temporal order.
+        context = decoder_transformer.transformer.cfg.context
         self.decoder_cache = self.decoder_transformer.make_cache()
+        if context and encoder_frame_rate > frame_rate:
+            self.decoder_cache = [RotatingKVCache(context) for _ in self.decoder_cache]
 
     @property
     def frame_size(self) -> int:
@@ -175,7 +183,15 @@ class MimiAdapter(nn.Module):
 
     def decode_step(self, latent: mx.array) -> mx.array:
         emb = self._to_encoder_framerate_step(latent)
-        emb = self.decoder_transformer(emb, cache=self.decoder_cache)[0]
+        # All layers share positions and context. Build this mask once.
+        mask = None
+        if self.decoder_cache and isinstance(self.decoder_cache[0], RotatingKVCache):
+            cache = self.decoder_cache[0]
+            rows = emb.shape[-1]
+            past = min(cache.offset, cache.max_size - 1)
+            delta = mx.arange(rows)[:, None] - mx.arange(-past, rows)[None, :]
+            mask = mx.where((delta >= 0) & (delta < cache.max_size), 0.0, -1e9)
+        emb = self.decoder_transformer(emb, cache=self.decoder_cache, mask=mask)[0]
         return self.decoder.step(emb)
 
     @classmethod
@@ -196,7 +212,10 @@ class MimiAdapter(nn.Module):
             compress=config.seanet.compress,
         )
         encoder = SeanetEncoder(seanet_cfg) if config.encoder_enabled else None
-        decoder = SeanetDecoder(seanet_cfg)
+        # Small Phonon upsamples at full width, then projects down before
+        # the decoder transformer and keeps that width through SEANet.
+        decoder_dim = config.decoder_dimension or seanet_cfg.dimension
+        decoder = SeanetDecoder(replace(seanet_cfg, dimension=decoder_dim))
 
         transformer_cfg = TransformerConfig(
             d_model=config.transformer.d_model,
@@ -235,7 +254,7 @@ class MimiAdapter(nn.Module):
         decoder_transformer = ProjectedTransformer(
             transformer_cfg,
             input_dim=config.transformer.input_dimension,
-            output_dims=output_dims,
+            output_dims=[decoder_dim] if config.decoder_dimension else output_dims,
         )
         quantizer = DummyQuantizer(
             dimension=config.quantizer.dimension,
@@ -250,6 +269,7 @@ class MimiAdapter(nn.Module):
             encoder_frame_rate=encoder_frame_rate,
             sample_rate=config.sample_rate,
             channels=config.channels,
+            dimension=config.seanet.dimension,
             encoder_transformer=encoder_transformer,
             decoder_transformer=decoder_transformer,
         )

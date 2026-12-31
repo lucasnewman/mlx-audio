@@ -403,6 +403,9 @@ class Model(nn.Module):
         if (
             mel.shape[0] == 1
             and self.encoder_config.att_context_style == "chunked_limited"
+            and not self._fits_offline(
+                (mel.shape[1] - 1) * self.preprocessor_config.hop_length
+            )
         ):
             from .streaming import stream_encode
 
@@ -452,7 +455,7 @@ class Model(nn.Module):
                 print(result.text)
             return result
 
-        if chunk_duration is None:
+        if chunk_duration is None or self._fits_offline(audio_data.shape[0]):
             mel = log_mel_spectrogram(audio_data, self.preprocessor_config)
             result = self.decode(
                 mel, language=language, att_context_size=att_context_size
@@ -550,6 +553,12 @@ class Model(nn.Module):
     # long-form buffered setting (10 s left, 10 s chunk, 5 s right).
     OFFLINE_MAX_SECONDS = 60.0
     LONG_FORM_CONTEXT = (125, 125, 62)
+
+    def _fits_offline(self, num_samples: int) -> bool:
+        return (
+            num_samples
+            <= self.OFFLINE_MAX_SECONDS * self.preprocessor_config.sample_rate
+        )
 
     def _generate_buffered(self, audio_data, language, att_context_size):
         language = language or self.default_language

@@ -4,7 +4,6 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_audio.lm.sample_utils import apply_top_k as _apply_top_k_logprobs
-from mlx_audio.lm.sample_utils import apply_top_p as _apply_top_p_logprobs
 
 
 def _mask_logits_from_logprobs(logits: mx.array, logprobs: mx.array) -> mx.array:
@@ -21,19 +20,19 @@ def apply_repetition_penalty(
     if previous_token_ids.size == 0:
         return logits
 
-    scores = logits
+    previous = previous_token_ids
     vocab_size = logits.shape[-1]
-    previous = previous_token_ids.astype(mx.int32)
-    previous = mx.where(previous < 0, 0, previous)
-    previous = mx.where(previous >= vocab_size, 0, previous)
-
-    one_hot = mx.any(mx.eye(vocab_size, dtype=mx.bool_)[previous], axis=-2)
+    sentinel = mx.array(vocab_size)
+    valid = (previous >= 0) & (previous < sentinel)
+    indices = mx.where(valid, previous, sentinel).astype(mx.int32)
+    seen = mx.zeros((*indices.shape[:-1], vocab_size + 1), dtype=mx.bool_)
+    seen = mx.put_along_axis(seen, indices, mx.array(True), axis=-1)[..., :-1]
     penalized = mx.where(
-        scores < 0,
-        scores * float(repetition_penalty),
-        scores / float(repetition_penalty),
+        logits > 0,
+        logits / float(repetition_penalty),
+        logits * float(repetition_penalty),
     )
-    return mx.where(one_hot, penalized, scores)
+    return mx.where(seen, penalized, logits)
 
 
 def apply_top_k(logits: mx.array, top_k: int | None) -> mx.array:
@@ -47,9 +46,12 @@ def apply_top_k(logits: mx.array, top_k: int | None) -> mx.array:
 def apply_top_p(logits: mx.array, top_p: float | None) -> mx.array:
     if top_p is None or float(top_p) <= 0.0 or float(top_p) >= 1.0:
         return logits
-    logprobs = nn.log_softmax(logits, axis=-1)
-    filtered_logprobs = _apply_top_p_logprobs(logprobs, float(top_p))
-    return _mask_logits_from_logprobs(logits, filtered_logprobs)
+    order = mx.argsort(-logits, axis=-1)
+    sorted_logits = mx.take_along_axis(logits, order, axis=-1)
+    probs = mx.softmax(sorted_logits.astype(mx.float32), axis=-1)
+    keep = mx.cumsum(probs, axis=-1, inclusive=False) < float(top_p)
+    keep = mx.put_along_axis(mx.zeros_like(keep), order, keep, axis=-1)
+    return mx.where(keep, logits, -mx.inf)
 
 
 def sample_next_token(

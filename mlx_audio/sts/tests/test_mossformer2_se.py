@@ -3,6 +3,7 @@
 import unittest
 
 import mlx.core as mx
+import numpy as np
 
 
 class TestMossFormer2SEConfig(unittest.TestCase):
@@ -383,6 +384,106 @@ class TestMetalKernelGates(unittest.TestCase):
             out = dw.depthwise_conv1d(x, weight, padding=padding, groups=channels)
 
         self.assertTrue(mx.allclose(out, expected))
+
+
+class TestSegmentedDecoding(unittest.TestCase):
+    """Window reassembly covers every sample when processing is identity."""
+
+    def setUp(self):
+        from mlx_audio.sts.models.mossformer2_se.config import MossFormer2SEConfig
+        from mlx_audio.sts.models.mossformer2_se.model import MossFormer2SEModel
+
+        self.model = MossFormer2SEModel(MossFormer2SEConfig(), model=object())
+        self.model._process_chunk = lambda audio, window, length: audio
+        self.sr = self.model.config.sample_rate
+
+    def signals(self, n):
+        ramp = (np.arange(n) % 2048 - 1024) / 1024.0
+        return {"constant": np.full(n, 0.5), "ramp": ramp}
+
+    def check(self, decode, lengths):
+        for n in lengths:
+            for name, x in self.signals(n).items():
+                with self.subTest(samples=n, signal=name):
+                    y = decode(x.reshape(1, -1))
+                    self.assertEqual(y.shape, (n,))
+                    self.assertEqual(np.max(np.abs(y - x)), 0.0)
+
+    def test_segmented_lengths(self):
+        sr = self.sr
+        lengths = [21 * sr, 22 * sr, 22 * sr - 1, 22 * sr + 1, 47 * sr // 2]
+        lengths += [25 * sr, 58 * sr]
+        self.check(self.model._decode_one_audio, lengths)
+
+    def test_chunked_lengths(self):
+        sr = self.sr
+        lengths = [3 * sr, 61 * sr, 61 * sr + sr // 4, 62 * sr, 121 * sr // 2]
+        self.check(self.model._decode_chunked, lengths)
+
+
+class TestQuantizedLoading(unittest.TestCase):
+    """Both loading paths restore the quantized layers of a checkpoint."""
+
+    def test_load_and_from_pretrained(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        import mlx.nn as nn
+        from mlx.utils import tree_flatten
+
+        from mlx_audio.sts import load
+        from mlx_audio.sts.models.mossformer2_se import model as mossformer2_se
+
+        class TinyMossFormer2SE(nn.Module):
+            def __init__(self, config=None):
+                super().__init__()
+                self.model = nn.Sequential(nn.Linear(64, 64), nn.LayerNorm(64))
+
+        quantization = {"bits": 4, "group_size": 64}
+        source = TinyMossFormer2SE()
+        nn.quantize(source, **quantization)
+        expected = dict(tree_flatten(source.parameters()))
+        config = {"model_type": "mossformer2_se", "quantization_config": quantization}
+
+        with (
+            tempfile.TemporaryDirectory() as path,
+            mock.patch.object(mossformer2_se, "MossFormer2SE", TinyMossFormer2SE),
+        ):
+            (Path(path) / "config.json").write_text(json.dumps(config))
+            mx.save_safetensors(str(Path(path) / "model.safetensors"), expected)
+
+            loaders = (load, mossformer2_se.MossFormer2SEModel.from_pretrained)
+            for loader in loaders:
+                with self.subTest(loader=loader.__qualname__):
+                    loaded = dict(tree_flatten(loader(path).model.parameters()))
+                    self.assertEqual(loaded.keys(), expected.keys())
+                    for name, value in expected.items():
+                        self.assertTrue(mx.array_equal(loaded[name], value), name)
+
+
+class TestLayerNormIsolation(unittest.TestCase):
+    """Creating the model leaves LayerNorm unchanged for other models."""
+
+    def test_other_layer_norms_still_work(self):
+        from unittest import mock
+
+        import mlx.nn as nn
+
+        from mlx_audio.sts.models.mossformer2_se.config import MossFormer2SEConfig
+        from mlx_audio.sts.models.mossformer2_se.model import MossFormer2SEModel
+
+        x = mx.array([[1.0, 2.0, 3.0, 4.0]])
+        expected = mx.fast.layer_norm(x, None, None, 1e-5)
+
+        # Restores LayerNorm afterwards if the model replaced its __call__.
+        with mock.patch.object(nn.LayerNorm, "__call__", nn.LayerNorm.__call__):
+            MossFormer2SEModel(MossFormer2SEConfig(), model=object())
+            for kwargs in ({"bias": False}, {"affine": False}):
+                with self.subTest(**kwargs):
+                    out = nn.LayerNorm(4, **kwargs)(x)
+                    self.assertTrue(mx.array_equal(out, expected))
 
 
 if __name__ == "__main__":

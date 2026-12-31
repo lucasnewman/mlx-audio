@@ -199,9 +199,9 @@ def test_subsampling_masks_padding_and_keeps_frame_cleaner_context(config):
     original = pre.fv_insert
 
     class RecordingCleaner(nn.Module):
-        def __call__(self, frames):
+        def __call__(self, frames, lengths):
             stages.append(frames)
-            return original(frames)
+            return original(frames, lengths)
 
     pre.fv_insert = RecordingCleaner()
     pre(x, lengths)
@@ -210,6 +210,34 @@ def test_subsampling_masks_padding_and_keeps_frame_cleaner_context(config):
     assert actual.shape == (1, 2, 64)
     np.testing.assert_allclose(actual, original(stages[0])[:, :2], atol=1e-6)
     assert not np.allclose(actual, original(stages[0][:, :2]))
+
+
+@pytest.mark.parametrize("frames", [16, 17])
+def test_frame_cleaner_ignores_batch_padding(config, frames):
+    # At 16 real frames the cleaner needs one extra frame of right context.
+    # At 17, the last subsampled frame is already part of the valid output.
+    with mx.stream(mx.cpu):
+        mx.random.seed(7)
+        pre = Model(ModelConfig.from_dict(config)).encoder.pre_encode
+        pre.eval()
+        clip = mx.random.normal((1, frames + 1, 16))
+        alone, lengths = pre(clip, mx.array([frames]))
+        padded = mx.pad(clip, ((0, 0), (0, 81 - clip.shape[1]), (0, 0)))
+        batch = mx.concatenate([padded, mx.random.normal((1, 81, 16))])
+        batched, batch_lengths = pre(batch, mx.array([frames, 80]))
+        n = lengths.item()
+        assert batch_lengths.tolist() == [n, 10]
+        np.testing.assert_allclose(batched[0, :n], alone[0], atol=1e-5)
+
+
+@pytest.mark.parametrize("width", [0, 16])
+def test_decode_all_empty_rows(config, width):
+    model = Model(ModelConfig.from_dict(config))
+    model.eval()
+    mel = mx.zeros((2, width, 16))
+    results = model.decode(mel, lengths=mx.array([0, 0]))
+    assert [r.text for r in results] == ["", ""]
+    assert all(not r.sentences for r in results)
 
 
 def test_direct_load_selects_dense_weights_and_requires_frame_cleaner(checkpoint):

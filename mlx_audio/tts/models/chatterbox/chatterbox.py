@@ -14,7 +14,7 @@ from mlx_audio.utils import load_audio, resample_audio
 from ..base import GenerationResult
 from .config import ModelConfig
 from .s3gen import S3Token2Wav
-from .s3tokenizer import S3TokenizerV2, log_mel_spectrogram
+from .s3tokenizer import S3_TOKEN_RATE, S3TokenizerV2, log_mel_spectrogram
 from .t3 import T3
 from .t3.cond_enc import T3Cond
 from .tokenizer import V3_TEXT_PREPROCESSING, MTLTokenizer
@@ -206,6 +206,31 @@ class Model(nn.Module):
         # Text tokenizer (initialized during load_weights if model_path is available)
         self.tokenizer = None
         self.mtl_tokenizer = None
+        self._watermarker = None
+
+    def _apply_watermark(self, wav: mx.array, enabled: bool = True) -> mx.array:
+        """Apply Resemble Perth implicit watermark when `resemble-perth` is installed."""
+        if not enabled or wav.size == 0:
+            return wav
+        watermarker = self._watermarker
+        if watermarker is False:
+            return wav
+        if watermarker is None:
+            try:
+                import perth
+
+                watermarker = perth.PerthImplicitWatermarker()
+                if watermarker is None:
+                    self._watermarker = False
+                    return wav
+                self._watermarker = watermarker
+            except Exception:
+                self._watermarker = False
+                return wav
+        watermarked = watermarker.apply_watermark(
+            np.asarray(wav, dtype=np.float32), sample_rate=self.sample_rate
+        )
+        return mx.array(watermarked, dtype=wav.dtype)
 
     def _init_text_tokenizers(self, model_path: Path) -> None:
         """Initialize the tokenizer matching the checkpoint configuration."""
@@ -778,6 +803,7 @@ class Model(nn.Module):
         verbose: bool = True,
         stream: bool = False,
         streaming_interval: float = 2.0,
+        watermark: bool = True,
         **kwargs,
     ) -> Generator[GenerationResult, None, None]:
         """
@@ -856,7 +882,7 @@ class Model(nn.Module):
         mx.clear_cache()
 
         # Generate speech tokens with T3
-        speech_tokens = self.t3.inference(
+        generated = self.t3.inference(
             t3_cond=conds.t3,
             text_tokens=text_tokens,
             max_new_tokens=max_new_tokens,
@@ -871,7 +897,7 @@ class Model(nn.Module):
         mx.clear_cache()
 
         # Extract conditional batch (first in CFG pair)
-        speech_tokens = speech_tokens[0:1]
+        speech_tokens = generated[0:1]
 
         # Drop invalid tokens
         speech_tokens = drop_invalid_tokens(speech_tokens)
@@ -896,6 +922,18 @@ class Model(nn.Module):
         # Flatten to 1D if needed
         if wav.ndim == 2:
             wav = wav.squeeze(0)
+
+        # The token just before EOS can decode as noise. Keep the final token
+        # when generation stopped at the caller's token limit instead.
+        if (
+            self.config is not None
+            and self.config.multilingual
+            and generated[0, -1].item() == self.t3.hp.stop_speech_token
+        ):
+            samples_per_token = self.sample_rate // S3_TOKEN_RATE
+            wav = wav[: max(1, valid_count - 1) * samples_per_token]
+
+        wav = self._apply_watermark(wav, enabled=watermark)
 
         # Calculate timing and metrics
         processing_time = time.time() - start_time

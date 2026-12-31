@@ -2,7 +2,6 @@ import hashlib
 from pathlib import Path
 
 import mlx.core as mx
-import requests
 from huggingface_hub import hf_hub_download
 
 _voices_names = [
@@ -38,6 +37,8 @@ def download_if_necessary(path: str) -> Path:
             cache_dir / f"{hashlib.sha256(path.encode()).hexdigest()}.{suffix}"
         )
         if not cached_file.exists():
+            import requests
+
             response = requests.get(path, timeout=30)
             response.raise_for_status()
             cached_file.write_bytes(response.content)

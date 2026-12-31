@@ -33,6 +33,39 @@ from .timing import add_word_timestamps
 from .tokenizer import LANGUAGES, TO_LANGUAGE_CODE
 
 _DECODING_OPTION_NAMES = frozenset(field.name for field in fields(DecodingOptions))
+_FALLBACK_PROCESSOR_REPOS = {
+    51864: ("openai/whisper-tiny.en",),
+    51865: ("openai/whisper-tiny",),
+    51866: ("openai/whisper-large-v3", "openai/whisper-large-v3-turbo"),
+}
+
+
+def _load_processor(model_path: Path, n_vocab: int):
+    from transformers import WhisperProcessor
+
+    repos = _FALLBACK_PROCESSOR_REPOS.get(n_vocab)
+
+    def load(source, **kwargs):
+        processor = WhisperProcessor.from_pretrained(source, **kwargs)
+        # A partial cache can load without error but contain only the end token.
+        if repos and (size := len(processor.tokenizer)) != n_vocab:
+            raise ValueError(
+                f"Whisper tokenizer from {source} has {size} tokens, expected {n_vocab}"
+            )
+        return processor
+
+    try:
+        return load(str(model_path))
+    except Exception:
+        if not repos:
+            raise
+
+    for repo in repos:
+        try:
+            return load(repo, local_files_only=True)
+        except (OSError, ValueError):
+            continue
+    return load(repos[0])
 
 
 def _filter_decode_options(decode_options):
@@ -75,8 +108,11 @@ class HFTokenizerWrapper:
         """Decode token ids to text."""
         if hasattr(tokens, "tolist"):
             tokens = tokens.tolist()
-        # Filter out timestamp tokens for regular decode
-        filtered = [t for t in tokens if t < self.timestamp_begin]
+        text_end = self.timestamp_begin
+        if text_end >= len(self.hf_tokenizer):
+            # Without timestamps, exclude sampled control IDs just as new_segment does.
+            text_end = self.eot
+        filtered = [t for t in tokens if t < text_end]
         return self.hf_tokenizer.decode(
             filtered, skip_special_tokens=skip_special_tokens
         )
@@ -94,8 +130,13 @@ class HFTokenizerWrapper:
 
     @property
     def timestamp_begin(self) -> int:
-        """First timestamp token id."""
-        return self.hf_tokenizer.convert_tokens_to_ids("<|0.00|>")
+        """First timestamp token id, or the vocabulary size if there are none."""
+        token_id = self.hf_tokenizer.convert_tokens_to_ids("<|0.00|>")
+        # Missing tokens can resolve to zero or to the unknown token (EOT).
+        # Keep every text id below the boundary used for segment detection.
+        if token_id is None or token_id <= self.eot:
+            return len(self.hf_tokenizer)
+        return token_id
 
     @property
     def sot(self) -> int:
@@ -800,10 +841,7 @@ class Model(nn.Module):
             The model with processor initialized
         """
         try:
-            from transformers import WhisperProcessor
-
-            processor = WhisperProcessor.from_pretrained(str(model_path))
-            model._processor = processor
+            model._processor = _load_processor(model_path, model.dims.n_vocab)
         except Exception as e:
             model._processor = None
             warnings.warn(f"Could not load WhisperProcessor: {e}.")
@@ -1032,14 +1070,13 @@ class Model(nn.Module):
                 for ts in (clip_timestamps.split(",") if clip_timestamps else [])
             ]
         seek_points: List[int] = [
-            round(ts * FRAMES_PER_SECOND) for ts in clip_timestamps
+            min(content_frames, max(0, round(ts * FRAMES_PER_SECOND)))
+            for ts in clip_timestamps
         ]
         if len(seek_points) == 0:
             seek_points.append(0)
         if len(seek_points) % 2 == 1:
             seek_points.append(content_frames)
-        else:
-            seek_points[-1] = min(content_frames, seek_points[-1])
         seek_clips: List[Tuple[int, int]] = list(
             zip(seek_points[::2], seek_points[1::2])
         )
@@ -1114,10 +1151,12 @@ class Model(nn.Module):
         ):
             tokens = tokens.tolist()
             text_tokens = [token for token in tokens if token < tokenizer.eot]
+            # The decoder sees a padded 30 s window and can timestamp the padding.
+            audio_end = (seek + segment_size) * HOP_LENGTH / SAMPLE_RATE
             return {
                 "seek": seek,
-                "start": float(start),
-                "end": float(end),
+                "start": min(float(start), audio_end),
+                "end": min(float(end), audio_end),
                 "text": tokenizer.decode(text_tokens),
                 "tokens": tokens,
                 "temperature": result.temperature,
@@ -1132,6 +1171,7 @@ class Model(nn.Module):
         ) as pbar:
             last_speech_timestamp = 0.0
             for seek_clip_start, seek_clip_end in seek_clips:
+                seek = max(seek, seek_clip_start)
                 while seek < seek_clip_end:
                     time_offset = float(seek * HOP_LENGTH / SAMPLE_RATE)
                     window_end_time = float(
@@ -1200,22 +1240,34 @@ class Model(nn.Module):
                         True,
                     ]
 
-                    consecutive = np.where(
-                        np.logical_and(timestamp_tokens[:-1], timestamp_tokens[1:])
-                    )[0]
-                    consecutive += 1
-                    if len(consecutive) > 0:
-                        # if the output contains two consecutive timestamp tokens
-                        slices = consecutive.tolist()
-                        if single_timestamp_ending:
-                            slices.append(len(tokens))
+                    # Each timestamp pair marks the start of a new segment.
+                    boundaries = (
+                        np.flatnonzero(timestamp_tokens[:-1] & timestamp_tokens[1:]) + 1
+                    )
+                    if boundaries.size:
+                        if not single_timestamp_ending:
+                            # Leave unfinished text for the next window.
+                            tokens = tokens[: boundaries[-1]]
+                            boundaries = boundaries[:-1]
 
-                        last_slice = 0
-                        for current_slice in slices:
-                            sliced_tokens = tokens[last_slice:current_slice]
+                        if not word_timestamps:
+                            # Keep text starting in padding with the preceding segment.
+                            # Word alignment can recover these boundaries independently.
+                            starts = tokens[boundaries] - tokenizer.timestamp_begin
+                            boundaries = boundaries[
+                                starts * input_stride < segment_size
+                            ]
+
+                        for sliced_tokens in np.split(tokens, boundaries):
                             start_timestamp_pos = (
                                 sliced_tokens[0].item() - tokenizer.timestamp_begin
                             )
+                            if (
+                                not word_timestamps
+                                and start_timestamp_pos * input_stride >= segment_size
+                            ):
+                                # No predicted start fits. Use the entire unpadded window.
+                                start_timestamp_pos = 0
                             end_timestamp_pos = (
                                 sliced_tokens[-1].item() - tokenizer.timestamp_begin
                             )
@@ -1229,18 +1281,13 @@ class Model(nn.Module):
                                     result=result,
                                 )
                             )
-                            last_slice = current_slice
 
                         if single_timestamp_ending:
                             # single timestamp at the end means no speech after the last timestamp.
                             seek += segment_size
                         else:
-                            # otherwise, ignore the unfinished segment and seek to the last timestamp
-                            last_timestamp_pos = (
-                                tokens[last_slice - 1].item()
-                                - tokenizer.timestamp_begin
-                            )
-                            seek += last_timestamp_pos * input_stride
+                            # A timestamp in the padding must not skip the next clip.
+                            seek += min(end_timestamp_pos * input_stride, segment_size)
                     else:
                         duration = segment_duration
                         timestamps = tokens[timestamp_tokens.nonzero()[0]]
@@ -1449,6 +1496,7 @@ class Model(nn.Module):
         from mlx_audio.stt.models.whisper.streaming import (
             StreamingConfig,
             StreamingDecoder,
+            StreamingResult,
         )
         from mlx_audio.stt.utils import load_audio
 
@@ -1458,10 +1506,35 @@ class Model(nn.Module):
         elif not isinstance(audio, mx.array):
             audio = mx.array(audio)
 
+        # Count samples in the same mono waveform layout accepted by stft.
+        if audio.ndim == 2 and 1 in audio.shape:
+            audio = audio.reshape(-1)
+        elif audio.ndim != 1:
+            raise ValueError(f"Expected a mono waveform, got shape {audio.shape}")
+
+        chunk_samples = int(chunk_duration * SAMPLE_RATE)
+        total_samples = len(audio)
+        audio_duration = total_samples / SAMPLE_RATE
+        if total_samples < HOP_LENGTH:
+            # No complete mel frame to decode, even on the final call.
+            result = StreamingResult(
+                text="",
+                tokens=[],
+                is_final=True,
+                start_time=0.0,
+                end_time=0.0,
+                progress=1.0,
+                audio_position=audio_duration,
+                audio_duration=audio_duration,
+            )
+            result.language = language
+            yield result
+            return
+
         # Auto-detect language if not specified
         if language is None:
             # Get mel for first chunk to detect language
-            first_chunk = audio[: int(chunk_duration * SAMPLE_RATE)]
+            first_chunk = audio[: max(chunk_samples, HOP_LENGTH)]
             mel_detect = log_mel_spectrogram(
                 np.array(first_chunk), n_mels=self.dims.n_mels
             )
@@ -1471,15 +1544,19 @@ class Model(nn.Module):
         config = StreamingConfig(frame_threshold=frame_threshold)
         decoder = StreamingDecoder(self, config, language=language, task=task)
 
-        # Process audio in chunks
-        chunk_samples = int(chunk_duration * SAMPLE_RATE)
-        total_samples = len(audio)
-        audio_duration = total_samples / SAMPLE_RATE
-
-        for start in range(0, total_samples, chunk_samples):
-            end = min(start + chunk_samples, total_samples)
+        # Round cumulative boundaries to carry partial mel hops into the
+        # next chunk and keep the decoder on the audio timeline.
+        start = 0
+        for offset in range(0, total_samples, chunk_samples):
+            end = (offset + chunk_samples) // HOP_LENGTH * HOP_LENGTH
+            if end == start:
+                continue
+            # A sub-hop tail alone would produce an empty spectrogram.
+            is_last = total_samples - end < HOP_LENGTH
+            if is_last:
+                end = total_samples
             chunk = audio[start:end]
-            is_last = end >= total_samples
+            start = end
 
             mel = log_mel_spectrogram(np.array(chunk), n_mels=self.dims.n_mels)
             result = decoder.decode_chunk(mel, is_last=is_last)

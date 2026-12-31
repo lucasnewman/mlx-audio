@@ -4,6 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
 from mlx_audio.stt.models.sensevoice.config import (
     EncoderConfig,
@@ -205,19 +206,29 @@ class TestSenseVoiceSmall:
         # 4 query tokens + 10 feature frames = 14
         assert log_probs.shape == (1, 14, 100)
 
-    def test_sanitize(self):
+    def test_sanitize_without_model(self):
+        key = "encoder.encoders.0.self_attn.fsmn_block.weight"
+        conv = mx.arange(64 * 11).reshape(64, 1, 11)
+        bias = mx.zeros((100,))
+        weights = SenseVoiceSmall.sanitize({key: conv, "ctc.ctc_lo.bias": bias})
+
+        assert weights["ctc_lo.bias"] is bias
+        assert mx.array_equal(weights[key], conv.swapaxes(1, 2)).item()
+        reloaded = SenseVoiceSmall.sanitize(weights)
+        assert mx.array_equal(reloaded[key], weights[key]).item()
+
+    def test_sanitize_round_trip(self, small_model):
+        native = dict(tree_flatten(small_model.parameters()))
         weights = {
-            "ctc.ctc_lo.weight": mx.zeros((100, 64)),
-            "ctc.ctc_lo.bias": mx.zeros((100,)),
-            "encoder.encoders.0.self_attn.fsmn_block.weight": mx.zeros((64, 1, 11)),
-            "embed.weight": mx.zeros((16, 560)),
+            key.replace("ctc_lo.", "ctc.ctc_lo."): (
+                value.swapaxes(1, 2) if value.ndim == 3 else value
+            )
+            for key, value in native.items()
         }
-        sanitized = SenseVoiceSmall.sanitize(weights)
-        assert "ctc_lo.weight" in sanitized
-        assert "ctc.ctc_lo.weight" not in sanitized
-        # Conv1d weights transposed
-        assert sanitized["encoder.encoders.0.self_attn.fsmn_block.weight"].shape == (
-            64,
-            11,
-            1,
-        )
+        for _ in range(2):
+            model = SenseVoiceSmall(small_model.config)
+            sanitized = model.sanitize(weights)
+            model.load_weights(list(sanitized.items()), strict=True)
+            weights = dict(tree_flatten(model.parameters()))
+            for key, value in native.items():
+                assert mx.array_equal(weights[key], value).item(), key

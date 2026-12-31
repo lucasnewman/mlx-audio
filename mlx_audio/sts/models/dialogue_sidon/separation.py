@@ -14,8 +14,35 @@ from .frontend import resample
 
 @dataclass
 class SeparationResult:
-    speakers: mx.array  # [2, samples], anonymous speaker slots
+    speakers: mx.array  # [speakers, samples], anonymous speaker slots
     sample_rate: int
+
+
+def as_sts_output(result: SeparationResult) -> STSOutput:
+    return STSOutput(
+        sample_rate=result.sample_rate,
+        audios={
+            f"speaker_{index}": waveform
+            for index, waveform in enumerate(result.speakers, 1)
+        },
+    )
+
+
+def read_mono(audio, sample_rate):
+    if isinstance(audio, (str, Path)):
+        from mlx_audio import audio_io
+
+        audio, sample_rate = audio_io.read(str(Path(audio).expanduser()))
+    if sample_rate is None or int(sample_rate) != sample_rate or sample_rate <= 0:
+        raise ValueError("A positive integer sample_rate is required for arrays")
+    waveform = mx.array(audio).astype(mx.float32)
+    if waveform.ndim == 2:
+        waveform = waveform.mean(axis=-1)
+    if waveform.ndim != 1 or waveform.shape[0] == 0:
+        raise ValueError("Expected nonempty [samples] or [samples, channels] audio")
+    if not mx.all(mx.isfinite(waveform)).item():
+        raise ValueError("Audio must contain only finite values")
+    return waveform, int(sample_rate)
 
 
 def align_speakers(previous, current, overlap):
@@ -72,13 +99,7 @@ class SeparationModel(nn.Module):
             chunk_seconds=chunk_seconds,
             overlap_seconds=overlap_seconds,
         )
-        return STSOutput(
-            sample_rate=result.sample_rate,
-            audios={
-                f"speaker_{index}": waveform
-                for index, waveform in enumerate(result.speakers, 1)
-            },
-        )
+        return as_sts_output(result)
 
     def separate(
         self,
@@ -106,19 +127,7 @@ class SeparationModel(nn.Module):
             or not 0 <= overlap_seconds < chunk_seconds
         ):
             raise ValueError("Require chunk_seconds > overlap_seconds >= 0")
-        if isinstance(audio, (str, Path)):
-            from mlx_audio import audio_io
-
-            audio, sample_rate = audio_io.read(str(audio))
-        if sample_rate is None or int(sample_rate) != sample_rate or sample_rate <= 0:
-            raise ValueError("A positive integer sample_rate is required for arrays")
-        waveform = mx.array(audio).astype(mx.float32)
-        if waveform.ndim == 2:
-            waveform = waveform.mean(axis=-1)
-        if waveform.ndim != 1 or waveform.shape[0] == 0:
-            raise ValueError("Expected nonempty [samples] or [samples, channels] audio")
-        if not mx.all(mx.isfinite(waveform)).item():
-            raise ValueError("Audio must contain only finite values")
+        waveform, sample_rate = read_mono(audio, sample_rate)
         output_length = max(
             1, round(waveform.shape[0] * self.sample_rate / sample_rate)
         )

@@ -27,6 +27,8 @@ _CURRENCY_CHARS = "$€£¥₹¢"
 _MULTI_HYPHEN_RE = re.compile(rf"[{_DASH_LIKE_CLASS}]{{2,}}")
 _STANDALONE_HYPHEN_RE = re.compile(rf"(?<=\s)[{_DASH_LIKE_CLASS}](?=\s)")
 _TERMINAL_PUNCT = ".!?\u2026\u061f\u3002\uff01\uff1f"
+_OUTER_QUOTE_PAIRS = {"'": "'", '"': '"', "\u2018": "\u2019", "\u201c": "\u201d"}
+_APOSTROPHE_CHARS = "'\u2019"
 
 _PARENTHETICAL_RE = re.compile(r"\s*\(([^()]+)\)\s*")
 _SIMPLE_NUMERIC_PAREN_CONTENT_RE = re.compile(
@@ -139,6 +141,32 @@ def _next_non_space_char(text: str, start_index: int) -> str | None:
     if index >= len(text):
         return None
     return text[index]
+
+
+def _strip_decorative_outer_quotes(text: str) -> str:
+    """Drop one pair of quotation marks that wraps the whole utterance.
+
+    The pair is kept when the same quote characters also appear inside, unless
+    they are word-internal apostrophes (``don't``), so quoted dialogue such as
+    ``'Hi,' she said, 'bye.'`` is left unchanged.
+    """
+    close = _OUTER_QUOTE_PAIRS.get(text[:1])
+    if close is None or len(text) < 3 or text[-1] != close:
+        return text
+    inner = text[1:-1].strip()
+    if not inner:
+        return text
+    for index, char in enumerate(inner):
+        if char not in (text[0], close):
+            continue
+        if not (
+            char in _APOSTROPHE_CHARS
+            and 0 < index < len(inner) - 1
+            and inner[index - 1].isalnum()
+            and inner[index + 1].isalnum()
+        ):
+            return text
+    return inner
 
 
 def _replace_standalone_hyphens(text: str) -> str:
@@ -425,6 +453,7 @@ def sanitize_tts_input_text_for_demo(text: str) -> str:
     text = _MULTI_HYPHEN_RE.sub("\u2014", text)
     text = _replace_standalone_hyphens(text)
     text = re.sub(r"\s+", " ", text).strip()
+    text = _strip_decorative_outer_quotes(text)
     if text and text[-1] not in _TERMINAL_PUNCT:
         text += "."
     if not text:

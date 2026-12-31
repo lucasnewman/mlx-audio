@@ -64,6 +64,77 @@ def test_parse_unknown_type_is_rejected():
         parse_turn_detection({"type": "telepathy"})
 
 
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("threshold", "oops"),
+        ("threshold", "0.7"),
+        ("threshold", None),
+        ("threshold", True),
+        ("threshold", -0.01),
+        ("threshold", 1.01),
+        ("threshold", float("nan")),
+        ("threshold", float("inf")),
+        ("threshold", {}),
+        ("threshold", [0.5]),
+        ("prefix_padding_ms", "abc"),
+        ("prefix_padding_ms", None),
+        ("prefix_padding_ms", False),
+        ("prefix_padding_ms", float("-inf")),
+        ("prefix_padding_ms", 10**400),
+        ("prefix_padding_ms", 300.5),
+        ("prefix_padding_ms", -300),
+        ("prefix_padding_ms", 60_001),
+        ("prefix_padding_ms", 1e308),
+        ("silence_duration_ms", "bad"),
+        ("silence_duration_ms", None),
+        ("silence_duration_ms", float("nan")),
+        ("silence_duration_ms", {"ms": 500}),
+        ("silence_duration_ms", [500]),
+        ("silence_duration_ms", -1),
+        ("silence_duration_ms", 60_001),
+    ],
+)
+def test_parse_invalid_server_vad_value_is_rejected(key, value):
+    with pytest.raises(TurnDetectionError, match=key):
+        parse_turn_detection({"type": "server_vad", key: value})
+
+
+@pytest.mark.parametrize(
+    "turn_detection", [["server_vad"], "server_vad", 1, False, 0, "", []]
+)
+def test_parse_non_object_turn_detection_is_rejected(turn_detection):
+    with pytest.raises(TurnDetectionError):
+        parse_turn_detection(turn_detection)
+
+
+@pytest.mark.parametrize("threshold, duration", [(0.0, 0), (1.0, 60_000)])
+def test_parse_server_vad_inclusive_bounds(threshold, duration):
+    cfg = parse_turn_detection(
+        {
+            "type": "server_vad",
+            "threshold": threshold,
+            "prefix_padding_ms": duration,
+            "silence_duration_ms": duration,
+        }
+    )
+    assert cfg == ServerVadConfig(threshold, duration, duration)
+
+
+def test_parse_integral_float_durations_are_accepted():
+    cfg = parse_turn_detection(
+        {
+            "type": "server_vad",
+            "threshold": 1,
+            "prefix_padding_ms": 100.0,
+            "silence_duration_ms": 800.0,
+        }
+    )
+    assert cfg == ServerVadConfig(1.0, 100, 800)
+    assert isinstance(cfg.prefix_padding_ms, int)
+    assert isinstance(cfg.silence_duration_ms, int)
+
+
 # --- TurnDetector (pure state machine) ------------------------------------
 
 

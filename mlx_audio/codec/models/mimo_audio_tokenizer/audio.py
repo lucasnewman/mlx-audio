@@ -7,7 +7,6 @@ import numpy as np
 
 from mlx_audio import audio_io
 from mlx_audio.dsp import hanning, istft, mel_filters, stft
-from mlx_audio.resample import resample_audio_array
 
 from .config import ModelConfig
 
@@ -27,7 +26,11 @@ def load_waveform(audio, sample_rate: int | None, target_rate: int):
         raise ValueError("Expected a nonempty mono or time-major waveform")
     if not np.isfinite(audio).all():
         raise ValueError("Audio contains non-finite samples")
-    audio = resample_audio_array(audio, sample_rate, target_rate)
+    if sample_rate != target_rate:
+        # The codec package is imported by TTS models without audio input.
+        from mlx_audio.resample import resample_audio_array
+
+        audio = resample_audio_array(audio, sample_rate, target_rate)
     return mx.array(audio)
 
 

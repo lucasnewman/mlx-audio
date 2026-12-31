@@ -110,7 +110,7 @@ class Model(nn.Module):
         Detect speech segments in audio.
 
         Args:
-            audio: path to audio file or float32 numpy waveform
+            audio: path to audio file or numpy waveform (samples, optional channels)
             sample_rate: audio sample rate (used only when audio is numpy)
 
         Returns:
@@ -118,17 +118,19 @@ class Model(nn.Module):
         """
         if isinstance(audio, str):
             from mlx_audio.audio_io import read as audio_read
-            from mlx_audio.utils import resample_audio
 
-            waveform, sr = audio_read(audio, dtype="float32")
-            if waveform.ndim > 1:
-                waveform = np.mean(waveform, axis=-1)
-            if sr != self.config.sample_rate:
-                waveform = resample_audio(waveform, sr, self.config.sample_rate).astype(
-                    np.float32
-                )
+            waveform, sample_rate = audio_read(audio, dtype="float32")
         else:
             waveform = audio.astype(np.float32)
+
+        if waveform.ndim == 2:
+            waveform = np.mean(waveform, axis=-1)
+        if not waveform.size:
+            return []
+        if sample_rate != self.config.sample_rate:
+            from mlx_audio.utils import resample_audio
+
+            waveform = resample_audio(waveform, sample_rate, self.config.sample_rate)
 
         features = extract_features(
             waveform,
@@ -141,6 +143,9 @@ class Model(nn.Module):
             cmvn_shift=self._cmvn_shift,
             cmvn_scale=self._cmvn_scale,
         )
+
+        if features.shape[0] == 0:
+            return []
 
         x = mx.array(features[np.newaxis, :, :])
         scores = self.encoder(x)

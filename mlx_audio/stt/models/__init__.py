@@ -3,6 +3,7 @@ import importlib
 __all__ = [
     "cohere_asr",
     "fireredasr2",
+    "fish_omni",
     "glmasr",
     "granite_speech",
     "granite_speech5_ctc",
@@ -15,6 +16,7 @@ __all__ = [
     "phonon",
     "qwen3_asr",
     "sensevoice",
+    "tinyasr",
     "voxtral",
     "voxtral_realtime",
     "wav2vec",

@@ -8,10 +8,13 @@ import dataclasses
 import glob
 import importlib
 import importlib.util
+import inspect
+import io
 import json
 import keyword
 import logging
 import re
+from contextlib import suppress
 from pathlib import Path
 from typing import (
     List,
@@ -92,6 +95,7 @@ DEFAULT_ALLOW_PATTERNS = [
     "*.model",
     "*.tiktoken",
     "*.txt",
+    "*.tsv",
     "*.jinja",
     "*.jsonl",
     "*.yaml",
@@ -194,10 +198,10 @@ def load_weights(model_path: Path) -> dict:
         FileNotFoundError: If no weight files found
     """
     # Try safetensors first, then npz
-    weight_files = glob.glob(str(model_path / "*.safetensors"))
+    weight_files = glob.glob("*.safetensors", root_dir=model_path)
 
     if not weight_files:
-        weight_files = glob.glob(str(model_path / "*.npz"))
+        weight_files = glob.glob("*.npz", root_dir=model_path)
 
     if not weight_files:
         raise FileNotFoundError(
@@ -206,7 +210,7 @@ def load_weights(model_path: Path) -> dict:
 
     weights = {}
     for wf in weight_files:
-        weights.update(mx.load(wf))
+        weights.update(mx.load(str(model_path / wf)))
 
     return weights
 
@@ -242,8 +246,12 @@ def apply_quantization(
         # Skip layers without quantization capability
         if not hasattr(m, "to_quantized"):
             return False
-        # Skip layers not divisible by configured group size
-        if hasattr(m, "weight") and m.weight.shape[-1] % group_size != 0:
+        # Later conversions can use a different group size for newly packed layers.
+        layer_config = quantization.get(p, f"{p}.scales" in weights)
+        layer_group_size = group_size
+        if isinstance(layer_config, dict):
+            layer_group_size = layer_config.get("group_size", group_size)
+        if hasattr(m, "weight") and m.weight.shape[-1] % layer_group_size != 0:
             return False
         # Use model-specific predicate if available
         if model_quant_predicate is not None:
@@ -252,11 +260,7 @@ def apply_quantization(
                 return pred_result
             if not pred_result:
                 return False
-        # Handle custom per layer quantizations
-        if p in quantization:
-            return quantization[p]
-        # Handle legacy models which may not have everything quantized
-        return f"{p}.scales" in weights
+        return layer_config
 
     nn.quantize(
         model,
@@ -386,7 +390,7 @@ def base_load_model(
         lazy: If False, evaluate model parameters immediately.
         strict: If True, raise an error if any weights are missing. If False,
             log a warning naming any parameters that were left unloaded.
-        **kwargs: Additional keyword arguments (revision, force_download).
+        **kwargs: Download options and overrides for declared ModelConfig fields.
 
     Returns:
         nn.Module: The loaded and initialized model.
@@ -461,13 +465,18 @@ def base_load_model(
                 model_remapping=model_remapping,
             )
 
+    config_class = getattr(model_class, "ModelConfig", None)
+    if dataclasses.is_dataclass(config_class):
+        config.update(
+            (field.name, kwargs[field.name])
+            for field in dataclasses.fields(config_class)
+            if field.init and field.name in kwargs
+        )
     config["model_path"] = str(model_path)
 
     # Get model config from model class if it exists, otherwise use the config
     model_config = (
-        model_class.ModelConfig.from_dict(config)
-        if hasattr(model_class, "ModelConfig")
-        else config
+        config_class.from_dict(config) if config_class is not None else config
     )
     model = model_class.Model(model_config)
 
@@ -491,6 +500,9 @@ def base_load_model(
     # quantization so quantized layers that receive nothing are caught too.
     initial = {} if strict else _parameter_arrays(model)
     model.load_weights(list(weights.items()), strict=strict)
+    # Post-load hooks may quantize the LM before loading other components.
+    # Let the model own the arrays so replaced dense weights can be released.
+    del weights
     missing = {
         name: value
         for name, value in _parameter_arrays(model).items()
@@ -504,9 +516,17 @@ def base_load_model(
 
     model.eval()
 
-    # Call post-load hook if the model defines one
-    if hasattr(model_class.Model, "post_load_hook"):
-        model = model_class.Model.post_load_hook(model, model_path)
+    hook = getattr(model_class.Model, "post_load_hook", None)
+    if hook is not None:
+        hook_kwargs = {}
+        with suppress(TypeError, ValueError):
+            param = inspect.signature(hook).parameters.get("lazy")
+            if param is not None and param.kind in (
+                param.POSITIONAL_OR_KEYWORD,
+                param.KEYWORD_ONLY,
+            ):
+                hook_kwargs["lazy"] = lazy
+        model = hook(model, model_path, **hook_kwargs)
 
     if missing:
         _warn_unloaded_parameters(model, missing, source_model_path)
@@ -675,7 +695,10 @@ def resample_audio(
         return audio
 
     resampled = resample_audio_array(
-        np.asarray(audio), orig_sample_rate, sample_rate, axis=axis
+        np.asarray(promote_bfloat16_audio(audio)),
+        orig_sample_rate,
+        sample_rate,
+        axis=axis,
     )
 
     if isinstance(audio, mx.array):
@@ -692,7 +715,8 @@ def trim_silence(
     """Trim leading/trailing low-energy regions using a simple RMS gate."""
     import numpy as np
 
-    audio_np = np.asarray(audio)
+    audio = promote_bfloat16_audio(audio)
+    audio_np = np.asarray(audio, dtype=np.float32)
     n_frames = 1 + (len(audio_np) - frame_length) // hop_length
     if n_frames <= 0:
         return audio
@@ -717,13 +741,11 @@ def trim_silence(
     end_sample = min(end_frame * hop_length + frame_length, len(audio_np))
     trimmed = audio_np[start_sample:end_sample]
 
-    if isinstance(audio, mx.array):
-        return mx.array(trimmed.astype(np.float32, copy=False))
-    return trimmed.astype(np.float32, copy=False)
+    return mx.array(trimmed) if isinstance(audio, mx.array) else trimmed
 
 
 def load_audio(
-    audio: Union[str, mx.array],
+    audio: Union[str, io.BytesIO, mx.array],
     sample_rate: int = 24000,
     length: Optional[int] = None,
     volume_normalize: bool = False,
@@ -731,11 +753,11 @@ def load_audio(
     duration: Optional[float] = None,
     resampling_method: Literal["default", "sinc_interp_hann"] = "default",
 ) -> mx.array:
-    """Load audio from file path or return mx.array as-is.
+    """Load audio from a path or byte stream, or return mx.array as-is.
 
     Args:
         audio: Audio input - can be:
-            - str: Path to audio file (will be loaded and resampled to sample_rate)
+            - str or io.BytesIO: Audio file path or encoded audio in memory
             - mx.array: MLX array (returned as-is)
         sample_rate: Target sample rate (default 24000)
         length: Target length in samples (pad or truncate if specified)
@@ -753,13 +775,13 @@ def load_audio(
 
     Raises:
         FileNotFoundError: If audio file path does not exist
-        TypeError: If audio is not str or mx.array
+        TypeError: If audio is not str, io.BytesIO or mx.array
     """
     if isinstance(audio, mx.array):
         return audio
 
-    if not isinstance(audio, str):
-        raise TypeError(f"audio must be str or mx.array, got {type(audio)}")
+    if not isinstance(audio, (str, io.BytesIO)):
+        raise TypeError(f"audio must be str, io.BytesIO or mx.array, got {type(audio)}")
 
     import os
 
@@ -767,7 +789,7 @@ def load_audio(
 
     from mlx_audio.audio_io import read as audio_read
 
-    if not os.path.exists(audio):
+    if isinstance(audio, str) and not os.path.exists(audio):
         raise FileNotFoundError(f"Audio file not found: {audio}")
 
     if resampling_method == "sinc_interp_hann":
@@ -965,6 +987,10 @@ def load_model(model_name: str):
     Raises:
         ValueError: If the model type cannot be determined or is not supported
     """
+    # Avoid fetching every training checkpoint to probe a config-less pack collection.
+    if _get_stt_utils().is_tinyasr_source(model_name):
+        return _get_stt_utils().load_model(model_name)
+
     model_name_parts = get_model_name_parts(model_name)
     load_error = None
 

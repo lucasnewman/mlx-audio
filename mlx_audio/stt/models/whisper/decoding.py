@@ -236,7 +236,8 @@ class MaximumLikelihoodRanker(SequenceRanker):
             result = []
             for logprob, length in zip(logprobs, lengths):
                 if self.length_penalty is None:
-                    penalty = length
+                    # An immediate EOT has one scored token but no text tokens.
+                    penalty = max(1, length)
                 else:
                     # from the Google NMT paper
                     penalty = ((5 + length) / 6) ** self.length_penalty
@@ -414,12 +415,21 @@ class ApplyTimestampRules(LogitFilter):
         # previous decoding step on every token.
         timestamp_begin = self.tokenizer.timestamp_begin
         token_ids = mx.arange(logits.shape[-1])
+        no_timestamps = self.tokenizer.no_timestamps
+        if timestamp_begin is None or not 0 < timestamp_begin < logits.shape[-1]:
+            # Neither the initial mask nor the reductions apply to an empty
+            # range. Still suppress a real <|notimestamps|>, never text or EOT.
+            logits = logits.astype(mx.float32)
+            if no_timestamps is None or no_timestamps <= self.tokenizer.eot:
+                return logits
+            return mx.where(token_ids == no_timestamps, -mx.inf, logits)
+
         is_timestamp = token_ids >= timestamp_begin
         blocked = mx.zeros(logits.shape, dtype=mx.bool_)
 
         # suppress <|notimestamps|> which is handled by without_timestamps
-        if self.tokenizer.no_timestamps is not None:
-            blocked = blocked | (token_ids == self.tokenizer.no_timestamps)
+        if no_timestamps is not None:
+            blocked = blocked | (token_ids == no_timestamps)
 
         ## timestamps have to appear in pairs, except directly before EOT; mask logits accordingly
         n_sampled = tokens.shape[1] - self.sample_begin
@@ -569,17 +579,6 @@ class DecodingTask:
     def _get_initial_tokens(self) -> Tuple[int]:
         tokens = list(self.sot_sequence)
 
-        if prefix := self.options.prefix:
-            prefix_tokens = (
-                self.tokenizer.encode(" " + prefix.strip())
-                if isinstance(prefix, str)
-                else prefix
-            )
-            if self.sample_len is not None:
-                max_prefix_len = self.n_ctx // 2 - self.sample_len
-                prefix_tokens = prefix_tokens[-max_prefix_len:]
-            tokens = tokens + prefix_tokens
-
         if prompt := self.options.prompt:
             prompt_tokens = (
                 self.tokenizer.encode(" " + prompt.strip())
@@ -591,6 +590,22 @@ class DecodingTask:
                 + prompt_tokens[-(self.n_ctx // 2 - 1) :]
                 + tokens
             )
+
+        if prefix := self.options.prefix:
+            prefix_tokens = (
+                self.tokenizer.encode(" " + prefix.strip())
+                if isinstance(prefix, str)
+                else prefix
+            )
+            # Reserve up to the default half-window for generation. The initial
+            # pass predicts the first token, which can be a mandatory timestamp.
+            reserved = max(0, min(self.sample_len, self.n_ctx // 2) - 1)
+            available = self.n_ctx - len(tokens) - reserved
+            prefix_limit = self.n_ctx // 2 - self.sample_len
+            if prefix_limit > 0:
+                available = min(available, prefix_limit)
+            if available > 0:
+                tokens.extend(prefix_tokens[-available:])
 
         return tuple(tokens)
 

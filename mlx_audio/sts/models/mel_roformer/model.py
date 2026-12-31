@@ -38,8 +38,11 @@ class RMSNorm(nn.Module):
         self.weight = mx.ones((dim,))
 
     def __call__(self, x: mx.array) -> mx.array:
-        norm = mx.sqrt(mx.sum(x * x, axis=-1, keepdims=True))
-        return (x / mx.maximum(norm, 1e-12)) * self.scale * self.weight
+        dtype = x.dtype if mx.issubdtype(x.dtype, mx.floating) else mx.float32
+        x_f32 = x.astype(mx.float32)
+        norm = mx.sqrt(mx.sum(x_f32 * x_f32, axis=-1, keepdims=True))
+        out = (x_f32 / mx.maximum(norm, 1e-12)).astype(dtype)
+        return out * self.scale * self.weight.astype(dtype)
 
 
 @dataclass
@@ -351,15 +354,9 @@ class BandSplit(nn.Module):
         # Initialize output
         output = mx.zeros((B, freq_bins_times_two, T, 2))
 
-        for i, (indices, mask) in enumerate(
-            zip(self.filterbank.freq_indices, band_masks)
-        ):
-            n_freqs = len(indices)
-            # Reshape mask: [B, T, n_freqs*2] → [B, T, n_freqs, 2] → [B, n_freqs, T, 2]
-            mask_reshaped = mask.reshape(B, T, n_freqs, 2).transpose(0, 2, 1, 3)
-            # Scatter-add to output at the band's frequency indices
-            for j, idx in enumerate(indices):
-                output = output.at[:, idx, :, :].add(mask_reshaped[:, j, :, :])
+        for indices, mask in zip(self.filterbank.freq_indices, band_masks):
+            mask = mask.reshape(B, T, len(indices), 2).transpose(0, 2, 1, 3)
+            output = output.at[:, mx.array(indices)].add(mask)
 
         # Average by overlap count
         num_bands = mx.array(self.filterbank.num_bands_per_freq).reshape(1, -1, 1, 1)
@@ -504,12 +501,6 @@ def istft(
     # Reconstruct complex spectrum and split per-(batch, channel) pair.
     complex_spectra = real + 1j * imag  # [B, C, freq_bins, frames]
 
-    # Note on dsp.istft args: pass ``length=None`` (not the target length)
-    # because that branch correctly strips the center-pad; passing the target
-    # length skips center-pad removal and shifts the reconstruction by
-    # ``win_length // 2``. We trim to ``length`` ourselves below. Use
-    # ``normalized=True`` for COLA-style ``window**2`` normalization, matching
-    # PyTorch's ``torch.istft`` default.
     waveforms = []
     for b in range(B):
         for c in range(C):
@@ -519,19 +510,10 @@ def istft(
                 win_length=n_fft,
                 window=window,
                 center=True,
-                length=None,
+                length=length,
                 normalized=True,
             )
-            # dsp.istft's center-strip can leave the output a few samples
-            # short of ``length`` when the chunk size isn't an integer
-            # multiple of hop_length (e.g. ZFTurbo's 352800-sample chunks at
-            # hop=512). Pad to length with zeros — those tail samples lived
-            # in the center-pad region originally and aren't load-bearing.
-            if recon.shape[0] < length:
-                recon = mx.concatenate(
-                    [recon, mx.zeros((length - recon.shape[0],), dtype=recon.dtype)]
-                )
-            waveforms.append(recon[:length])
+            waveforms.append(recon)
 
     out = mx.stack(waveforms, axis=0).reshape(B, C, length)
     return out

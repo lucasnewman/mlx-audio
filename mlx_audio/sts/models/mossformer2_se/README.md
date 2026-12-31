@@ -18,7 +18,7 @@ from mlx_audio.sts import load
 from mlx_audio.sts.models.mossformer2_se import save_audio
 
 # Standard STS loader
-model = load("starkdmi/MossFormer2_SE_48K_MLX")
+model = load("starkdmi/MossFormer2-SE")
 
 # Enhance audio
 enhanced = model.enhance("noisy.wav")
@@ -36,7 +36,7 @@ from mlx_audio.sts.models.mossformer2_se import (
 )
 
 # Load model
-model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2_SE_48K_MLX")
+model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2-SE")
 
 # Enhance audio
 enhanced = model.enhance("noisy.wav")
@@ -69,15 +69,15 @@ enhanced = model.enhance("audio.wav", chunked=False)
 
 ## Precision Options
 
-Precision is inferred from the repo name suffix:
+Precision is read from the `config.json` of the repo:
 
 ```python
 # Full precision (default)
-model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2_SE_48K_MLX")
+model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2-SE")
 
 # Quantized versions
-model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2_SE_48K_MLX-4bit")
-model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2_SE_48K_MLX-8bit")
+model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2-SE-4bit")
+model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2-SE-8bit")
 ```
 
 ## Model Architecture

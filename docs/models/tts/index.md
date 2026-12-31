@@ -10,6 +10,7 @@ MLX-Audio supports a wide range of TTS models optimized for Apple Silicon. Each 
 | [**Kokoro**](kokoro.md) | 82M | EN, JA, ZH, FR, ES, IT, PT, HI | -- | -- | Fast, 54 voice presets, speed control |
 | [**KittenTTS**](https://huggingface.co/collections/mlx-community/kittentts) | 14.6M / 35.5M / 73.8M | EN | -- | -- | KittenTTS 0.8 nano/micro/mini, compact edge-friendly TTS, speed control |
 | [**Qwen3-TTS**](qwen3-tts.md) | 0.6B / 1.7B | ZH, EN, JA, KO, + more | Yes | Yes | Voice cloning, emotion control, voice design, batch generation |
+| [**Libra-TTS**](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/libra_tts/README.md) | 0.3B + codec | 16 languages (EN, ZH, JA, KO, DE, FR, ES, IT, PT, RU, AR, HI, PA, BN, UR, ID) | -- | Yes | 8 voices, 12 speaking styles + pace, inline tags, 24 kHz causal streaming |
 | [**Audio8 TTS Realistic**](audio8.md) | 0.6B + codec | 23 languages | Yes | -- | Multilingual speech synthesis with 44.1 kHz output |
 | [**Maya2 Native**](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/maya2/README.md) | 2.5B | 11 Indic languages + EN | Yes | Yes | 20 named voices, cross-language cloning, 24 kHz Mimi audio |
 | [**Breeze TTS 2**](breeze-tts.md) | 1B | EN, ZH | Yes | Yes | Voice design, cloning, direction, and inline vocal events |
@@ -18,6 +19,7 @@ MLX-Audio supports a wide range of TTS models optimized for Apple Silicon. Each 
 | [**MOSS-TTS**](moss-tts.md) | 8B / 1.7B | 31 languages | Yes | -- | Delay-pattern and local-transformer RVQ generation, full MOSS Audio Tokenizer |
 | [**OmniVoice**](omnivoice.md) | 0.6B backbone + HiggsAudio tokenizer | 646+ languages | Yes | -- | Zero-shot multilingual cloning, nonverbal tags, CMU + pinyin controls |
 | [**Voxtral TTS**](voxtral-tts.md) | 4B | EN, FR, ES, DE, IT, PT, NL, AR, HI | -- | Yes | 20 voice presets, 9 languages, chunked streaming output |
+| [**Orpheus**](orpheus.md) | 3B | EN | Yes | Yes | Long-text narration, built-in voices, streaming playback |
 | [**Svara TTS**](svara.md) | 3B | 19 Indian langs (HI, BN, TA, TE, KN, ML, MR, GU, PA, OR, AS, BH, MAG, MAI, HNE, BRX, DOI, NE, SA, EN-IN) | -- | Yes | Orpheus-family, SNAC 24 kHz, 38 voices, 4-bit/8-bit MLX quants |
 | [**rumik-oss 1**](rumik-oss.md) | 3B | 22 Indic langs (HI, BN, TA, TE, MR, GU, KN, ML, PA, OR, AS, UR, NE, SA, MAI, MNI, BRX, DOI, KOK, SAT, KS) + EN | -- | Yes | Expressive multilingual Indic TTS, description-conditioned delivery (tone, accent, pace), `<laugh>`/`<chuckle>`/`<sigh>` tags, 4 voices, streaming, 8-bit/4-bit MLX quants |
 | [**CSM / MisoTTS**](csm.md) | 1B / 8B | EN | Yes | Yes | Sesame-style conversational speech, voice cloning, multi-turn context |
@@ -30,8 +32,9 @@ MLX-Audio supports a wide range of TTS models optimized for Apple Silicon. Each 
 | [Ming Omni TTS](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/bailingmm/README.md) | 16.8B (A3B) / 0.5B | EN, ZH | Yes | -- | Voice cloning, style/emotion control, music & sound FX generation |
 | [TADA](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/tada/README.md) | 1B / 3B | EN (1B), EN + 9 langs (3B) | Yes | -- | HumeAI, speed control, flow matching |
 | [Echo TTS](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/echo_tts/README.md) | -- | EN | Yes | -- | Diffusion-based, fast voice cloning |
-| [Irodori TTS](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/irodori_tts/README.md) | 500M | JA | Yes | -- | Japanese-only, DiT + DACVAE |
+| [Irodori TTS](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/irodori_tts/README.md) | 500M / 1.2B (v5) | JA | Yes | -- | Japanese-only, DiT + DACVAE, 48kHz, voice design, style captions, inline tags, continuation |
 | [Fish Speech](https://github.com/Blaizzy/mlx-audio/tree/main/mlx_audio/tts/models/fish_qwen3_omni/README.md) | -- | EN | Yes | -- | Inline control tags, multi-speaker, long-form batching |
+| [**Caramel-2**](caramel.md) | 1.1B | English | No | Yes | Two preset voices, tone control, pause tags, 48 kHz |
 | [**VoxCPM2**](voxcpm2.md) | 2B | 30 languages | Yes | -- | 48kHz, voice design, voice cloning, continuation |
 
 ## Quick Start

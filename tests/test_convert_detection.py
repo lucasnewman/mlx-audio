@@ -11,7 +11,7 @@ def test_path_detection_prefers_specific_model_family(monkeypatch):
     monkeypatch.setattr(
         convert,
         "get_detection_hints",
-        lambda domain: {"path_patterns": patterns.get(domain, {})},
+        lambda domain, **kwargs: {"path_patterns": patterns.get(domain, {})},
     )
 
     for checkpoint in (

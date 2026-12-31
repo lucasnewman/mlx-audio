@@ -743,6 +743,7 @@ class StreamingState:
     # AOSC silence profile (v2.1)
     mean_sil_emb: mx.array  # (1, emb_dim) running mean silence embedding
     n_sil_frames: mx.array  # (1,) count of silence frames seen
+    elapsed_seconds: float = 0.0
 
     @property
     def spkcache_len(self) -> int:
@@ -870,6 +871,7 @@ class Model(nn.Module):
             threshold=threshold,
             min_duration=min_duration,
             merge_gap=merge_gap,
+            audio_duration=waveform.shape[-1] / proc.sampling_rate,
         )
 
         if trim_offset > 0:
@@ -929,6 +931,8 @@ class Model(nn.Module):
         chunk_length: mx.array,
         state: StreamingState,
         right_context_embs: Optional[mx.array] = None,
+        *,
+        chunk_duration: Optional[float] = None,
     ) -> Tuple[mx.array, StreamingState]:
         """Process one chunk of mel features through the streaming pipeline.
 
@@ -942,6 +946,8 @@ class Model(nn.Module):
             state: Current :class:`StreamingState`.
             right_context_embs: Optional ``(1, rc_frames, emb_dim)`` pre-encoded
                 right context embeddings (file mode only).
+            chunk_duration: Original audio duration in seconds. Defaults to
+                one hop per valid mel frame. Pass the exact duration for padded features.
 
         Returns:
             ``(chunk_preds, new_state)`` where ``chunk_preds`` is an mx.array
@@ -1021,6 +1027,10 @@ class Model(nn.Module):
             updated_fifo_preds,
         )
 
+        if chunk_duration is None:
+            proc = self._processor_config
+            chunk_duration = chunk_length.item() * proc.hop_length / proc.sampling_rate
+        new_state.elapsed_seconds = state.elapsed_seconds + chunk_duration
         return chunk_preds[0], new_state
 
     def generate_stream(
@@ -1168,9 +1178,10 @@ class Model(nn.Module):
             )
             mx.eval(all_pre_embs)
 
+        audio_samples = waveform.shape[-1]
         if verbose:
-            audio_dur = waveform.shape[-1] / proc.sampling_rate
-            n_chunks = math.ceil(total_mel_frames / chunk_mel)
+            audio_dur = audio_samples / proc.sampling_rate
+            n_chunks = math.ceil(audio_samples / (chunk_mel * proc.hop_length))
             print(
                 f"Streaming: {audio_dur:.2f}s audio in {n_chunks} chunks "
                 f"({chunk_duration:.1f}s each)"
@@ -1181,7 +1192,10 @@ class Model(nn.Module):
         chunk_idx = 0
         emb_offset = 0  # track position in pre-encoded embeddings
 
-        while offset_mel < total_mel_frames:
+        while (
+            offset_mel < total_mel_frames
+            and offset_mel * proc.hop_length < audio_samples
+        ):
             end_mel = min(offset_mel + chunk_mel, total_mel_frames)
             chunk_feat = features[:, :, offset_mel:end_mel]
             chunk_len = mx.array([chunk_feat.shape[2]])
@@ -1199,11 +1213,17 @@ class Model(nn.Module):
                     right_ctx = all_pre_embs[:, rc_start:rc_end, :]
                 emb_offset += chunk_emb_len
 
+            start_sample = offset_mel * proc.hop_length
+            end_sample = min(audio_samples, end_mel * proc.hop_length)
+            chunk_time_offset = start_sample / proc.sampling_rate
+            duration = (end_sample - start_sample) / proc.sampling_rate
             chunk_preds, state = self.streaming_step(
-                chunk_feat, chunk_len, state, right_context_embs=right_ctx
+                chunk_feat,
+                chunk_len,
+                state,
+                right_context_embs=right_ctx,
+                chunk_duration=duration,
             )
-
-            chunk_time_offset = (offset_mel * proc.hop_length) / proc.sampling_rate
 
             segments = self._preds_to_segments(
                 chunk_preds,
@@ -1211,6 +1231,7 @@ class Model(nn.Module):
                 threshold=threshold,
                 min_duration=min_duration,
                 merge_gap=merge_gap,
+                audio_duration=duration,
             )
 
             segments = [
@@ -1227,7 +1248,7 @@ class Model(nn.Module):
             if verbose:
                 chunk_idx += 1
                 t0 = chunk_time_offset + trim_offset_sec
-                t1 = t0 + chunk_preds.shape[0] * frame_duration
+                t1 = t0 + duration
                 print(
                     f"  Chunk {chunk_idx}: {t0:.2f}s-{t1:.2f}s  "
                     f"{len(segments)} segments, "
@@ -1340,10 +1361,11 @@ class Model(nn.Module):
         if chunk_mx.ndim > 1:
             chunk_mx = mx.mean(chunk_mx, axis=-1)
 
+        chunk_duration = chunk_mx.shape[0] / sample_rate
         if sample_rate != proc.sampling_rate:
             chunk_mx = self._resample(chunk_mx, sample_rate, proc.sampling_rate)
 
-        chunk_time_offset = state.frames_processed * frame_duration
+        chunk_time_offset = state.elapsed_seconds
 
         use_v2_feats = self.config.modules_config.use_aosc
         if not use_v2_feats:
@@ -1362,7 +1384,9 @@ class Model(nn.Module):
         )
         feature_lengths = mx.array([features.shape[2]])
 
-        chunk_preds, state = self.streaming_step(features, feature_lengths, state)
+        chunk_preds, state = self.streaming_step(
+            features, feature_lengths, state, chunk_duration=chunk_duration
+        )
 
         segments = self._preds_to_segments(
             chunk_preds,
@@ -1370,6 +1394,7 @@ class Model(nn.Module):
             threshold=threshold,
             min_duration=min_duration,
             merge_gap=merge_gap,
+            audio_duration=chunk_duration,
         )
 
         segments = [
@@ -1495,6 +1520,7 @@ class Model(nn.Module):
             fifo=new_fifo,
             fifo_preds=new_fifo_preds,
             frames_processed=state.frames_processed,
+            elapsed_seconds=state.elapsed_seconds,
             mean_sil_emb=mean_sil_emb,
             n_sil_frames=n_sil_frames,
         )
@@ -1835,6 +1861,7 @@ class Model(nn.Module):
         threshold: float = 0.5,
         min_duration: float = 0.0,
         merge_gap: float = 0.0,
+        audio_duration: Optional[float] = None,
     ) -> List[DiarizationSegment]:
         """Convert frame-level predictions to time segments.
 
@@ -1844,6 +1871,7 @@ class Model(nn.Module):
             threshold: Activity threshold
             min_duration: Minimum segment duration
             merge_gap: Maximum gap to merge segments
+            audio_duration: Audio length in seconds before frame padding
 
         Returns:
             List of DiarizationSegment
@@ -1875,9 +1903,12 @@ class Model(nn.Module):
             for s, e in zip(starts, ends):
                 start_time = s * frame_duration
                 end_time = e * frame_duration
+                if audio_duration is not None:
+                    end_time = min(end_time, audio_duration)
                 duration = end_time - start_time
 
-                if duration >= min_duration:
+                # Allow 1 ns for roundoff when subtracting timestamps.
+                if duration > 0 and duration + 1e-9 >= min_duration:
                     spk_segments.append(
                         DiarizationSegment(
                             start=start_time,
@@ -1959,7 +1990,10 @@ class Model(nn.Module):
                 break
 
         start_sample = start_frame * frame_len
-        end_sample = min(end_frame * frame_len, waveform.shape[0])
+        # Preserve the partial last frame when no trailing silence was trimmed.
+        end_sample = (
+            waveform.shape[0] if end_frame == num_frames else end_frame * frame_len
+        )
 
         if start_sample == 0 and end_sample == waveform.shape[0]:
             return waveform, 0

@@ -21,7 +21,8 @@ class StubTokenizer:
     eos_token_id = 151645
 
     def __init__(self):
-        self.offset = 1000
+        # Keep text IDs above the audio markers and within the 256-token vocabulary.
+        self.offset = 50
 
     def encode(self, text, add_special_tokens=False):
         if text in {str(i) for i in range(10)}:
@@ -317,6 +318,8 @@ def test_parse_structured_segments_falls_back_to_audio_duration():
 
 def test_tiny_generate_runs():
     cfg = tiny_config()
+    # Keep EOS out of reach so random weights always exercise both decode steps.
+    cfg.eos_token_id = cfg.language_config.vocab_size
     model = Model(cfg)
     model._processor = make_processor(cfg)
     out = model.generate(

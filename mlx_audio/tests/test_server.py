@@ -1,8 +1,11 @@
+import asyncio
 import functools
 import inspect
 import io
 import json
+import os
 import queue
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -20,8 +23,10 @@ from mlx_audio.audio_io import write as audio_write
 pytest.importorskip("multipart", reason="python-multipart is required for server tests")
 
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
-from mlx_audio.server import _stream_inference_results, _stream_transcription, app
+from mlx_audio import server
+from mlx_audio.server import _InferenceStreamingResponse, _stream_transcription, app
 from mlx_audio.server_inference import InferenceResultChunk
 from mlx_audio.utils import resample_audio
 
@@ -39,6 +44,220 @@ def mock_model_provider():
     ) as mock_provider:
         mock_provider.load_model = MagicMock()
         yield mock_provider
+
+
+@pytest.fixture
+def model_cache(monkeypatch):
+    loader = MagicMock(side_effect=lambda name: object())
+    clear_cache = MagicMock()
+    monkeypatch.setattr(server, "load_model", loader)
+    monkeypatch.setattr(server.mx, "clear_cache", clear_cache)
+    return server.ModelProvider(), loader, clear_cache
+
+
+@pytest.mark.parametrize("raw_limit", [None, "", "0", "invalid", "-1"])
+def test_model_cache_unlimited(monkeypatch, model_cache, raw_limit):
+    provider, loader, clear_cache = model_cache
+    if raw_limit is None:
+        monkeypatch.delenv("MLX_AUDIO_MAX_LOADED_MODELS", raising=False)
+    else:
+        monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", raw_limit)
+
+    if raw_limit in ("invalid", "-1"):
+        with pytest.warns(RuntimeWarning, match="MLX_AUDIO_MAX_LOADED_MODELS"):
+            for name in ("A", "B", "C"):
+                provider.load_model(name)
+    else:
+        for name in ("A", "B", "C"):
+            provider.load_model(name)
+        assert provider.load_model("A") is provider.models["A"]
+
+    assert asyncio.run(provider.get_available_models()) == ["A", "B", "C"]
+    assert loader.call_count == 3
+    clear_cache.assert_not_called()
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_model_cache_evicts_after_loading(monkeypatch, model_cache, refresh):
+    provider, loader, clear_cache = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "2")
+    first = provider.load_model("A")
+    provider.load_model("B")
+    if refresh:
+        assert provider.load_model("A") is first
+    clear_cache.assert_not_called()
+    remaining = "A" if refresh else "B"
+
+    def load_third(name):
+        assert name == "C"
+        assert list(provider.models) == (["B", "A"] if refresh else ["A", "B"])
+        clear_cache.assert_not_called()
+        return object()
+
+    loader.side_effect = load_third
+    provider.load_model("C")
+    assert asyncio.run(provider.get_available_models()) == [remaining, "C"]
+    assert loader.call_count == 3
+    clear_cache.assert_called_once_with()
+    assert asyncio.run(provider.remove_model(remaining))
+    assert not asyncio.run(provider.remove_model(remaining))
+    assert asyncio.run(provider.get_available_models()) == ["C"]
+
+
+def test_model_cache_failed_load_preserves_cached_models(monkeypatch, model_cache):
+    provider, loader, clear_cache = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "0")
+    for name in ("A", "B", "C"):
+        provider.load_model(name)
+    cached = list(provider.models.items())
+
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "2")
+    loader.side_effect = RuntimeError("load failed")
+    with pytest.raises(RuntimeError, match="load failed"):
+        provider.load_model("D")
+
+    assert list(provider.models.items()) == cached
+    clear_cache.assert_not_called()
+
+
+def _start_model_load(provider, name):
+    outcome = {}
+
+    def load():
+        try:
+            outcome["model"] = provider.load_model(name)
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=load, daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+def _model_load_result(worker):
+    thread, outcome = worker
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "Model load worker did not finish"
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["model"]
+
+
+def test_model_cache_hit_during_slow_miss(monkeypatch, model_cache):
+    provider, loader, _ = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "2")
+    cached = provider.load_model("A")
+    loading = threading.Event()
+    release = threading.Event()
+
+    def load_slow_model(name):
+        assert name == "B"
+        loading.set()
+        assert release.wait(timeout=10)
+        return object()
+
+    loader.side_effect = load_slow_model
+    miss = _start_model_load(provider, "B")
+    try:
+        assert loading.wait(timeout=5)
+        hit = _start_model_load(provider, "A")
+        assert _model_load_result(hit) is cached
+    finally:
+        release.set()
+        _model_load_result(miss)
+
+
+def test_model_cache_trims_after_concurrent_misses(monkeypatch, model_cache):
+    provider, loader, clear_cache = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "1")
+    first_loading = threading.Event()
+    release_first = threading.Event()
+
+    def load_concurrently(name):
+        if name == "A":
+            first_loading.set()
+            assert release_first.wait(timeout=10)
+        return object()
+
+    loader.side_effect = load_concurrently
+    first = _start_model_load(provider, "A")
+    try:
+        assert first_loading.wait(timeout=5)
+        second = _start_model_load(provider, "B")
+        second_model = _model_load_result(second)
+        assert list(provider.models.items()) == [("B", second_model)]
+        clear_cache.assert_not_called()
+    finally:
+        release_first.set()
+        first_model = _model_load_result(first)
+
+    assert list(provider.models.items()) == [("A", first_model)]
+    clear_cache.assert_called_once_with()
+
+
+def test_model_cache_concurrent_misses_for_same_key(monkeypatch, model_cache):
+    provider, loader, _ = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "1")
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+    release_both = threading.Event()
+    release_second = threading.Event()
+    first_model, second_model = object(), object()
+
+    def load_concurrently(name):
+        assert name == "A"
+        if not first_entered.is_set():
+            first_entered.set()
+            assert release_both.wait(timeout=10)
+            return first_model
+
+        second_entered.set()
+        assert release_both.wait(timeout=10)
+        assert release_second.wait(timeout=10)
+        return second_model
+
+    loader.side_effect = load_concurrently
+    first = _start_model_load(provider, "A")
+    second = None
+    try:
+        assert first_entered.wait(timeout=5)
+        second = _start_model_load(provider, "A")
+        assert second_entered.wait(timeout=5)
+        release_both.set()
+        assert _model_load_result(first) is first_model
+    finally:
+        release_both.set()
+        release_second.set()
+        if second is not None:
+            second_result = _model_load_result(second)
+        _model_load_result(first)
+
+    assert second_result is first_model
+    assert list(provider.models.items()) == [("A", first_model)]
+    assert loader.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "expected"), [([], "4"), (["0"], "0"), (["2"], "2")]
+)
+def test_max_loaded_models_cli(monkeypatch, tmp_path, cli_args, expected):
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "4")
+    argv = ["mlx_audio.server", "--log-dir", str(tmp_path)]
+    if cli_args:
+        argv.extend(["--max-loaded-models", *cli_args])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(server, "setup_cors", MagicMock())
+
+    def check_environment(*args, **kwargs):
+        assert os.environ["MLX_AUDIO_MAX_LOADED_MODELS"] == expected
+
+    run = MagicMock(side_effect=check_environment)
+    monkeypatch.setattr(server.uvicorn, "run", run)
+
+    server.main()
+
+    assert os.environ["MLX_AUDIO_MAX_LOADED_MODELS"] == expected
+    run.assert_called_once()
 
 
 def test_list_models_empty(client, mock_model_provider):
@@ -154,6 +373,7 @@ def test_tts_speech(client, mock_model_provider):
         ("base", {"voice": "Vivian"}, "does not support 'voice'"),
         ("base", {"instruct": "Warm narrator"}, "does not support 'instruct'"),
         ("base", {"ref_audio": None}, "requires 'ref_audio'"),
+        ("base", {"ref_text": ["Reference transcript"]}, "single reference"),
     ],
 )
 def test_tts_speech_rejects_invalid_qwen_clone_options(
@@ -164,6 +384,7 @@ def test_tts_speech_rejects_invalid_qwen_clone_options(
     model = Model.__new__(Model)
     model.config = SimpleNamespace(tts_model_type=model_type)
     model.generate_config = {}
+    model.speech_tokenizer = None
     model._sample_rate = 24000
     mock_model_provider.load_model.return_value = model
     reference = tmp_path / "reference.wav"
@@ -302,6 +523,70 @@ def test_tts_speech_load_failure_returns_500(client, mock_model_provider):
     assert "some-model" in body["detail"]
 
 
+@pytest.fixture
+def speak(mock_model_provider):
+    with TestClient(app, raise_server_exceptions=False) as client:
+
+        def post(generate, stream, response_format="pcm"):
+            mock_model_provider.load_model.return_value = SimpleNamespace(
+                generate=generate
+            )
+            return client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "test",
+                    "input": "Hello",
+                    "response_format": response_format,
+                    "stream": stream,
+                },
+            )
+
+        yield post
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_speech_without_audio_returns_error(speak, stream):
+    response = speak(lambda text, **kwargs: iter(()), stream)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "No audio generated"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("response_format", ["pcm", "wav"])
+def test_speech_with_zero_samples_returns_error(speak, stream, response_format):
+    def generate(text, **kwargs):
+        yield MockAudioResult(np.empty(0, dtype=np.float32), 24000)
+
+    response = speak(generate, stream, response_format)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "No audio generated"}
+    assert "content-disposition" not in response.headers
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_speech_failure_before_first_chunk_returns_error(speak, stream):
+    def generate(text, **kwargs):
+        raise RuntimeError("decoder failed")
+
+    response = speak(generate, stream)
+    assert response.status_code == 500
+    assert "content-disposition" not in response.headers
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_speech_preserves_first_and_subsequent_audio(speak, stream):
+    def generate(text, **kwargs):
+        for samples in ([100, -200], [300, -400]):
+            yield MockAudioResult(np.array(samples, dtype=np.int16), 24000)
+
+    response = speak(generate, stream)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/pcm"
+    assert (
+        response.content == np.array([100, -200, 300, -400], dtype=np.int16).tobytes()
+    )
+
+
 def test_stt_transcriptions_bad_model_returns_404(client, mock_model_provider):
     """Same silent-200 hazard applies to the default ndjson streaming response."""
 
@@ -324,6 +609,89 @@ def test_stt_transcriptions_bad_model_returns_404(client, mock_model_provider):
     body = response.json()
     assert "detail" in body
     assert "does-not-exist-on-hf" in body["detail"]
+
+
+@pytest.mark.parametrize("endpoint", ["transcriptions", "separations"])
+async def test_server_responds_during_upload_decode(endpoint, monkeypatch):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+
+    def decode(*args, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        raise ValueError("decode failed")
+
+    monkeypatch.setattr("mlx_audio.server.audio_read", decode)
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        upload = asyncio.create_task(
+            client.post(
+                f"/v1/audio/{endpoint}",
+                files={"file": ("clip.m4a", b"audio")},
+                data={"model": "probe"},
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert (await client.get("/")).status_code == 200
+            assert not upload.done()
+        finally:
+            release.set()
+            with pytest.raises(ValueError, match="decode failed"):
+                await upload
+
+
+@pytest.mark.parametrize("kind", ["tts", "stt"])
+def test_inference_uses_preflight_model_after_eviction(monkeypatch, model_cache, kind):
+    provider, loader, _ = model_cache
+    monkeypatch.setenv("MLX_AUDIO_MAX_LOADED_MODELS", "1")
+    monkeypatch.setattr(server, "model_provider", provider)
+    if kind == "tts":
+        model = SimpleNamespace(generate=sync_mock_audio_stream_generator)
+    else:
+        model = SimpleNamespace(generate=lambda audio: {"text": "hello"})
+    loader.side_effect = [model, object(), RuntimeError("unexpected reload")]
+
+    # Force another model into the cache between preflight and inference.
+    broker = server.get_inference_broker()
+    submit = broker.submit
+
+    def submit_with_eviction(**kwargs):
+        if kwargs["endpoint_kind"] == kind:
+            provider.load_model("B")
+        return submit(**kwargs)
+
+    monkeypatch.setattr(broker, "submit", submit_with_eviction)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        if kind == "tts":
+            response = client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "A",
+                    "input": "hi",
+                    "stream": True,
+                    "response_format": "wav",
+                },
+            )
+            assert response.content.startswith(b"RIFF")
+        else:
+            response = client.post(
+                "/v1/audio/transcriptions",
+                files={
+                    "file": (
+                        "test.mp3",
+                        _make_transcription_audio_buffer(),
+                        "audio/mp3",
+                    )
+                },
+                data={"model": "A", "stream": True},
+            )
+            assert response.json() == {"text": "hello"}
+    assert response.status_code == 200
+    assert loader.call_count == 2
+    assert list(provider.models) == ["B"]
 
 
 def test_stt_transcriptions(client, mock_model_provider):
@@ -758,7 +1126,8 @@ def test_realtime_ws_declared_48k_reaches_model_at_16k(client, mock_model_provid
 
     First commit carries the 1.5 s initial buffer (72000 -> 24000 samples);
     the second flushes after the 5 s cap crossing on a 300 ms boundary
-    (244800 -> 81600).
+    (244800 -> 81600); the third carries the 0.9 s left at stop
+    (43200 -> 14400).
     """
     gen_fn = _make_streaming_generate(["ok"])
     _, mock_stt_model = _ws_send_audio_and_collect(
@@ -766,12 +1135,146 @@ def test_realtime_ws_declared_48k_reaches_model_at_16k(client, mock_model_provid
     )
 
     tracked = mock_stt_model.generate
-    assert len(tracked.call_args_list) == 2
+    assert len(tracked.call_args_list) == 3
     first_audio = tracked.call_args_list[0][0][0]
     second_audio = tracked.call_args_list[1][0][0]
+    third_audio = tracked.call_args_list[2][0][0]
     assert isinstance(first_audio, mx.array)
     assert len(first_audio) == 24000
     assert len(second_audio) == 81600
+    assert len(third_audio) == 14400
+
+
+def _ws_send_and_stop(client, mock_model_provider, generate_fn, audio):
+    """Connect WS, send audio in 300 ms chunks, stop, and return all messages."""
+    mock_stt_model = MagicMock()
+    mock_stt_model.generate = _trackable(generate_fn)
+    mock_stt_model.sample_rate = 16000
+    mock_model_provider.load_model = MagicMock(return_value=mock_stt_model)
+
+    messages = []
+    with client.websocket_connect("/v1/audio/transcriptions/realtime") as ws:
+        ws.send_json({"model": "test-model", "sample_rate": 16000})
+        assert ws.receive_json()["status"] == "ready"
+        for i in range(0, len(audio), 4800):
+            ws.send_bytes(audio[i : i + 4800].tobytes())
+        ws.send_json({"action": "stop"})
+        while True:
+            try:
+                messages.append(ws.receive_json())
+            except Exception:
+                break
+    return messages, mock_stt_model.generate.call_args_list
+
+
+def test_realtime_ws_stop_transcribes_buffered_speech(client, mock_model_provider):
+    """Speech with no pause after it is transcribed when the client stops."""
+    messages, calls = _ws_send_and_stop(
+        client,
+        mock_model_provider,
+        _make_streaming_generate(["Hello", " world"]),
+        make_speech_audio(1.2),
+    )
+
+    assert [m.get("delta") for m in messages[:-1]] == ["Hello", " world"]
+    assert messages[-1]["type"] == "complete"
+    assert messages[-1]["text"] == "Hello world"
+    assert messages[-1]["is_partial"] is False
+    assert len(calls) == 1
+    assert len(calls[0][0][0]) == 19200
+
+
+def test_realtime_ws_stop_transcribes_with_non_streaming_model(
+    client, mock_model_provider
+):
+    messages, calls = _ws_send_and_stop(
+        client,
+        mock_model_provider,
+        _make_non_streaming_generate("Hello world"),
+        make_speech_audio(1.2),
+    )
+
+    assert len(calls) == 1
+    assert [(m["text"], m["is_partial"]) for m in messages] == [("Hello world", False)]
+
+
+def test_realtime_ws_stop_without_buffered_speech(client, mock_model_provider):
+    messages, calls = _ws_send_and_stop(
+        client,
+        mock_model_provider,
+        _make_streaming_generate(["Hello"]),
+        make_silence_audio(1.2),
+    )
+
+    assert messages == []
+    assert calls == []
+
+
+@pytest.mark.parametrize("tail_is_speech", [False, True])
+def test_realtime_ws_stop_after_final(client, mock_model_provider, tail_is_speech):
+    # VAD can still flag silence as speech just after the 5.1s final.
+    tail = make_speech_audio(0.3) if tail_is_speech else make_silence_audio(0.3)
+    audio = np.concatenate([make_speech_audio(5.1), tail])
+    messages, calls = _ws_send_and_stop(
+        client, mock_model_provider, _make_streaming_generate(["ok"]), audio
+    )
+
+    expected_sizes = [24000, 81600, 4800] if tail_is_speech else [24000, 81600]
+    assert [len(args[0]) for args, _ in calls] == expected_sizes
+    completes = [m for m in messages if m["type"] == "complete"]
+    assert [m["is_partial"] for m in completes] == (
+        [True, False, False] if tail_is_speech else [True, False]
+    )
+
+
+def test_realtime_ws_stop_reports_transcription_error(client, mock_model_provider):
+    def generate(audio, *, stream=False, language=None, verbose=False):
+        raise RuntimeError("inference failed")
+
+    messages, _ = _ws_send_and_stop(
+        client, mock_model_provider, generate, make_speech_audio(1.2)
+    )
+
+    assert messages == [{"error": "inference failed", "status": "error"}]
+
+
+@pytest.mark.parametrize("trailing_silence", [0.0, 0.3])
+def test_realtime_ws_stop_does_not_retry_failed_final(
+    client, mock_model_provider, trailing_silence
+):
+    def generate(audio, *, stream=False, language=None, verbose=False):
+        if len(audio) == 24000:
+            yield "partial"
+            return
+        yield "prefix"
+        raise RuntimeError("decode failed")
+
+    audio = np.concatenate(
+        [make_speech_audio(5.1), make_silence_audio(trailing_silence)]
+    )
+    messages, calls = _ws_send_and_stop(client, mock_model_provider, generate, audio)
+
+    assert [len(args[0]) for args, _ in calls] == [24000, 81600]
+    assert messages[2:] == [
+        {"type": "delta", "delta": "prefix"},
+        {"error": "decode failed", "status": "error"},
+    ]
+
+
+def test_realtime_ws_new_speech_after_failed_final(client, mock_model_provider):
+    def generate(audio, *, stream=False, language=None, verbose=False):
+        if len(audio) == 81600:
+            raise RuntimeError("decode failed")
+        yield "ok"
+
+    messages, calls = _ws_send_and_stop(
+        client, mock_model_provider, generate, make_speech_audio(5.4)
+    )
+
+    assert [len(args[0]) for args, _ in calls] == [24000, 81600, 86400]
+    assert messages[2] == {"error": "decode failed", "status": "error"}
+    assert messages[-1]["type"] == "complete"
+    assert messages[-1]["is_partial"] is False
 
 
 class _RecordingWebSocket:
@@ -1121,6 +1624,53 @@ def test_realtime_ws_server_vad_idle_during_silence(
     assert session.feed_calls == 0, "the transcription model was fed silence"
 
 
+@pytest.mark.parametrize(
+    "invalid", [{"threshold": "0.7"}, {"prefix_padding_ms": 1e308}]
+)
+def test_realtime_ws_rejected_update_preserves_turn(
+    client, mock_model_provider, monkeypatch, invalid
+):
+    import base64
+
+    monkeypatch.delenv("MLX_AUDIO_REALTIME_MODEL", raising=False)
+    mock_model_provider.load_model.return_value = _FakeStreamingModel()
+    monkeypatch.setattr(
+        "mlx_audio.server._load_realtime_vad_model", lambda _: _FakeVadModel([])
+    )
+    with client.websocket_connect("/v1/realtime?model=original") as ws:
+        original = ws.receive_json()["session"]
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": base64.b64encode(bytes(1024)).decode(),
+            }
+        )
+        item_id = ws.receive_json()["item"]["id"]
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "model": "replacement",
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcm", "rate": 16000},
+                            "turn_detection": {"type": "server_vad", **invalid},
+                        }
+                    },
+                },
+            }
+        )
+        assert ws.receive_json()["type"] == "error"
+        ws.send_json({"type": "session.update", "session": {}})
+        assert ws.receive_json()["session"] == original
+        mock_model_provider.load_model.assert_called_once_with("original")
+
+        ws.send_json({"type": "input_audio_buffer.commit"})
+        committed = ws.receive_json()
+        assert committed["type"] == "input_audio_buffer.committed"
+        assert committed["item_id"] == item_id
+
+
 def test_realtime_ws_rejects_semantic_vad(client, mock_model_provider):
     """semantic_vad is not implemented yet → the server replies with an error
     rather than silently ignoring the request."""
@@ -1385,9 +1935,93 @@ class _FakeInferenceHandle:
         self.cancelled = True
 
 
-class _ConnectedRequest:
-    async def is_disconnected(self):
-        return False
+def _http_scope(version="2.4"):
+    return {"type": "http", "asgi": {"spec_version": version}}
+
+
+@pytest.mark.parametrize("version", ["2.3", "2.4"])
+async def test_disconnect_before_first_audio_cancels_inference(monkeypatch, version):
+    waiting = asyncio.Event()
+    broker = MagicMock()
+    handle = broker.submit.return_value
+
+    async def wait_for_audio(handle):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    async def disconnect():
+        await waiting.wait()
+        return {"type": "http.disconnect"}
+
+    monkeypatch.setattr(server, "_preflight_model_load", AsyncMock())
+    monkeypatch.setattr(server, "get_inference_broker", lambda: broker)
+    monkeypatch.setattr(server, "_next_inference_chunk", wait_for_audio)
+    send = AsyncMock()
+    async with asyncio.timeout(5):
+        response = await server.tts_speech(
+            server.SpeechRequest(model="test", input="Hello", stream=True),
+        )
+        await response(_http_scope(version), disconnect, send)
+
+    handle.cancel.assert_called_once()
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("version", ["2.3", "2.4"])
+@pytest.mark.parametrize("after_first", [False, True])
+async def test_disconnect_while_waiting_for_inference(
+    monkeypatch, version, after_first
+):
+    chunks = [InferenceResultChunk(kind="data", payload=b"pcm")] if after_first else []
+    handle = _FakeInferenceHandle(chunks)
+    waiting = asyncio.Event()
+
+    async def next_chunk(handle):
+        if not handle.result_queue.empty():
+            return handle.result_queue.get_nowait()
+        waiting.set()
+        await asyncio.Future()
+
+    async def disconnect():
+        await waiting.wait()
+        return {"type": "http.disconnect"}
+
+    monkeypatch.setattr(server, "_next_inference_chunk", next_chunk)
+    response = _InferenceStreamingResponse(handle)
+    receive = AsyncMock(side_effect=disconnect)
+    send = AsyncMock()
+    await asyncio.wait_for(response(_http_scope(version), receive, send), timeout=5)
+
+    receive.assert_awaited_once()
+    assert handle.cancelled
+    assert send.await_args_list[0].args[0]["type"] == "http.response.start"
+    bodies = [call.args[0]["body"] for call in send.await_args_list[1:]]
+    assert bodies == ([b"pcm"] if after_first else [])
+
+
+@pytest.mark.parametrize("stage", ["http.response.start", "http.response.body"])
+@pytest.mark.parametrize(
+    "version, error", [("2.3", BrokenPipeError), ("2.4", ClientDisconnect)]
+)
+async def test_failed_send_cancels_inference(stage, version, error):
+    handle = _FakeInferenceHandle(
+        [
+            InferenceResultChunk(kind="data", payload=b"pcm"),
+            InferenceResultChunk(kind="data", payload=b"more"),
+            InferenceResultChunk(kind="done"),
+        ]
+    )
+    response = _InferenceStreamingResponse(handle)
+
+    async def send(message):
+        if message["type"] == stage:
+            raise BrokenPipeError()
+
+    with pytest.raises(error):
+        await response(_http_scope(version), asyncio.Event().wait, send)
+
+    assert handle.cancelled
+    assert await anext(response.body_iterator, None) is None
 
 
 async def test_stream_inference_results_reports_ndjson_error():
@@ -1398,29 +2032,27 @@ async def test_stream_inference_results_reports_ndjson_error():
         ]
     )
 
-    payloads = [
-        payload
-        async for payload in _stream_inference_results(
-            handle, _ConnectedRequest(), ndjson_errors=True
-        )
-    ]
+    send = AsyncMock()
+    response = _InferenceStreamingResponse(handle, ndjson_errors=True)
+    await response(_http_scope(), asyncio.Event().wait, send)
+    payloads = [call.args[0]["body"] for call in send.await_args_list[1:]]
 
-    assert payloads[0] == '{"text": "hello"}\n'
+    assert len(payloads) == 3 and payloads[-1] == b""
+    assert payloads[0] == b'{"text": "hello"}\n'
     assert json.loads(payloads[1]) == {
         "error": {"message": "processor missing", "type": "ValueError"}
     }
     assert handle.cancelled
 
 
-async def test_stream_inference_results_reraises_error_by_default():
-    error = ValueError("processor missing")
+@pytest.mark.parametrize("error_type", [ValueError, FileNotFoundError])
+async def test_stream_inference_results_reraises_error_by_default(error_type):
+    error = error_type("processor missing")
     handle = _FakeInferenceHandle([InferenceResultChunk(kind="error", error=error)])
 
-    with pytest.raises(ValueError, match="processor missing") as exc_info:
-        async for _ in _stream_inference_results(
-            handle, _ConnectedRequest(), ndjson_errors=False
-        ):
-            pass
+    response = _InferenceStreamingResponse(handle)
+    with pytest.raises(error_type, match="processor missing") as exc_info:
+        await response(_http_scope(), asyncio.Event().wait, AsyncMock())
 
     assert exc_info.value is error
     assert handle.cancelled
@@ -1562,18 +2194,17 @@ def test_tts_speech_without_generate_config_keeps_server_defaults(
 
 
 def _tts_inference_request(model, **fields):
-    from mlx_audio.server import SpeechRequest, SpeechTaskPayload, TTSExecutionAdapter
+    from mlx_audio.server import SpeechRequest, SpeechTaskPayload
     from mlx_audio.server_inference import InferenceRequest
 
-    request = InferenceRequest(
+    return InferenceRequest(
         endpoint_kind="tts",
         model_name="qwen3_tts",
         payload=SpeechTaskPayload(
-            request=SpeechRequest(model="qwen3_tts", input="Hello", **fields)
+            request=SpeechRequest(model="qwen3_tts", input="Hello", **fields),
+            loaded_model=model,
         ),
     )
-    setattr(request, TTSExecutionAdapter._REQUEST_MODEL_ATTR, model)
-    return request
 
 
 @pytest.mark.parametrize("preserve_path", [True, False])
@@ -1664,6 +2295,33 @@ def test_tts_seeded_requests_bypass_both_batch_paths():
     for supports in (adapter.supports_batch, adapter.supports_continuous_batch):
         assert supports(_tts_inference_request(model))
         assert not supports(_tts_inference_request(model, seed=0))
+
+
+@pytest.mark.parametrize("model_type", ["custom_voice", "base"])
+def test_qwen_tts_only_batches_single_line_requests(model_type, tmp_path):
+    from mlx_audio.server import TTSExecutionAdapter
+    from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model
+
+    model = Model.__new__(Model)
+    model.config = SimpleNamespace(tts_model_type=model_type)
+    model.speech_tokenizer = SimpleNamespace(has_encoder=True)
+    if model_type == "base":
+        reference = tmp_path / "reference.wav"
+        audio_write(reference, np.zeros(1600, dtype=np.int16), 16000)
+        request = _tts_inference_request(
+            model, ref_audio=str(reference), ref_text="Reference"
+        )
+    else:
+        request = _tts_inference_request(model, voice="Vivian")
+
+    adapter = TTSExecutionAdapter()
+    assert adapter.supports_batch(request)
+    assert adapter.supports_continuous_batch(request) == (model_type == "custom_voice")
+
+    for text in ("Hello!\nHow are you?", "   ", ""):
+        request.payload.request.input = text
+        assert not adapter.supports_batch(request)
+        assert not adapter.supports_continuous_batch(request)
 
 
 @pytest.mark.parametrize("kind", ["tts", "stt"])
@@ -1857,6 +2515,32 @@ def test_tts_run_batch_joins_bfloat16_chunks():
         assert request.result_queue.get_nowait().kind == "done"
 
 
+def test_tts_run_batch_rejects_only_sequences_without_samples():
+    samples = np.array([100, -200], dtype=np.int16)
+
+    def batch_generate(texts):
+        yield SimpleNamespace(audio=samples, sample_rate=16000, sequence_idx=1)
+        for idx in range(len(texts)):
+            yield SimpleNamespace(
+                audio=mx.zeros((0,)), sample_rate=16000, sequence_idx=idx
+            )
+
+    model = SimpleNamespace(batch_generate=batch_generate)
+    requests = [_tts_inference_request(model, response_format="pcm") for _ in range(2)]
+    server.TTSExecutionAdapter().run_batch(requests)
+
+    empty, valid = requests
+    failure = empty.result_queue.get_nowait()
+    assert failure.kind == "error"
+    assert failure.error.status_code == 400
+    assert failure.error.detail == "No audio generated"
+    assert empty.result_queue.get_nowait().kind == "done"
+    chunk = valid.result_queue.get_nowait()
+    assert chunk.kind == "data"
+    assert chunk.payload == samples.tobytes()
+    assert valid.result_queue.get_nowait().kind == "done"
+
+
 def test_tts_run_batch_uses_generate_config():
     from mlx_audio.server import TTSExecutionAdapter
 
@@ -1958,6 +2642,15 @@ def test_tts_run_batch_max_tokens():
     adapter.run_batch([_tts_inference_request(model, max_tokens=300) for _ in range(2)])
 
     assert [call["max_tokens"] for call in model.batch_calls] == [512, 300]
+
+
+def test_tts_batch_key_separates_reloaded_instances_of_the_same_model():
+    adapter = server.TTSExecutionAdapter()
+    first = _tts_inference_request(_BatchTTSModel(None))
+    reloaded = _tts_inference_request(_BatchTTSModel(None))
+
+    for key in (adapter.batch_key, adapter.continuous_batch_key):
+        assert key(first) != key(reloaded)
 
 
 def test_tts_batch_key_separates_omitted_from_sent_sampling():

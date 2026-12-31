@@ -46,7 +46,7 @@ class Model(nn.Module):
 
     def _tokens_to_text(self, tokens: List[int]) -> str:
         if self._processor is not None:
-            return self._processor.decode(tokens)
+            return self._processor.decode(tokens, group_tokens=False)
         if self._vocab is None:
             return " ".join(str(t) for t in tokens)
         return "".join(self._vocab.get(t, "") for t in tokens).replace("|", " ")
@@ -92,6 +92,7 @@ class Model(nn.Module):
         decoded = self._ctc_decode(logits)
         text = self._tokens_to_text(decoded[0])
 
+        duration = audio.shape[-1] / self.sample_rate
         end_time = time.time()
         total_time = end_time - start_time
 
@@ -100,7 +101,7 @@ class Model(nn.Module):
 
         return STTOutput(
             text=text.strip(),
-            segments=[{"text": text.strip(), "start": 0.0, "end": 0.0}],
+            segments=[{"text": text.strip(), "start": 0.0, "end": duration}],
             total_time=total_time,
         )
 

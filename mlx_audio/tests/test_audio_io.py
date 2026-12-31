@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from mlx_audio.audio_io import read, write
+from mlx_audio.audio_io import AudioInfo, info, read, write
 
 # Check if ffmpeg is available for optional tests
 FFMPEG_AVAILABLE = shutil.which("ffmpeg") is not None
@@ -221,6 +221,36 @@ class TestAudioIOFormats:
         assert actual.shape == expected.shape
         np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-6)
 
+    @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
+    @pytest.mark.parametrize("use_buffer", [False, True])
+    @pytest.mark.parametrize("target_rate", [8000, 44100])
+    def test_resample_flac_without_frame_count(self, tmp_path, use_buffer, target_rate):
+        import miniaudio
+
+        from mlx_audio.resample import resample_audio_array
+
+        source_rate = 16000
+        t = np.arange(2 * source_rate + 137) / source_rate
+        tone = (16000 * np.sin(2 * np.pi * 440 * t)).astype("<i2")
+        source = io.BytesIO()
+        write(source, np.column_stack((tone, -tone)), source_rate, format="flac")
+        assert miniaudio.flac_get_info(source.getvalue()).num_frames == 0
+        if not use_buffer:
+            path = tmp_path / "stream.flac"
+            path.write_bytes(source.getvalue())
+            source = path
+        native, rate = read(source, dtype="float32")
+        assert len(native) == len(tone)
+        assert info(source) == AudioInfo(source_rate, 2, len(tone))
+        expected = resample_audio_array(native, rate, target_rate, axis=0)
+        actual, rate = read(source, sample_rate=target_rate, dtype="float32")
+        assert rate == target_rate
+        np.testing.assert_array_equal(actual, expected)
+        prefix, _ = read(
+            source, sample_rate=target_rate, duration=0.25, dtype="float32"
+        )
+        np.testing.assert_array_equal(prefix, expected[: target_rate // 4])
+
     def test_miniaudio_same_rate_keeps_native_samples(self, tmp_path, monkeypatch):
         """Requesting the source rate does not introduce a FIR conversion."""
         import mlx_audio.resample as resample
@@ -285,7 +315,7 @@ class TestAudioIOFormats:
 
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_write_read_ogg(self, sample_audio_mono, tmp_path):
-        """Test writing and reading OGG Vorbis file."""
+        """Test writing and reading FLAC in Ogg."""
         data, samplerate = sample_audio_mono
         output_file = tmp_path / "test.ogg"
 
@@ -296,9 +326,7 @@ class TestAudioIOFormats:
         # Verify we can read it back via ffmpeg
         read_data, read_samplerate = read(output_file)
         assert read_samplerate == samplerate
-        # OGG Vorbis is lossy, check shape is reasonable
-        tolerance = max(data.shape[0] * 0.2, samplerate * 0.5)
-        assert abs(read_data.shape[0] - data.shape[0]) < tolerance
+        assert read_data.shape == data.shape
 
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_write_read_opus(self, sample_audio_stereo, tmp_path):
@@ -318,7 +346,7 @@ class TestAudioIOFormats:
 
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_write_read_vorbis(self, sample_audio_mono, tmp_path):
-        """Test writing and reading Vorbis (OGG) file."""
+        """The vorbis alias writes FLAC in Ogg."""
         data, samplerate = sample_audio_mono
         output_file = tmp_path / "test_vorbis.ogg"
 
@@ -326,11 +354,24 @@ class TestAudioIOFormats:
         assert output_file.exists()
         assert output_file.stat().st_size > 0
 
-        # Verify we can read it back
+        probe = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name:format=format_name",
+                "-of",
+                "default=nw=1:nk=1",
+                str(output_file),
+            ],
+            text=True,
+        )
+        assert probe.splitlines() == ["flac", "ogg"]
+
         read_data, read_samplerate = read(output_file)
         assert read_samplerate == samplerate
-        tolerance = max(data.shape[0] * 0.2, samplerate * 0.5)
-        assert abs(read_data.shape[0] - data.shape[0]) < tolerance
+        assert read_data.shape == data.shape
 
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_write_read_webm(self, sample_audio_mono, tmp_path):
@@ -449,6 +490,23 @@ class TestAudioIOFormats:
 
 class TestAudioIOEdgeCases:
     """Test edge cases and error handling."""
+
+    @pytest.mark.parametrize("format", ["pcm", "wav", "flac"])
+    @pytest.mark.parametrize("position", [0, 4])
+    def test_write_replaces_bytesio_contents(self, format, position):
+        if format == "flac" and not FFMPEG_AVAILABLE:
+            pytest.skip("ffmpeg not installed")
+        # FFmpeg 9.1 rejects an initial FLAC block smaller than 16 samples.
+        samples = np.arange(1024, dtype=np.int16)
+        fresh = io.BytesIO()
+        write(fresh, samples, 16000, format=format)
+
+        reused = io.BytesIO(b"\xff" * 16384)
+        reused.seek(position)
+        write(reused, samples, 16000, format=format)
+
+        assert reused.tell() == 0
+        assert reused.read() == fresh.getvalue()
 
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_clipping(self, tmp_path):
@@ -734,6 +792,7 @@ class TestAudioIOMultiTrack:
 
         assert rate == 48000
         assert data.shape == (48000, 2)
+        assert info(source) == AudioInfo(48000, 2, 48000)
         assert abs(_dominant_frequency(data[:, 0], rate) - 800) < 50
 
 
@@ -792,6 +851,53 @@ class TestAudioIOBytesThroughFFmpeg:
             read(io.BytesIO(b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 64))
 
         assert list(scratch.iterdir()) == []
+
+
+class TestAudioInfo:
+    @pytest.mark.parametrize("fmt", ["wav", "flac", "mp3"])
+    def test_native_metadata_without_decoding(self, tmp_path, monkeypatch, fmt):
+        import miniaudio
+
+        if fmt != "wav" and not FFMPEG_AVAILABLE:
+            pytest.skip(f"ffmpeg required to encode {fmt}")
+        path = tmp_path / f"clip.{fmt}"
+        write(path, np.zeros((32137, 2), dtype=np.float32), 16000)
+        samples, rate = read(path)
+        wrong_suffix = path.rename(tmp_path / "cached.aac")
+
+        def unexpected_decode(*args, **kwargs):
+            pytest.fail("a known frame count should not require decoding")
+
+        for name in ("decode_file", "decode", "stream_file", "stream_memory"):
+            monkeypatch.setattr(miniaudio, name, unexpected_decode)
+        for source in (wrong_suffix, io.BytesIO(wrong_suffix.read_bytes())):
+            metadata = info(source)
+            assert metadata == AudioInfo(rate, 2, len(samples))
+            assert metadata.duration == len(samples) / rate
+
+    @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
+    @pytest.mark.parametrize("fmt", ["ogg", "opus", "webm"])
+    def test_ffmpeg_matches_read(self, tmp_path, fmt):
+        if fmt != "ogg" and not _ffmpeg_has_encoder("libopus"):
+            pytest.skip("ffmpeg has no libopus encoder")
+        path = tmp_path / f"clip.{fmt}"
+        write(path, np.zeros((32137, 2), dtype=np.float32), 16000)
+        samples, rate = read(path)
+        assert info(path) == AudioInfo(rate, 2, len(samples))
+
+    @pytest.mark.skipif(
+        not LIBVORBIS_AVAILABLE, reason="ffmpeg has no libvorbis encoder"
+    )
+    def test_chained_ogg_counts_both_streams(self, tmp_path):
+        first = _encode_with_ffmpeg(tmp_path / "first.ogg", "-c:a", "libvorbis")
+        second = _encode_with_ffmpeg(
+            tmp_path / "second.ogg", "-c:a", "libvorbis", seconds=2
+        )
+        path = tmp_path / "both.ogg"
+        path.write_bytes(first.read_bytes() + second.read_bytes())
+        samples, rate = read(path)
+        assert len(samples) > 2 * rate
+        assert info(path) == AudioInfo(rate, 1, len(samples))
 
 
 class TestAudioIOFormatDetection:
@@ -950,6 +1056,7 @@ class TestAudioIOFormatDetection:
             data, rate = read(path)
             assert rate == 16000
             assert data.shape[0] > 0
+            assert info(path) == AudioInfo(rate, 1, len(data))
 
         # No other decoder to try, and the first error is the one raised.
         with pytest.raises(DecodeError):
@@ -1074,6 +1181,7 @@ class TestAudioIODuration:
         )
         full, rate = read(path, dtype="int16")
         assert 2.5 * rate < full.shape[0] < 3.5 * rate
+        assert info(path).num_frames == len(full)
 
         part, _ = read(path, dtype="int16", duration=2.5)
 

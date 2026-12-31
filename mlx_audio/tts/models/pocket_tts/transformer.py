@@ -13,6 +13,22 @@ def create_additive_causal_mask(N: int, offset: int = 0):
     return mask * -1e9
 
 
+class BlockCache:
+    """Fixed storage for an unrolled group. Only the valid prefix is visible."""
+
+    offset: mx.array
+    mask: mx.array
+
+    def __init__(self, keys: mx.array, values: mx.array):
+        self.keys = keys
+        self.values = values
+
+    def update_and_fetch(self, keys: mx.array, values: mx.array):
+        self.keys = mx.slice_update(self.keys, keys, self.offset, axes=(2,))
+        self.values = mx.slice_update(self.values, values, self.offset, axes=(2,))
+        return self.keys, self.values
+
+
 class LayerScale(nn.Module):
     def __init__(self, channels: int, init: float):
         super().__init__()
@@ -35,7 +51,7 @@ class StreamingMultiheadAttention(nn.Module):
         self.in_proj = nn.Linear(embed_dim, 3 * embed_dim, bias=False)
         self.out_proj = nn.Linear(embed_dim, embed_dim, bias=False)
 
-    def __call__(self, query: mx.array, cache: KVCache | None):
+    def __call__(self, query: mx.array, cache: KVCache | BlockCache | None):
         b, t, _ = query.shape
         projected = self.in_proj(query)
         projected = projected.reshape(b, t, 3, self.num_heads, self.head_dim)
@@ -56,7 +72,12 @@ class StreamingMultiheadAttention(nn.Module):
         else:
             k_full, v_full = cache.update_and_fetch(k, v)
 
-        mask = create_additive_causal_mask(t, offset=offset).astype(query.dtype)
+        if isinstance(cache, BlockCache):
+            mask = cache.mask
+        elif t == 1:
+            mask = None
+        else:
+            mask = create_additive_causal_mask(t, offset=offset).astype(query.dtype)
         out = mx.fast.scaled_dot_product_attention(
             q, k_full, v_full, scale=self.scale, mask=mask
         )
@@ -95,7 +116,7 @@ class StreamingTransformerLayer(nn.Module):
     def _apply_scale(self, x: mx.array, layer_scale: LayerScale | None) -> mx.array:
         return x if layer_scale is None else layer_scale(x)
 
-    def __call__(self, x: mx.array, cache: KVCache | None) -> mx.array:
+    def __call__(self, x: mx.array, cache: KVCache | BlockCache | None) -> mx.array:
         attn_out = self.self_attn(self.norm1(x), cache)
         x = x + self._apply_scale(attn_out, self.layer_scale_1)
         ff = self.linear2(self.activation(self.linear1(self.norm2(x))))
@@ -132,7 +153,7 @@ class StreamingTransformer(nn.Module):
             for _ in range(num_layers)
         ]
 
-    def __call__(self, x: mx.array, cache: list[KVCache] | None):
+    def __call__(self, x: mx.array, cache: list[KVCache] | list[BlockCache] | None):
         if cache is None:
             cache = [None] * len(self.layers)
         for layer, layer_cache in zip(self.layers, cache):

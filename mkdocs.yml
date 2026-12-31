@@ -79,6 +79,7 @@ nav:
     - models/index.md
     - Music Generation:
       - models/music/index.md
+      - ACE Music V1 Flash: models/music/ace-music.md
       - MiniMax Music 3: models/music/minimax-music3.md
       - Stable Audio 3: models/music/stable-audio-3.md
     - Video-to-Audio:
@@ -95,7 +96,9 @@ nav:
       - Fish Audio Drama 3: models/tts/fish-drama3.md
       - MOSS-TTS: models/tts/moss-tts.md
       - Voxtral TTS: models/tts/voxtral-tts.md
+      - Caramel-2: models/tts/caramel.md
       - VoxCPM2: models/tts/voxcpm2.md
+      - Orpheus: models/tts/orpheus.md
       - Svara TTS: models/tts/svara.md
       - rumik-oss 1: models/tts/rumik-oss.md
       - KugelAudio: models/tts/kugelaudio.md
@@ -122,6 +125,7 @@ nav:
       - MiMo-Audio: models/sts/mimo-audio.md
       - DialogueSidon: models/sts/dialogue-sidon.md
       - FastDialogueSidon: models/sts/fast-dialogue-sidon.md
+      - MT-Sidon: models/sts/mt-sidon.md
     - Voice Activity Detection: models/vad/index.md
   - Guides:
     - guides/index.md

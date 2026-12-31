@@ -481,10 +481,10 @@ class Model(nn.Module):
         emb = speaker_embedding
         if self.speaker_lda_projection is not None:
             emb = self.speaker_lda_projection(
-                emb.astype(self.speaker_lda_projection.weight.dtype)
+                emb.astype(self.speaker_lda_projection.bias.dtype)
             )
         projected = self.speaker_projection(
-            emb.astype(self.speaker_projection.weight.dtype)
+            emb.astype(self.speaker_projection.bias.dtype)
         ).astype(x.dtype)
         if x.shape[0] != projected.shape[0]:
             if projected.shape[0] == 1:

@@ -148,8 +148,10 @@ class FactorizedVectorQuantize(nn.Module):
 
     def normalize(self, x):
         """Normalize input tensor along dimension 1."""
-        norm = mx.sqrt(mx.sum(mx.power(x, 2), axis=1, keepdims=True))
-        return x / mx.maximum(norm, 1e-12)
+        dtype = x.dtype if mx.issubdtype(x.dtype, mx.floating) else mx.float32
+        x_f32 = x.astype(mx.float32)
+        norm = mx.sqrt(mx.sum(x_f32 * x_f32, axis=1, keepdims=True))
+        return (x_f32 / mx.maximum(norm, 1e-12)).astype(dtype)
 
     def decode_latents(self, latents):
         # rearrange "b d t -> (b t) d"

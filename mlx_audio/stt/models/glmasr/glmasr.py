@@ -571,7 +571,7 @@ class Model(nn.Module):
             return audio
 
         # Compute mel spectrogram
-        window = hanning(N_FFT)
+        window = hanning(N_FFT, periodic=True)
         freqs = stft(audio, window=window, n_fft=N_FFT, hop_length=HOP_LENGTH)
         magnitudes = freqs[:-1, :].abs().square()
 

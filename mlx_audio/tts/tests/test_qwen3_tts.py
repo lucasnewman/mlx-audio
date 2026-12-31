@@ -230,9 +230,10 @@ class TestMelSpectrogram(unittest.TestCase):
             "Values > 1.0 indicate norm=None is being used.",
         )
 
-        # Reference values from official Qwen3-TTS (slaney norm + slaney scale)
+        # Reference values from official Qwen3-TTS (slaney norm + slaney scale,
+        # periodic torch.hann_window)
         expected_frame0 = np.array(
-            [-0.21803714, 0.06630915, -0.31858957, -0.02480409, -0.4512914, -0.5911693]
+            [-0.21836136, 0.06623207, -0.3198999, -0.02228719, -0.45021504, -0.5894891]
         )
         actual_frame0 = mel_np[0, [0, 1, 2, 63, 126, 127]]
         np.testing.assert_allclose(
@@ -1562,6 +1563,271 @@ class TestQwen3TTSCloneRefValidation(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, pattern),
                 ):
                     list(model.generate("Hello world", **kwargs))
+
+
+class _BatchTalker(_FakeTalker):
+    def __call__(self, input_embeds, cache=None, attention_mask=None):
+        batch_size = input_embeds.shape[0]
+        logits = mx.zeros((batch_size, 1, self.vocab_size), dtype=mx.float32)
+        hidden = mx.zeros((batch_size, 1, self.hidden_size), dtype=mx.float32)
+        return logits, hidden
+
+
+class TestQwen3TTSStreamFinalChunk(unittest.TestCase):
+    """A stream must end with a final chunk even when EOS lands on a chunk
+    boundary and the last audio already went out as a partial chunk."""
+
+    upsample = 4
+    streaming_interval = 0.4  # chunk size of 5 tokens
+
+    def _model(self, token_count):
+        model, decoder = _make_icl_streaming_model(ref_time=0)
+        eos = model.config.talker_config.codec_eos_token_id
+        model._sample_token = lambda *args, generated_tokens=None, **kwargs: mx.array(
+            [[eos if len(generated_tokens or []) >= token_count else 1]],
+            dtype=mx.int32,
+        )
+        return model, decoder
+
+    def _assert_stream(self, results, token_count):
+        self.assertTrue(all(r.is_streaming_chunk for r in results))
+        self.assertEqual([r.is_final_chunk for r in results].count(True), 1)
+        self.assertTrue(results[-1].is_final_chunk)
+        self.assertEqual(sum(r.token_count for r in results), token_count)
+        self.assertEqual(sum(r.samples for r in results), token_count * self.upsample)
+
+    def test_single_sequence_paths(self):
+        paths = {
+            "base": lambda model: model.generate(
+                "hello", stream=True, streaming_interval=self.streaming_interval
+            ),
+            "instruct": lambda model: model._generate_with_instruct(
+                text="hello",
+                speaker=None,
+                language="English",
+                instruct="warm voice",
+                temperature=0.9,
+                max_tokens=100,
+                top_k=50,
+                top_p=1.0,
+                repetition_penalty=1.05,
+                verbose=False,
+                stream=True,
+                streaming_interval=self.streaming_interval,
+            ),
+            "icl": lambda model: model._generate_icl(
+                text="hello",
+                ref_audio=mx.zeros((2400,), dtype=mx.float32),
+                ref_text="reference transcript",
+                stream=True,
+                max_tokens=100,
+                streaming_interval=self.streaming_interval,
+            ),
+        }
+        for name, run in paths.items():
+            for token_count in (0, 7, 10):
+                with self.subTest(path=name, token_count=token_count):
+                    model, _ = self._model(token_count)
+                    results = list(run(model))
+                    self._assert_stream(results, token_count)
+                    if token_count % 5 == 0:
+                        self.assertEqual(results[-1].samples, 0)
+                        self.assertEqual(results[-1].token_count, 0)
+
+    def test_batch_generate_ends_every_sequence(self):
+        hidden_size = 4
+        token_counts = [10, 7, 5, 0]
+        batch_size = len(token_counts)
+        model = _make_generation_test_model()
+        eos = model.config.talker_config.codec_eos_token_id
+        model.talker = _BatchTalker(hidden_size=hidden_size, vocab_size=1100)
+        model.speech_tokenizer = SimpleNamespace(
+            decoder=_FrameDecoder(self.upsample),
+            decode_upsample_rate=self.upsample,
+        )
+        model._prepare_batch_inputs = lambda *args, **kwargs: SimpleNamespace(
+            input_embeds=mx.zeros((batch_size, 1, hidden_size)),
+            trailing_text_hidden=mx.zeros((batch_size, 1, hidden_size)),
+            tts_pad_embed=mx.zeros((1, 1, hidden_size)),
+            attention_mask=mx.ones((batch_size, 1)),
+        )
+        model._next_batch_input_embeds = lambda *args, **kwargs: mx.zeros(
+            (batch_size, 1, hidden_size)
+        )
+        model._sample_token_batch = lambda *args, generated_tokens_per_seq, **kw: (
+            mx.array(
+                [
+                    [eos if len(tokens) >= count else 1]
+                    for tokens, count in zip(generated_tokens_per_seq, token_counts)
+                ],
+                dtype=mx.int32,
+            )
+        )
+
+        results = list(
+            model.batch_generate(
+                ["a", "b", "c", "d"],
+                stream=True,
+                max_tokens=100,
+                streaming_interval=self.streaming_interval,
+            )
+        )
+
+        for b, token_count in enumerate(token_counts):
+            with self.subTest(sequence=b):
+                seq = [r for r in results if r.sequence_idx == b]
+                self._assert_stream(seq, token_count)
+
+    def test_routed_generation_honors_split_pattern_and_token_budget(self):
+        for model_type, kwargs in (
+            ("custom_voice", {"voice": "Vivian"}),
+            ("voice_design", {"instruct": "Warm voice"}),
+            ("base", {"ref_audio": mx.zeros(2400), "ref_text": "Reference"}),
+        ):
+            model = _make_generation_test_model()
+            model.config.tts_model_type = model_type
+            model.config.tts_model_size = "1b7"
+            model.supported_speakers = ["Vivian"]
+            model.speech_tokenizer.has_encoder = True
+            prepare = (
+                "_prepare_icl_generation_inputs"
+                if model_type == "base"
+                else "_prepare_generation_inputs"
+            )
+            for separator, expected in (("|", ["One", "Two"]), ("", ["One||Two"])):
+                with self.subTest(model_type=model_type, separator=separator):
+                    with patch.object(
+                        model, prepare, wraps=getattr(model, prepare)
+                    ) as inputs:
+                        results = list(
+                            model.generate(
+                                "One||Two",
+                                split_pattern=separator,
+                                max_tokens=3,
+                                **kwargs,
+                            )
+                        )
+                    self.assertEqual(
+                        [call.kwargs["text"] for call in inputs.call_args_list],
+                        expected,
+                    )
+                    self.assertEqual(
+                        [(r.segment_idx, r.token_count) for r in results],
+                        [(i, 3) for i in range(len(expected))],
+                    )
+
+    def test_empty_split_stream_yields_only_a_final_marker(self):
+        for model_type, kwargs in (
+            ("custom_voice", {"voice": "Vivian"}),
+            ("voice_design", {"instruct": "Warm voice"}),
+            ("base", {"ref_audio": mx.zeros(2400), "ref_text": "Reference"}),
+            ("base", {}),
+        ):
+            model, decoder = self._model(1)
+            model.config.tts_model_type = model_type
+            model.config.tts_model_size = "1b7"
+            model.supported_speakers = ["Vivian"]
+            model.speech_tokenizer.has_encoder = True
+            for text, separator in ((" \n\t", "\n"), ("||", "|")):
+                with self.subTest(
+                    model_type=model_type, options=list(kwargs), text=text
+                ):
+                    options = dict(text=text, split_pattern=separator, **kwargs)
+                    results = list(model.generate(stream=True, **options))
+                    self.assertEqual(len(results), 1)
+                    self._assert_stream(results, 0)
+                    self.assertEqual(results[0].audio.size, 0)
+                    self.assertEqual(results[0].sample_rate, model.sample_rate)
+                    self.assertEqual(results[0].segment_idx, 0)
+                    self.assertEqual(list(model.generate(**options)), [])
+                    self.assertEqual(decoder.events, [])
+
+    def test_custom_voice_stream_only_finishes_after_last_line(self):
+        for count in (7, 10):
+            with self.subTest(count=count):
+                model, _ = self._model(count)
+                model.config.tts_model_type = "custom_voice"
+                model.config.tts_model_size = "0b6"
+                model.supported_speakers = ["Vivian"]
+                results = list(
+                    model.generate(
+                        "Hello!\nHow are you?",
+                        voice="Vivian",
+                        stream=True,
+                        streaming_interval=self.streaming_interval,
+                    )
+                )
+                self._assert_stream(results, count * 2)
+                self.assertEqual(
+                    [r.segment_idx for r in results if r.samples], [0, 0, 1, 1]
+                )
+                self.assertTrue(all(r.samples for r in results[:-1]))
+
+    def test_multi_segment_stream_marks_only_last_segment_final(self):
+        for token_count in (7, 10):
+            with self.subTest(token_count=token_count):
+                model, _ = self._model(token_count)
+                results = list(
+                    model.generate(
+                        "hello\nworld",
+                        stream=True,
+                        streaming_interval=self.streaming_interval,
+                    )
+                )
+                self._assert_stream(results, token_count * 2)
+                self.assertTrue(all(r.samples > 0 for r in results[:-1]))
+
+
+class TestQwen3TTSPostLoadHookTokenizer(unittest.TestCase):
+    def test_post_load_hook_preserves_qwen2_tokenization_without_warnings(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from transformers import Qwen2Tokenizer
+
+        with TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir)
+            # Transformers only checks the Mistral regex above 100,000 tokens.
+            vocab = {"<|endoftext|>": 0, "i": 1, "P": 2, "iP": 3}
+            vocab.update({str(i): i for i in range(len(vocab), 100_001)})
+            Qwen2Tokenizer(vocab=vocab, merges=[("i", "P")]).save_pretrained(ckpt)
+
+            for config in ({"model_type": "qwen3_tts"}, {}):
+                with self.subTest(config=config):
+                    (ckpt / "config.json").write_text(json.dumps(config))
+                    dummy = SimpleNamespace(tokenizer=None)
+                    with self.assertNoLogs("transformers", level="WARNING"):
+                        Model.post_load_hook(dummy, ckpt)
+
+                    self.assertIsNotNone(dummy.tokenizer)
+                    # The Mistral regex splits at the case change before BPE.
+                    self.assertEqual(dummy.tokenizer.encode("iP"), [vocab["iP"]])
+
+    def test_post_load_hook_falls_back_when_fix_mistral_regex_unsupported(self):
+        from pathlib import Path
+
+        from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model
+
+        calls = []
+
+        def fake_from_pretrained(path, **kwargs):
+            calls.append(kwargs)
+            if "fix_mistral_regex" in kwargs:
+                raise TypeError("unexpected keyword argument 'fix_mistral_regex'")
+            return "fallback_tokenizer"
+
+        dummy = SimpleNamespace(tokenizer=None)
+        with patch(
+            "transformers.AutoTokenizer.from_pretrained",
+            side_effect=fake_from_pretrained,
+        ):
+            Model.post_load_hook(dummy, Path("/nonexistent/qwen3_tts"))
+
+        self.assertEqual(dummy.tokenizer, "fallback_tokenizer")
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[0]["fix_mistral_regex"], False)
+        self.assertNotIn("fix_mistral_regex", calls[1])
 
 
 if __name__ == "__main__":

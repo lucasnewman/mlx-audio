@@ -120,6 +120,10 @@ def gated_delta(q, k, v, g, beta, state):
     Hv, Dv = v.shape[2:]
     kernel = _metal_kernel() if T > 1 and Dk % 32 == 0 else None
     if kernel is None:
+        # The Metal kernel maps value heads to key heads internally.
+        if Hk != Hv:
+            q = mx.repeat(q, Hv // Hk, axis=2)
+            k = mx.repeat(k, Hv // Hk, axis=2)
         return gated_delta_ops(q, k, v, g, beta, state)
     y, out = kernel(
         inputs=[q, k, v, g, beta, state, T],

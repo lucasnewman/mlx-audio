@@ -9,6 +9,7 @@ from typing import Any, Optional, Tuple, Union
 import mlx.core as mx
 import mlx.nn as nn
 from huggingface_hub import snapshot_download
+from mlx.utils import tree_flatten
 
 
 @dataclass
@@ -718,20 +719,22 @@ class Wav2Vec2Model(nn.Module):
         )
 
     def sanitize(self, weights):
+        expected = {k: v.shape for k, v in tree_flatten(self.parameters())}
+        torch_layout = any(
+            k.startswith("wav2vec2.")
+            or ".parametrizations.weight." in k
+            or (
+                v.ndim == 3
+                and v.shape != expected.get(k)
+                and v.swapaxes(1, 2).shape == expected.get(k)
+            )
+            for k, v in weights.items()
+        )
         sanitized_weights = {}
         for k, v in weights.items():
-            if k.startswith("wav2vec2."):
-                k = k.replace("wav2vec2.", "")
-            if k.endswith(".conv.weight"):
-                v = v.swapaxes(1, 2)
-            if k.endswith(".conv.weight_v") or k.endswith(".conv.weight_g"):
-                v = v.swapaxes(1, 2)
-            if k.endswith(".parametrizations.weight.original0"):
-                k = k.replace(".parametrizations.weight.original0", ".weight_g")
-                v = v.swapaxes(1, 2)
-            if k.endswith(".parametrizations.weight.original1"):
-                k = k.replace(".parametrizations.weight.original1", ".weight_v")
-                v = v.swapaxes(1, 2)
+            k = k.removeprefix("wav2vec2.")
+            k = k.replace(".parametrizations.weight.original0", ".weight_g")
+            k = k.replace(".parametrizations.weight.original1", ".weight_v")
             if (
                 "lm_head." in k
                 or k.startswith("quantizer.")
@@ -740,6 +743,10 @@ class Wav2Vec2Model(nn.Module):
             ):
                 continue
 
+            if torch_layout and v.ndim == 3:
+                transposed = v.swapaxes(1, 2)
+                if transposed.shape == expected.get(k):
+                    v = transposed
             sanitized_weights[k] = v
         return sanitized_weights
 

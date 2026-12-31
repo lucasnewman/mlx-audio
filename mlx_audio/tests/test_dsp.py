@@ -59,6 +59,61 @@ def test_dsp_all_exports():
         assert hasattr(dsp, name), f"Missing export: {name}"
 
 
+@pytest.mark.parametrize("length", [1, 3, 7, 8, 9, 32])
+def test_stft_reflect_matches_numpy(length):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import stft
+
+    samples = np.arange(1, length + 1, dtype=np.float32)
+    padded = np.pad(samples, 8, mode="reflect")
+    frames = np.lib.stride_tricks.sliding_window_view(padded, 16)[::4]
+    actual = stft(mx.array(samples), n_fft=16, hop_length=4, window=mx.ones(16))
+    np.testing.assert_allclose(np.array(actual), np.fft.rfft(frames), atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "length, center", [(1, True), (3, True), (1600, True), (1600, False)]
+)
+def test_stft_mono_row_and_column_match_flat_audio(length, center):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import stft
+
+    samples = mx.arange(length, dtype=mx.float32)
+    expected = stft(samples, n_fft=400, hop_length=160, center=center)
+    stereo = mx.stack([samples, -samples], axis=1)
+    for waveform in (
+        samples[:, None],
+        samples[None, :],
+        stereo[:, :1],
+        stereo[:, :1].T,
+    ):
+        actual = stft(waveform, n_fft=400, hop_length=160, center=center)
+        assert actual.shape == expected.shape
+        np.testing.assert_array_equal(np.array(actual), np.array(expected))
+
+
+@pytest.mark.parametrize("shape", [(2, 1600), (1600, 2), (2, 3, 4)])
+def test_stft_rejects_non_mono_input(shape):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import stft
+
+    with pytest.raises(ValueError, match="mono"):
+        stft(mx.zeros(shape), n_fft=400, hop_length=160)
+
+
+@pytest.mark.parametrize("shape", [(0,), (1, 0), (0, 1)])
+def test_stft_rejects_empty_reflect_input(shape):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import stft
+
+    with pytest.raises(ValueError, match="empty"):
+        stft(mx.zeros(shape))
+
+
 def test_istft_cache_can_constrain_inverse_frames_to_window_envelope():
     import mlx.core as mx
 
@@ -348,7 +403,8 @@ def test_resample_noop_when_rates_equal():
 
 
 @pytest.mark.parametrize("orig", [24000, 44100, 48000])
-def test_chunked_resample_matches_whole_buffer(orig):
+@pytest.mark.parametrize("known_length", [True, False])
+def test_chunked_resample_matches_whole_buffer(orig, known_length):
     from mlx_audio.resample import resample_audio_chunks
     from mlx_audio.utils import resample_audio
 
@@ -371,7 +427,7 @@ def test_chunked_resample_matches_whole_buffer(orig):
         chunks(),
         orig,
         target,
-        len(audio),
+        len(audio) if known_length else None,
         chunk_duration_seconds=0.025,
     )
 
@@ -379,7 +435,8 @@ def test_chunked_resample_matches_whole_buffer(orig):
 
 
 @pytest.mark.parametrize("orig", [8000, 16000, 44100])
-def test_chunked_resample_stops_at_max_output_frames(orig):
+@pytest.mark.parametrize("known_length", [True, False])
+def test_chunked_resample_stops_at_max_output_frames(orig, known_length):
     from mlx_audio.resample import resample_audio_chunks
     from mlx_audio.utils import resample_audio
 
@@ -396,11 +453,18 @@ def test_chunked_resample_stops_at_max_output_frames(orig):
 
     expected = resample_audio(audio, orig, target, axis=0)[:target]
     actual = resample_audio_chunks(
-        chunks(), orig, target, len(audio), max_output_frames=target
+        chunks(),
+        orig,
+        target,
+        len(audio) if known_length else None,
+        max_output_frames=target,
     )
 
     np.testing.assert_array_equal(actual, expected)
-    assert consumed <= 20  # of 100 chunks
+    if orig == target:
+        assert consumed == 10
+    else:
+        assert consumed <= 20
 
 
 def test_integrated_loudness_validation_matches_previous_behavior():
@@ -414,6 +478,51 @@ def test_integrated_loudness_validation_matches_previous_behavior():
         ValueError, match="Audio must have length greater than the block size."
     ):
         integrated_loudness(np.zeros(100, dtype=np.float64), 24000)
+
+
+@pytest.mark.parametrize("name", ["hann", "hamming", "blackman", "bartlett"])
+def test_stft_named_window_is_periodic(name):
+    """A window given by name must be the periodic (DFT-even) one, as torch.stft
+    with torch.<name>_window and librosa.stft use, and as istft builds."""
+    import mlx.core as mx
+
+    from mlx_audio.dsp import stft
+
+    n_fft, hop = 16, 4
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal(64).astype(np.float32)
+
+    reference_window = {
+        "hann": np.hanning,
+        "hamming": np.hamming,
+        "blackman": np.blackman,
+        "bartlett": np.bartlett,
+    }[name](n_fft + 1)[:-1]
+    frames = np.lib.stride_tricks.sliding_window_view(x, n_fft)[::hop]
+    expected = np.fft.rfft(frames * reference_window, axis=-1)
+
+    actual = np.asarray(
+        stft(mx.array(x), n_fft=n_fft, hop_length=hop, window=name, center=False)
+    )
+    np.testing.assert_allclose(actual, expected, atol=1e-4)
+
+
+@pytest.mark.parametrize("name", ["hann", "hanning", "hamming", "blackman", "bartlett"])
+def test_single_sample_window_has_unit_gain(name):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import STR_TO_WINDOW_FN, istft, stft
+
+    for periodic in (False, True):
+        window = STR_TO_WINDOW_FN[name](1, periodic=periodic)
+        np.testing.assert_array_equal(np.asarray(window), [1.0])
+
+    x = mx.ones(8)
+    spec = stft(x, n_fft=8, hop_length=1, win_length=1, window=name)
+    np.testing.assert_allclose(np.abs(np.asarray(spec)), 1.0, atol=1e-6)
+
+    recon = istft(spec.T, hop_length=1, win_length=1, window=name, normalized=True)
+    np.testing.assert_allclose(np.asarray(recon), np.asarray(x), atol=1e-6)
 
 
 def test_log_mel_spectrogram_uses_periodic_hann_window():
@@ -559,3 +668,184 @@ def test_normalize_loudness_empty_input():
     empty = np.zeros(0, dtype=np.float64)
     normalized = normalize_loudness(empty, -30.0, -18.0)
     assert normalized.size == 0
+
+
+@pytest.mark.parametrize(
+    "num_samples, window_size, window_shift, expected",
+    [
+        (
+            10,
+            6,
+            2,
+            [
+                [1, 0, 0, 1, 2, 3],
+                [0, 1, 2, 3, 4, 5],
+                [2, 3, 4, 5, 6, 7],
+                [4, 5, 6, 7, 8, 9],
+                [6, 7, 8, 9, 9, 8],
+            ],
+        ),
+        (3, 8, 2, [[2, 1, 0, 0, 1, 2, 2, 1], [0, 0, 1, 2, 2, 1, 0, 0]]),
+        (10, 2, 4, [[1, 2], [5, 6], [9, 9]]),
+    ],
+)
+def test_strided_kaldi_reflects_edges_like_kaldi(
+    num_samples, window_size, window_shift, expected
+):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import _get_strided_kaldi
+
+    frames = _get_strided_kaldi(
+        mx.arange(num_samples), window_size, window_shift, snip_edges=False
+    )
+    np.testing.assert_array_equal(np.array(frames), expected)
+
+
+def _kaldi_fbank_reference(x, sample_rate, win, hop, num_mels, snip_edges):
+    n = len(x)
+    if snip_edges:
+        starts = np.arange(1 + (n - win) // hop) * hop
+    else:
+        starts = np.arange((n + hop // 2) // hop) * hop + hop // 2 - win // 2
+    idx = (starts[:, None] + np.arange(win)) % (2 * n)
+    frames = x[np.where(idx < n, idx, 2 * n - 1 - idx)].astype(np.float64)
+    frames -= frames.mean(axis=1, keepdims=True)
+    frames[:, 1:] -= 0.97 * frames[:, :-1].copy()
+    frames[:, 0] *= 1 - 0.97
+    frames *= np.hamming(win)
+
+    n_fft = 1 << (win - 1).bit_length()
+    power = np.abs(np.fft.rfft(frames, n=n_fft)) ** 2
+
+    def mel(f):
+        return 1127.0 * np.log1p(f / 700.0)
+
+    low, high = mel(20.0), mel(sample_rate / 2)
+    delta = (high - low) / (num_mels + 1)
+    left = low + np.arange(num_mels)[:, None] * delta
+    center, right = left + delta, left + 2 * delta
+    bins = mel(sample_rate / n_fft * np.arange(n_fft // 2))
+    banks = np.maximum(
+        0.0,
+        np.minimum((bins - left) / (center - left), (right - bins) / (right - center)),
+    )
+    energies = power[:, : n_fft // 2] @ banks.T
+    return np.log(np.maximum(energies, np.finfo(np.float32).eps))
+
+
+@pytest.mark.parametrize("snip_edges", [True, False])
+@pytest.mark.parametrize(
+    "sample_rate, win, hop, num_mels", [(16000, 400, 160, 80), (48000, 1920, 384, 60)]
+)
+def test_compute_fbank_kaldi_matches_kaldi_hamming(
+    sample_rate, win, hop, num_mels, snip_edges
+):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import compute_fbank_kaldi
+
+    x = np.random.default_rng(0).standard_normal(sample_rate // 2).astype(np.float32)
+    expected = _kaldi_fbank_reference(x, sample_rate, win, hop, num_mels, snip_edges)
+    # The GPU mel projection can use TF32 products. Keep the strict CPU check.
+    devices = [mx.cpu, mx.gpu] if mx.metal.is_available() else [mx.cpu]
+    for device in devices:
+        with mx.stream(device):
+            fbank = compute_fbank_kaldi(
+                mx.array(x),
+                sample_rate=sample_rate,
+                win_len=win,
+                win_inc=hop,
+                num_mels=num_mels,
+                dither=0.0,
+                snip_edges=snip_edges,
+            )
+            atol = 2e-3 if device == mx.gpu else 1e-3
+            np.testing.assert_allclose(np.array(fbank), expected, atol=atol, rtol=0)
+
+
+def test_compute_fbank_kaldi_uses_exact_sample_counts():
+    import mlx.core as mx
+
+    from mlx_audio.dsp import compute_fbank_kaldi
+
+    num_samples = 441000
+    x = np.random.default_rng(0).standard_normal(num_samples).astype(np.float32)
+    fbank = compute_fbank_kaldi(
+        mx.array(x), sample_rate=44100, win_len=1536, win_inc=384, dither=0.0
+    )
+    assert fbank.shape == (1 + (num_samples - 1536) // 384, 60)
+
+
+@pytest.mark.parametrize("win_length,expected_odd", [(4, 3), (6, 5), (8, 7)])
+@pytest.mark.parametrize("mode", ["edge", "constant"])
+def test_compute_deltas_kaldi_even_win_length(win_length, expected_odd, mode):
+    """Even win_length uses n = (win_length - 1) // 2 and kernel width 2 * n + 1."""
+    import mlx.core as mx
+
+    from mlx_audio.dsp import compute_deltas_kaldi
+
+    rng = np.random.default_rng(11)
+    specgram = mx.array(rng.standard_normal((2, 6, 12)).astype(np.float32))
+    actual = compute_deltas_kaldi(specgram, win_length=win_length, mode=mode)
+    expected = compute_deltas_kaldi(specgram, win_length=expected_odd, mode=mode)
+    assert actual.shape == specgram.shape
+    np.testing.assert_allclose(np.array(actual), np.array(expected), atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("shape", [(4, 0), (0, 8), (2, 4, 0)])
+@pytest.mark.parametrize("mode", ["edge", "constant"])
+def test_compute_deltas_kaldi_empty_input(shape, mode):
+    """Empty spectrograms preserve shape and dtype instead of raising on reshape."""
+    import mlx.core as mx
+
+    from mlx_audio.dsp import compute_deltas_kaldi
+
+    specgram = mx.zeros(shape, dtype=mx.float32)
+    actual = compute_deltas_kaldi(specgram, win_length=5, mode=mode)
+    assert actual.shape == shape
+    assert actual.dtype == specgram.dtype
+
+
+@pytest.mark.parametrize(
+    "shape,win_length", [((3, 1), 5), ((2, 3, 4), 8), ((3, 33), 21), ((60, 496), 5)]
+)
+@pytest.mark.parametrize("mode", ["edge", "constant"])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_compute_deltas_kaldi_matches_reference(shape, win_length, mode, dtype):
+    import mlx.core as mx
+
+    from mlx_audio.dsp import compute_deltas_kaldi
+
+    frames = np.random.default_rng(42).standard_normal(
+        (*shape[:-2], shape[-1], shape[-2])
+    )
+    spec = frames.astype(dtype).swapaxes(-1, -2)
+    radius = (win_length - 1) // 2
+    padding = [(0, 0)] * (spec.ndim - 1) + [(radius, radius)]
+    padded = np.pad(spec.astype(np.float64), padding, mode=mode)
+    expected = np.zeros(shape, dtype=np.float64)
+    for i in range(1, radius + 1):
+        left = padded[..., radius - i : radius - i + shape[-1]]
+        right = padded[..., radius + i : radius + i + shape[-1]]
+        expected += i * (right - left)
+    expected /= 2 * sum(i * i for i in range(1, radius + 1))
+
+    actual = compute_deltas_kaldi(
+        mx.array(frames.astype(dtype)).swapaxes(-1, -2), win_length, mode
+    )
+    assert actual.shape == shape
+    assert actual.dtype == mx.array(spec).dtype
+    np.testing.assert_allclose(
+        np.array(actual), expected, atol=2e-3 if dtype == np.float16 else 1e-6, rtol=0
+    )
+
+
+def test_compute_deltas_kaldi_vmap():
+    import mlx.core as mx
+
+    from mlx_audio.dsp import compute_deltas_kaldi
+
+    spec = mx.arange(48, dtype=mx.float32).reshape(2, 3, 8)
+    actual = mx.vmap(compute_deltas_kaldi)(spec)
+    np.testing.assert_allclose(np.array(actual), np.array(compute_deltas_kaldi(spec)))

@@ -119,6 +119,32 @@ def test_get_input_embeddings_merges_audio():
     assert plen == embeds.shape[1]
 
 
+def test_segment_end_matches_audio_duration():
+    m = _tiny_model()
+    m.config.vad_cut = False
+    m._tokenizer = _StubTokenizer(m.config.audio_in_token_idx)
+    wav = np.zeros(10 * m.sample_rate, dtype=np.float32)
+
+    result = m.generate(wav, max_tokens=1)
+
+    assert result.segments[0]["end"] == pytest.approx(10.0)
+
+
+@pytest.mark.parametrize("channels_first", [False, True])
+def test_stereo_downmix_preserves_duration(channels_first):
+    m = _tiny_model()
+    m.config.vad_cut = False
+    m._tokenizer = _StubTokenizer(m.config.audio_in_token_idx)
+    left = np.linspace(-1, 1, m.sample_rate, dtype=np.float32)
+    stereo = np.stack([left, np.zeros_like(left)], axis=1)
+    audio = mx.array(stereo.T) if channels_first else stereo
+
+    result = m.generate(audio, max_tokens=1)
+
+    assert result.segments[0]["end"] == pytest.approx(1.0)
+    np.testing.assert_array_equal(m._load_audio(audio), left / 2)
+
+
 def test_vad_chunk_ranges_fallback_when_no_backend():
     from mlx_audio.stt.models.higgs_audio_3.vad import vad_chunk_ranges
 
@@ -213,6 +239,47 @@ def test_sanitize_covers_all_model_keys():
     assert set(san.keys()) == model_keys
 
 
+def _whisper_log_mel_reference(audio, window, n_mels):
+    """Hugging Face WhisperFeatureExtractor in numpy float64, the frontend the
+    official Higgs-Audio v3 STT collator uses (``feature_extractor`` of a
+    ``WhisperProcessor``)."""
+    from mlx_audio.utils import mel_filters
+
+    n_fft, hop = 400, 160
+    x = np.pad(audio.astype(np.float64), n_fft // 2, mode="reflect")
+    n_frames = 1 + (x.size - n_fft) // hop
+    frames = np.stack([x[i * hop : i * hop + n_fft] for i in range(n_frames)])
+    power = np.abs(np.fft.rfft(frames * window, axis=-1)) ** 2
+    filters = np.asarray(
+        mel_filters(16000, n_fft, n_mels, norm="slaney", mel_scale=None), np.float64
+    )
+    log_spec = np.log10(np.maximum(power @ filters.T, 1e-10))[:-1].T
+    log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
+    return (log_spec + 4.0) / 4.0
+
+
+def test_feature_extractor_uses_periodic_hann_window():
+    rng = np.random.default_rng(0)
+    t = np.arange(16000) / 16000
+    audio = (
+        0.5 * np.sin(2 * np.pi * 440 * t)
+        + 0.3 * np.sin(2 * np.pi * 3000 * t)
+        + 0.05 * rng.standard_normal(t.size)
+    ).astype(np.float32)
+
+    actual = np.asarray(AudioFeatureExtractor()(mx.array(audio)))[0]
+
+    n = np.arange(400)
+    periodic = 0.5 - 0.5 * np.cos(2 * np.pi * n / 400)
+    symmetric = 0.5 - 0.5 * np.cos(2 * np.pi * n / 399)
+    np.testing.assert_allclose(
+        actual, _whisper_log_mel_reference(audio, periodic, 128), atol=1e-3
+    )
+    assert not np.allclose(
+        actual, _whisper_log_mel_reference(audio, symmetric, 128), atol=1e-2
+    )
+
+
 class _StubTokenizer:
     def __init__(self, audio_id):
         self._audio_id = audio_id
@@ -223,6 +290,9 @@ class _StubTokenizer:
             return [self._audio_id]
         n = max(1, len(text.split()))
         return list(range(1, 1 + n))
+
+    def decode(self, tokens, skip_special_tokens=False):
+        return "test"
 
 
 @pytest.mark.requires_weights

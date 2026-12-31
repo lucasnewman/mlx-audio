@@ -38,6 +38,7 @@ TENS = [
     "ninety",
 ]
 ORDINALS = {
+    0: "zeroth",
     1: "first",
     2: "second",
     3: "third",
@@ -185,6 +186,19 @@ def expand_abbreviations(text: str) -> str:
 _num_prefix_re = re.compile(r"#\d")
 _num_suffix_re = re.compile(r"\b\d+(K|M|B|T)\b", re.IGNORECASE)
 _comma_number_re = re.compile(r"(\d[\d,]+\d)")
+# Accept "$5-million" but stop at the spaced dash produced by convert_to_ascii.
+_scaled_dollars_re = re.compile(
+    r"(\ban?\s+)?\$(\d+)(?:\.(\d+))?"
+    r"(?:\s+|-)(thousand|million|billion|trillion)\b"
+    r"((?:\s+|-)dollars?\b)?",
+    re.IGNORECASE,
+)
+_following_word_re = re.compile(r"\s+[a-z]", re.IGNORECASE)
+_currency_head_noun_re = re.compile(
+    r"\s+(?:acquisition|award|bid|budget|contract|deal|donation|fine|grant|"
+    r"investment|loan|offer|prize|project|purchase|settlement)s?\b",
+    re.IGNORECASE,
+)
 # A ten-digit phone number, as in "(415) 555-0123" or "555.123.4567", not part of
 # a longer number.
 _phone_number_re = re.compile(r"(?<!\d)(\(?\d{3}\)?[-.\s]\d{3}[-.\s]?\d{4})(?!\d)")
@@ -215,6 +229,22 @@ def _split_alphanumeric(m):
 
 def _remove_commas(m):
     return m.group(1).replace(",", "")
+
+
+def _expand_scaled_dollars(m):
+    article, whole, fraction, scale, explicit_unit = m.groups()
+    # Spell the whole part here so a later pass doesn't read "1250" as a year.
+    amount = (article or "") + _num_to_words(int(whole))
+    if fraction:
+        # Separate digits so the integer pass keeps the zeros in "$1.005M".
+        amount += f" point {' '.join(fraction)}"
+    if explicit_unit:
+        # Keep the text's own unit ("a $12 million-dollar deal").
+        return f"{amount} {scale.lower()}{explicit_unit.lower()}"
+    # As in Voxtral, use the singular in "a $5M telescope" or "their $5M budget".
+    following = _following_word_re if article else _currency_head_noun_re
+    unit = "dollar" if following.match(m.string, m.end()) else "dollars"
+    return f"{amount} {scale.lower()} {unit}"
 
 
 def _expand_phone_number(m):
@@ -274,7 +304,10 @@ def _expand_dollars(m):
 
 
 def _expand_decimal_point(m):
-    return m.group(0).replace(".", " point ")
+    # As in Soprano's reference normalizer, separate the digits after the point so
+    # the integer pass doesn't read "3.05" as "three point five".
+    whole, fraction = m.group(0).split(".")
+    return f"{whole} point {' '.join(fraction)}"
 
 
 def _expand_ordinal(m):
@@ -305,6 +338,7 @@ def normalize_numbers(text: str) -> str:
     text = re.sub(_num_prefix_re, _expand_num_prefix, text)
     text = re.sub(_num_suffix_re, _expand_num_suffix, text)
     text = re.sub(_comma_number_re, _remove_commas, text)
+    text = re.sub(_scaled_dollars_re, _expand_scaled_dollars, text)
     text = re.sub(_phone_number_re, _expand_phone_number, text)
     text = re.sub(_time_re, _expand_time, text)
     text = re.sub(_dollars_re, _expand_dollars, text)

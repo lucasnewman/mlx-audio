@@ -62,7 +62,7 @@ class Model(nn.Module):
         return self._decoder
 
     def extract_speaker_embedding(self, audio):
-        from mlx_audio.utils import load_audio
+        from mlx_audio.utils import load_audio, promote_bfloat16_audio
 
         from .speaker import SpeakerEncoder
 
@@ -75,7 +75,7 @@ class Model(nn.Module):
             audio = str(audio)
         if isinstance(audio, str):
             audio = load_audio(audio, sample_rate=self.sample_rate, duration=60)
-        pcm = np.asarray(audio, np.float32)
+        pcm = np.asarray(promote_bfloat16_audio(audio), np.float32)
         if pcm.ndim != 1 or len(pcm) == 0 or not np.isfinite(pcm).all():
             raise ValueError("reference audio must be finite mono PCM at 44100 Hz")
         return self._speaker_encoder.embed(pcm[: 60 * self.sample_rate])

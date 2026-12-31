@@ -31,7 +31,7 @@ from .mossformer2_se_wrapper import MossFormer2SE
 
 # Constants
 MAX_WAV_VALUE = 32768.0
-DEFAULT_REPO = "starkdmi/MossFormer2_SE_48K_MLX"
+DEFAULT_REPO = "starkdmi/MossFormer2-SE"
 
 
 class MossFormer2SEModel(nn.Module):
@@ -40,7 +40,7 @@ class MossFormer2SEModel(nn.Module):
     Handles model loading, audio processing, and enhancement.
 
     Example:
-        >>> model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2_SE_48K_MLX")
+        >>> model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2-SE")
         >>> enhanced = model.enhance("noisy.wav")
         >>> save_audio(enhanced, "clean.wav")
     """
@@ -59,21 +59,18 @@ class MossFormer2SEModel(nn.Module):
             model: Loaded MossFormer2 model wrapper
         """
         super().__init__()
-        self._enable_fast_layer_norm()
         self.model = model if model is not None else MossFormer2SE(config)
         self.config = config
         self._istft_cache = ISTFTCache()
         self._window = None
         self._warmed_up = False
 
-    @staticmethod
-    def _enable_fast_layer_norm() -> None:
-        nn.LayerNorm.__call__ = lambda self, x: mx.fast.layer_norm(
-            x, self.weight, self.bias, self.eps
-        )
+    def sanitize(self, weights):
+        # Checkpoint keys are relative to the inner model.
+        return {f"model.{key}": value for key, value in weights.items()}
 
     def load_weights(self, weights, strict: bool = False):
-        self.model.update(tree_unflatten(list(weights)))
+        self.update(tree_unflatten(list(weights)))
         return self
 
     @classmethod
@@ -117,8 +114,6 @@ class MossFormer2SEModel(nn.Module):
             precision = "fp32"
 
         print(f"Loading MossFormer2 SE 48K ({precision})...")
-
-        cls._enable_fast_layer_norm()
 
         config = MossFormer2SEConfig.from_dict(config_dict)
         model = MossFormer2SE(config)
@@ -290,21 +285,14 @@ class MossFormer2SEModel(nn.Module):
                 output_segment = self._process_chunk(audio_segment, window, window_size)
                 mx.eval(output_segment)
 
-                if current_idx == 0:
-                    output_segments.append(output_segment[:-give_up_length])
-                    output_ranges.append(
-                        (current_idx, current_idx + window_size - give_up_length)
-                    )
-                else:
-                    output_segments.append(
-                        output_segment[give_up_length:-give_up_length]
-                    )
-                    output_ranges.append(
-                        (
-                            current_idx + give_up_length,
-                            current_idx + window_size - give_up_length,
-                        )
-                    )
+                start = 0 if current_idx == 0 else give_up_length
+                end = (
+                    window_size
+                    if current_idx + stride + window_size > t
+                    else window_size - give_up_length
+                )
+                output_segments.append(output_segment[start:end])
+                output_ranges.append((current_idx + start, current_idx + end))
 
                 current_idx += stride
 

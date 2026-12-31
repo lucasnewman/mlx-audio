@@ -13,11 +13,14 @@ import io
 import json
 import os
 import subprocess
+import threading
 import time
 import uuid
+import warnings
 import webbrowser
-from contextlib import ExitStack, asynccontextmanager, contextmanager
-from dataclasses import asdict, dataclass, is_dataclass
+from collections import OrderedDict
+from contextlib import ExitStack, aclosing, asynccontextmanager, contextmanager
+from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
@@ -31,7 +34,6 @@ from fastapi import (
     File,
     Form,
     HTTPException,
-    Request,
     Response,
     UploadFile,
     WebSocket,
@@ -41,6 +43,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from huggingface_hub.errors import RepositoryNotFoundError
 from pydantic import BaseModel, Field
+from starlette.requests import ClientDisconnect
+from starlette.types import Message, Receive, Scope, Send
 
 from mlx_audio.audio_io import read as audio_read
 from mlx_audio.audio_io import write as audio_write
@@ -93,25 +97,59 @@ def sanitize_for_json(obj: Any) -> Any:
 
 class ModelProvider:
     def __init__(self):
-        self.models: Dict[str, Dict[str, Any]] = {}
+        self.models: OrderedDict[str, Any] = OrderedDict()
         self.lock = asyncio.Lock()
+        self._models_lock = threading.Lock()
 
     def load_model(self, model_name: str):
-        if model_name not in self.models:
-            self.models[model_name] = load_model(model_name)
+        raw_limit = os.getenv("MLX_AUDIO_MAX_LOADED_MODELS")
+        try:
+            limit = int(raw_limit or "0")
+            if limit < 0:
+                raise ValueError
+        except ValueError:
+            warnings.warn(
+                "MLX_AUDIO_MAX_LOADED_MODELS must be a non-negative integer. "
+                "Using an unlimited model cache.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            limit = 0
 
-        return self.models[model_name]
+        with self._models_lock:
+            if model_name in self.models:
+                if limit:
+                    self.models.move_to_end(model_name)
+                return self.models[model_name]
+
+        # The cache cap applies after insertion and eviction under the lock. Loading
+        # before eviction can raise peak memory even on a sequential miss. In-flight
+        # requests can keep evicted models resident until they finish.
+        model = load_model(model_name)
+        evicted = False
+        with self._models_lock:
+            model = self.models.setdefault(model_name, model)
+            if limit:
+                self.models.move_to_end(model_name)
+                while len(self.models) > limit:
+                    self.models.popitem(last=False)
+                    evicted = True
+        if evicted:
+            mx.clear_cache()
+        return model
 
     async def remove_model(self, model_name: str) -> bool:
         async with self.lock:
-            if model_name in self.models:
-                del self.models[model_name]
-                return True
-            return False
+            with self._models_lock:
+                if model_name in self.models:
+                    del self.models[model_name]
+                    return True
+                return False
 
     async def get_available_models(self):
         async with self.lock:
-            return list(self.models.keys())
+            with self._models_lock:
+                return list(self.models.keys())
 
 
 app = FastAPI()
@@ -168,6 +206,50 @@ app.router.lifespan_context = app_lifespan
 _MAX_REQUEST_SEED = 2**32 - 1
 
 
+def _ref_audio_source(value: str) -> str | io.BytesIO:
+    """Keep paths intact and decode inline references once, before model loading."""
+    if os.path.isfile(value):
+        return value
+
+    payload = value
+    if value.startswith("data:"):
+        header, _, payload = value.partition(",")
+        if not header.endswith(";base64"):
+            raise HTTPException(status_code=400, detail="Invalid ref_audio data URI")
+    try:
+        data = base64.b64decode(payload, validate=True)
+    except ValueError as exc:
+        detail = "Invalid base64 ref_audio"
+        if not value.startswith("data:") and len(value) <= 1024:
+            detail = f"Reference audio file not found: {value}"
+        raise HTTPException(status_code=400, detail=detail) from exc
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty ref_audio")
+    return io.BytesIO(data)
+
+
+def _resolve_ref_audio(model, source: str | io.BytesIO) -> str | mx.array:
+    """Load inline audio just like a file, respecting model-specific preprocessing."""
+    import miniaudio
+
+    from mlx_audio.tts.generate import _model_preserves_ref_audio_paths, load_audio
+
+    if isinstance(source, str) and _model_preserves_ref_audio_paths(model):
+        return source
+    try:
+        audio = load_audio(
+            source,
+            sample_rate=model.sample_rate,
+            volume_normalize=getattr(model, "model_type", None) == "spark",
+            resampling_method=getattr(model, "ref_audio_resampling_method", "default"),
+        )
+    except (ValueError, OSError, RuntimeError, miniaudio.DecodeError) as exc:
+        raise ValueError("Unable to decode ref_audio") from exc
+    if not audio.size:
+        raise ValueError("Empty ref_audio")
+    return audio
+
+
 # Request schemas for OpenAI-compatible endpoints
 class SpeechRequest(BaseModel):
     model: str
@@ -178,8 +260,8 @@ class SpeechRequest(BaseModel):
     gender: str | None = "male"
     pitch: float | None = 1.0
     lang_code: str | None = None
-    ref_audio: str | None = None
-    ref_text: str | None = None
+    ref_audio: str | list[str] | None = None
+    ref_text: str | list[str] | None = None
     temperature: float | None = 0.7
     top_p: float | None = 0.95
     top_k: int | None = 40
@@ -225,6 +307,57 @@ INFERENCE_BROKER: Optional[InferenceBroker] = None
 @dataclass
 class SpeechTaskPayload:
     request: SpeechRequest
+    loaded_model: Any = field(default=None, repr=False, compare=False)
+    requires_serial: bool = field(init=False)
+    _sources: list[str | io.BytesIO] = field(init=False, repr=False)
+    _ref_audio: str | mx.array | list[str | mx.array] | None = field(
+        init=False, default=None, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        audio = self.request.ref_audio
+        if isinstance(audio, list):
+            self._sources = [_ref_audio_source(item) for item in audio]
+        else:
+            self._sources = [_ref_audio_source(audio)] if audio is not None else []
+        # Batch hooks consume the original strings and use them as cache keys.
+        self.requires_serial = (
+            isinstance(audio, list)
+            or isinstance(self.request.ref_text, list)
+            or any(isinstance(source, io.BytesIO) for source in self._sources)
+        )
+
+    def resolve_references(self, model):
+        """Cache preflight results for generation on the same inference worker."""
+        if self._sources:
+            refs = [_resolve_ref_audio(model, source) for source in self._sources]
+            self._ref_audio = (
+                refs if isinstance(self.request.ref_audio, list) else refs[0]
+            )
+            self._sources.clear()
+        return self._ref_audio
+
+    def preflight(self, model) -> None:
+        speech = self.request
+        validate = getattr(model, "validate_tts_request", None)
+        if callable(validate):
+            validate(**speech.model_dump(exclude={"model"}, exclude_none=True))
+
+        texts = speech.ref_text
+        if getattr(model, "requires_ref_text", False) is True or (
+            self.requires_serial and texts is not None
+        ):
+            from mlx_audio.tts.generate import _as_reference_list
+
+            if len(_as_reference_list(speech.ref_audio)) != len(
+                _as_reference_list(texts)
+            ):
+                raise ValueError(
+                    "ref_audio and ref_text must have the same number of entries"
+                )
+        # Decode on the inference worker before StreamingResponse commits HTTP 200.
+        if self.requires_serial:
+            self.resolve_references(model)
 
 
 @dataclass
@@ -233,6 +366,7 @@ class TranscriptionTaskPayload:
     filename: str
     audio: np.ndarray
     sample_rate: int
+    loaded_model: Any = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -245,12 +379,16 @@ class SeparationTaskPayload:
     steps: int
 
 
-def _load_model_for_inference(model_name: str):
-    return model_provider.load_model(model_name)
+def _load_model_for_inference(request: InferenceRequest):
+    # Preflight and generation share the task even if the LRU evicts its model.
+    task = request.payload
+    if task.loaded_model is None:
+        task.loaded_model = model_provider.load_model(request.model_name)
+    return task.loaded_model
 
 
 async def _preflight_model_load(
-    model_name: str, *, speech_request: SpeechRequest | None = None
+    task: SpeechTaskPayload | TranscriptionTaskPayload,
 ) -> None:
     """Load the model and validate speech options before committing HTTP headers.
 
@@ -258,13 +396,14 @@ async def _preflight_model_load(
     before the body generator runs, so any failure inside the inference worker
     surfaces as 200 OK with an empty body. Pre-flighting the load here lets the
     framework's exception handlers turn the failure into a real HTTP error
-    response. Warm models are a no-op (``ModelProvider.load_model`` is cached).
+    response.
     """
+    model_name = task.request.model
     try:
         handle = get_inference_broker().submit(
             endpoint_kind="model-load",
             model_name=model_name,
-            payload=speech_request,
+            payload=task,
         )
         while True:
             chunk = await _next_inference_chunk(handle)
@@ -336,12 +475,18 @@ class STTExecutionAdapter(BaseModelExecutionAdapter):
         with ExitStack() as stack:
             stack.callback(Path(tmp_path).unlink, missing_ok=True)
             audio_write(tmp_path, payload.audio, payload.sample_rate, format="wav")
-            stt_model = _load_model_for_inference(request.model_name)
+            stt_model = _load_model_for_inference(request)
             seed = payload.request.seed
             gen_kwargs = payload.request.model_dump(
                 exclude={"model", "seed"}, exclude_none=True
             )
             signature = inspect.signature(stt_model.generate)
+            if (
+                "prompt" in gen_kwargs
+                and "prompt" not in signature.parameters
+                and "initial_prompt" in signature.parameters
+            ):
+                gen_kwargs["initial_prompt"] = gen_kwargs.pop("prompt")
             accepts_extra_kwargs = any(
                 param.kind == inspect.Parameter.VAR_KEYWORD
                 for param in signature.parameters.values()
@@ -391,17 +536,12 @@ class STTExecutionAdapter(BaseModelExecutionAdapter):
 
 class ModelLoadExecutionAdapter(BaseModelExecutionAdapter):
     def run_serial(self, request: InferenceRequest) -> None:
-        model = _load_model_for_inference(request.model_name)
-        if request.payload is not None:
-            validate = getattr(model, "validate_tts_request", None)
-            if callable(validate):
-                options = request.payload.model_dump(
-                    exclude={"model"}, exclude_none=True
-                )
-                try:
-                    validate(**options)
-                except ValueError as exc:
-                    request.emit_error(HTTPException(status_code=400, detail=str(exc)))
+        model = _load_model_for_inference(request)
+        if isinstance(request.payload, SpeechTaskPayload):
+            try:
+                request.payload.preflight(model)
+            except ValueError as exc:
+                request.emit_error(HTTPException(status_code=400, detail=str(exc)))
         request.emit_done()
 
 
@@ -542,8 +682,6 @@ def _resolve_lang_code(speech_request: SpeechRequest) -> dict[str, str]:
 
 
 class TTSExecutionAdapter(BaseModelExecutionAdapter):
-    _REQUEST_MODEL_ATTR = "_mlx_audio_loaded_model"
-
     def __init__(self):
         raw_max_batch_size = os.getenv("MLX_AUDIO_TTS_MAX_BATCH_SIZE", "8")
         try:
@@ -551,16 +689,9 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         except ValueError:
             self.max_batch_size = 8
 
-    def _get_model_for_request(self, request: InferenceRequest):
-        model = getattr(request, self._REQUEST_MODEL_ATTR, None)
-        if model is None:
-            model = _load_model_for_inference(request.model_name)
-            setattr(request, self._REQUEST_MODEL_ATTR, model)
-        return model
-
     def _build_batch_options(self, request: InferenceRequest) -> TTSBatchOptions:
         speech_request: SpeechRequest = request.payload.request
-        model = self._get_model_for_request(request)
+        model = _load_model_for_inference(request)
         return TTSBatchOptions(
             **_resolve_sampling_params(model, speech_request),
             **_resolve_max_tokens(model, speech_request),
@@ -594,7 +725,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         continuous: bool,
     ) -> bool:
         speech_request: SpeechRequest = request.payload.request
-        if speech_request.seed is not None:
+        if speech_request.seed is not None or request.payload.requires_serial:
             return False
 
         hook_name = (
@@ -657,17 +788,21 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         )
 
     def supports_batch(self, request: InferenceRequest) -> bool:
-        model = self._get_model_for_request(request)
+        model = _load_model_for_inference(request)
         return self._can_call_batch_generate(model, request)
 
     def supports_continuous_batch(self, request: InferenceRequest) -> bool:
-        model = self._get_model_for_request(request)
+        model = _load_model_for_inference(request)
         return self._can_call_continuous_session(model, request)
 
     def batch_key(self, request: InferenceRequest) -> Any:
+        if request.payload.requires_serial:
+            return None
         speech_request: SpeechRequest = request.payload.request
         return (
             "tts",
+            # Eviction can leave two live instances of the same named model.
+            id(request.payload.loaded_model),
             speech_request.stream,
             speech_request.lang_code,
             speech_request.temperature,
@@ -688,7 +823,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         return self.batch_key(request)
 
     def create_continuous_batch_session(self, request: InferenceRequest):
-        model = self._get_model_for_request(request)
+        model = _load_model_for_inference(request)
         create_session = self._get_callable_model_attr(
             model,
             "create_tts_batch_session",
@@ -720,38 +855,17 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
     def run_serial(self, request: InferenceRequest) -> None:
         payload: SpeechTaskPayload = request.payload
         speech_request = payload.request
-        model = self._get_model_for_request(request)
-
-        ref_audio = speech_request.ref_audio
-        if ref_audio and isinstance(ref_audio, str):
-            if not os.path.exists(ref_audio):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Reference audio file not found: {ref_audio}",
-                )
-
-            from mlx_audio.tts.generate import (
-                _model_preserves_ref_audio_paths,
-                load_audio,
-            )
-
-            if not _model_preserves_ref_audio_paths(model):
-                ref_audio = load_audio(
-                    ref_audio,
-                    sample_rate=model.sample_rate,
-                    volume_normalize=getattr(model, "model_type", None) == "spark",
-                )
+        model = _load_model_for_inference(request)
 
         audio_chunks = []
         sample_rate = None
         generate_kwargs = {
-            "voice": speech_request.voice,
             "speed": speech_request.speed,
             "gender": speech_request.gender,
             "pitch": speech_request.pitch,
             "instruct": speech_request.instruct,
             **_resolve_lang_code(speech_request),
-            "ref_audio": ref_audio,
+            "ref_audio": payload.resolve_references(model),
             "ref_text": speech_request.ref_text,
             **_resolve_sampling_params(model, speech_request),
             "stream": speech_request.stream,
@@ -759,6 +873,9 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             **_resolve_max_tokens(model, speech_request),
             "verbose": speech_request.verbose,
         }
+
+        if speech_request.voice is not None:
+            generate_kwargs["voice"] = speech_request.voice
 
         generate = model.generate
         seed = speech_request.seed
@@ -774,16 +891,17 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             for result in results:
                 if request.cancel_event.is_set():
                     break
+                # Empty final markers can encode as a header without audio.
+                if result.audio.size == 0:
+                    continue
 
                 if speech_request.stream:
-                    # An empty final chunk would encode as a header without audio.
-                    if result.audio.size > 0:
-                        self._emit_audio(
-                            request,
-                            speech_request,
-                            result.audio,
-                            result.sample_rate,
-                        )
+                    self._emit_audio(
+                        request,
+                        speech_request,
+                        result.audio,
+                        result.sample_rate,
+                    )
                 else:
                     audio_chunks.append(promote_bfloat16_audio(result.audio))
                     if sample_rate is None:
@@ -810,7 +928,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             self.run_serial(requests[0])
             return
 
-        model = self._get_model_for_request(requests[0])
+        model = _load_model_for_inference(requests[0])
         if not all(
             self._can_call_batch_generate(model, request) for request in requests
         ):
@@ -863,7 +981,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             if sequence_idx < 0 or sequence_idx >= len(requests):
                 continue
             request = requests[sequence_idx]
-            if request.cancel_event.is_set():
+            if request.cancel_event.is_set() or result.audio.size == 0:
                 continue
             audio_chunks_by_sequence[sequence_idx].append(
                 promote_bfloat16_audio(result.audio)
@@ -978,7 +1096,7 @@ async def _next_inference_chunk(handle: InferenceHandle) -> InferenceResultChunk
 
 
 async def _stream_inference_results(
-    handle: InferenceHandle, request: Request, *, ndjson_errors: bool = False
+    handle: InferenceHandle, *, ndjson_errors: bool = False
 ):
     try:
         while True:
@@ -988,10 +1106,6 @@ async def _stream_inference_results(
             if chunk.kind == "error":
                 raise chunk.error
             yield chunk.payload
-            await asyncio.sleep(0)
-            if await request.is_disconnected():
-                handle.cancel()
-                break
     except Exception as exc:
         if not ndjson_errors:
             raise
@@ -1000,8 +1114,69 @@ async def _stream_inference_results(
         yield json.dumps(
             {"error": {"message": str(exc), "type": type(exc).__name__}}
         ) + "\n"
-    finally:
-        handle.cancel()
+
+
+class _InferenceStreamingResponse(StreamingResponse):
+    """Stop inference when streaming finishes, fails or loses its client."""
+
+    def __init__(
+        self, handle: InferenceHandle, *, ndjson_errors: bool = False, **kwargs
+    ):
+        self.handle = handle
+        super().__init__(
+            _stream_inference_results(handle, ndjson_errors=ndjson_errors), **kwargs
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_chunk(message: Message) -> None:
+            # Only a transport failure implies a disconnect. An OSError from
+            # the model must still reach the caller as an inference error.
+            try:
+                await send(message)
+            except OSError as exc:
+                version = scope.get("asgi", {}).get("spec_version", "2.0")
+                if tuple(map(int, version.split("."))) >= (2, 4):
+                    raise ClientDisconnect() from exc
+                raise
+
+        # Waiting for the next send to detect a disconnect (ASGI 2.4+) can
+        # leave the worker busy until the model produces another chunk.
+        stream = asyncio.create_task(self.stream_response(send_chunk))
+        disconnect = asyncio.create_task(self.listen_for_disconnect(receive))
+        try:
+            done, _ = await asyncio.wait(
+                (stream, disconnect), return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                task.result()
+        finally:
+            # A failed send can leave the body iterator unstarted or suspended.
+            self.handle.cancel()
+            stream.cancel()
+            disconnect.cancel()
+            await asyncio.gather(stream, disconnect, return_exceptions=True)
+            await self.body_iterator.aclose()
+
+        if self.background is not None:
+            await self.background()
+
+
+class _SpeechResponse(_InferenceStreamingResponse):
+    """Wait for audio before committing HTTP 200 while watching for disconnects."""
+
+    async def stream_response(self, send: Send) -> None:
+        async with aclosing(self.body_iterator) as chunks:
+            first = await anext(chunks, None)
+            if first is None:
+                raise HTTPException(status_code=400, detail="No audio generated")
+
+            async def audio():
+                yield first
+                async for chunk in chunks:
+                    yield chunk
+
+            self.body_iterator = audio()
+            await super().stream_response(send)
 
 
 async def _await_inference_result(handle: InferenceHandle):
@@ -1082,26 +1257,24 @@ async def remove_model(model_name: str):
 
 
 @app.post("/v1/audio/speech")
-async def tts_speech(payload: SpeechRequest, request: Request):
+async def tts_speech(payload: SpeechRequest):
     """Generate speech audio following the OpenAI text-to-speech API."""
-    if payload.ref_audio and isinstance(payload.ref_audio, str):
-        if not os.path.exists(payload.ref_audio):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Reference audio file not found: {payload.ref_audio}",
-            )
-
-    await _preflight_model_load(payload.model, speech_request=payload)
+    # Keep path checks and base64 decoding off the event loop.
+    if payload.ref_audio is not None:
+        task = await asyncio.to_thread(SpeechTaskPayload, payload)
+    else:
+        task = SpeechTaskPayload(payload)
+    await _preflight_model_load(task)
 
     handle = get_inference_broker().submit(
         endpoint_kind="tts",
         model_name=payload.model,
-        payload=SpeechTaskPayload(request=payload),
+        payload=task,
         normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
         stream=payload.stream,
     )
-    return StreamingResponse(
-        _stream_inference_results(handle, request),
+    return _SpeechResponse(
+        handle,
         media_type=f"audio/{payload.response_format}",
         headers={
             "Content-Disposition": f"attachment; filename=speech.{payload.response_format}"
@@ -1143,9 +1316,18 @@ async def tts_voices(model: Optional[str] = None):
     }
 
 
+def _decode_upload(data: bytes):
+    with io.BytesIO(data) as buffer:
+        return audio_read(buffer, always_2d=False)
+
+
+async def _read_upload(file: UploadFile):
+    data = await file.read()
+    return await asyncio.to_thread(_decode_upload, data)
+
+
 @app.post("/v1/audio/transcriptions")
 async def stt_transcriptions(
-    request: Request,
     file: UploadFile = File(...),
     model: str = Form(...),
     language: Optional[str] = Form(None),
@@ -1198,22 +1380,20 @@ async def stt_transcriptions(
         word_timestamps=word_timestamps,
         timestamp_granularities=timestamp_granularities,
     )
-    data = await file.read()
-    tmp = io.BytesIO(data)
-    audio, sr = audio_read(tmp, always_2d=False)
-    tmp.close()
+    audio, sr = await _read_upload(file)
 
-    await _preflight_model_load(payload.model)
+    task = TranscriptionTaskPayload(
+        request=payload,
+        filename=file.filename or "audio.mp3",
+        audio=audio,
+        sample_rate=sr,
+    )
+    await _preflight_model_load(task)
 
     handle = get_inference_broker().submit(
         endpoint_kind="stt",
         model_name=payload.model,
-        payload=TranscriptionTaskPayload(
-            request=payload,
-            filename=file.filename or "audio.mp3",
-            audio=audio,
-            sample_rate=sr,
-        ),
+        payload=task,
         normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
         stream=payload.stream,
     )
@@ -1258,8 +1438,9 @@ async def stt_transcriptions(
         # verbose_json: full payload (text, segments, language, ...) as-is
         return JSONResponse(full)
 
-    return StreamingResponse(
-        _stream_inference_results(handle, request, ndjson_errors=True),
+    return _InferenceStreamingResponse(
+        handle,
+        ndjson_errors=True,
         media_type="application/x-ndjson",
     )
 
@@ -1284,10 +1465,7 @@ async def audio_separations(
     Returns:
         JSON with base64-encoded target and residual audio, plus sample rate
     """
-    data = await file.read()
-    tmp = io.BytesIO(data)
-    audio, sr = audio_read(tmp, always_2d=False)
-    tmp.close()
+    audio, sr = await _read_upload(file)
 
     handle = get_inference_broker().submit(
         endpoint_kind="separation",
@@ -1433,6 +1611,7 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
 
         # Buffer for accumulating audio chunks with speech
         audio_buffer = []
+        has_pending_speech = False
         min_chunk_size = int(sample_rate * 0.5)  # Minimum 0.5 seconds before processing
         initial_chunk_size = int(
             sample_rate * 1.5
@@ -1449,6 +1628,7 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
         await websocket.send_json({"status": "ready", "message": "Ready to transcribe"})
         print("Ready to transcribe")
 
+        stop_requested = False
         while True:
             # Receive message
             try:
@@ -1489,12 +1669,14 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
                 # Handle remaining samples that don't form a complete frame
                 # These will be processed in the next chunk
 
-                # Only accumulate audio if it contains speech
+                # WebRTC VAD can stay active briefly after speech ends. Pure
+                # silence doesn't count as new speech after a final attempt.
                 current_time = time.time()
-                if has_speech:
+                if has_speech and (has_pending_speech or audio_chunk_int16.any()):
                     # Convert to float32 for buffer
                     audio_chunk_float = audio_chunk_int16.astype(np.float32) / 32768.0
                     audio_buffer.extend(audio_chunk_float)
+                    has_pending_speech = True
                     speech_chunk_count += 1
                     silence_skip_count = 0
                     last_speech_time = current_time
@@ -1518,7 +1700,7 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
                 should_process_initial = False
                 should_process_final = False
 
-                if len(audio_buffer) > 0:
+                if has_pending_speech:
                     # Process initial chunk for real-time feedback (only once per speech segment)
                     if (
                         not initial_chunk_processed
@@ -1577,6 +1759,9 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
                     process_size = len(audio_buffer)
                     audio_array = np.array(audio_buffer)
 
+                    # Keep the audio on failure, but don't replay its deltas
+                    # on silence or stop unless more speech arrives.
+                    has_pending_speech = False
                     try:
                         await _stream_transcription(
                             websocket,
@@ -1610,9 +1795,22 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
                 try:
                     data = json.loads(message["text"])
                     if data.get("action") == "stop":
+                        stop_requested = True
                         break
                 except Exception:
                     pass
+
+        # Transcribe speech that was still waiting for a pause when the client stopped
+        if stop_requested and has_pending_speech:
+            await _stream_transcription(
+                websocket,
+                stt_model,
+                np.array(audio_buffer),
+                sample_rate,
+                language,
+                is_partial=False,
+                streaming=streaming,
+            )
 
     except WebSocketDisconnect:
         pass
@@ -1908,54 +2106,56 @@ async def realtime_ws(websocket: WebSocket):
                 )
                 fmt = audio_input.get("format") or {}
                 requested_rate = fmt.get("rate")
-                if isinstance(requested_rate, int) and requested_rate > 0:
-                    client_input_rate = requested_rate
-                target_model_name = _resolve_realtime_model_name(resolved_model)
-                if target_model_name and target_model_name != model_name:
-                    try:
-                        model = model_provider.load_model(target_model_name)
-                    except Exception as e:
-                        await send_error(f"load failed: {e}")
-                        continue
-                    if not hasattr(model, "create_streaming_session"):
-                        await send_error(
-                            f"model {target_model_name!r} does not support streaming"
-                        )
-                        continue
-                    model_name = target_model_name
-                    async with REALTIME_INFERENCE_LOCK:
-                        session = _open_streaming_session(
-                            model,
-                            temperature=temperature,
-                            delay_ms=transcription_delay_ms,
-                        )
-                    full_text_parts = []
-                    current_item_id = None
 
-                if "turn_detection" in audio_input:
+                # Prepare VAD before a model switch can discard the active turn.
+                update_vad = "turn_detection" in audio_input
+                if update_vad:
                     try:
-                        turn_config = parse_turn_detection(
-                            audio_input.get("turn_detection")
-                        )
-                    except TurnDetectionError as e:
-                        await send_error(str(e))
-                        continue
-                    if turn_config is None:
-                        turn_detector = None
-                    else:
-                        try:
+                        new_config = parse_turn_detection(audio_input["turn_detection"])
+                        new_detector = None
+                        if new_config is not None:
                             vad_model = _load_realtime_vad_model(
                                 _resolve_vad_model_name()
                             )
-                        except Exception as e:
-                            turn_config = None
-                            turn_detector = None
-                            await send_error(f"vad load failed: {e}")
+                            new_detector = StreamingVad(vad_model, new_config)
+                    except TurnDetectionError as e:
+                        await send_error(str(e))
+                        continue
+                    except Exception as e:
+                        await send_error(f"vad load failed: {e}")
+                        continue
+
+                target_model_name = _resolve_realtime_model_name(resolved_model)
+                if target_model_name and target_model_name != model_name:
+                    try:
+                        new_model = model_provider.load_model(target_model_name)
+                        if not hasattr(new_model, "create_streaming_session"):
+                            await send_error(
+                                f"model {target_model_name!r} does not support streaming"
+                            )
                             continue
-                        turn_detector = StreamingVad(vad_model, turn_config)
-                        feeding = False
-                        preroll = []
-                        preroll_samples = 0
+                        async with REALTIME_INFERENCE_LOCK:
+                            session = _open_streaming_session(
+                                new_model,
+                                temperature=temperature,
+                                delay_ms=transcription_delay_ms,
+                            )
+                    except Exception as e:
+                        await send_error(f"load failed: {e}")
+                        continue
+                    model = new_model
+                    model_name = target_model_name
+                    full_text_parts = []
+                    current_item_id = None
+
+                if isinstance(requested_rate, int) and requested_rate > 0:
+                    client_input_rate = requested_rate
+                if update_vad:
+                    turn_config = new_config
+                    turn_detector = new_detector
+                    feeding = False
+                    preroll = []
+                    preroll_samples = 0
 
                 await send_event(
                     {"type": "session.updated", "session": _session_snapshot()}
@@ -2265,6 +2465,15 @@ def main():
             "Overrides $MLX_AUDIO_TTS_MAX_BATCH_SIZE."
         ),
     )
+    parser.add_argument(
+        "--max-loaded-models",
+        type=int,
+        default=None,
+        help=(
+            "Maximum number of cached models (0 for unlimited). "
+            "Overrides $MLX_AUDIO_MAX_LOADED_MODELS."
+        ),
+    )
 
     args = parser.parse_args()
     if args.realtime_model:
@@ -2277,6 +2486,8 @@ def main():
         os.environ["MLX_AUDIO_VAD_MODEL"] = args.vad_model
     if args.tts_max_batch_size is not None:
         os.environ["MLX_AUDIO_TTS_MAX_BATCH_SIZE"] = str(args.tts_max_batch_size)
+    if args.max_loaded_models is not None:
+        os.environ["MLX_AUDIO_MAX_LOADED_MODELS"] = str(args.max_loaded_models)
 
     setup_cors(app, args.allowed_origins)
 

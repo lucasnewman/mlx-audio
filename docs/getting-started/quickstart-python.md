@@ -119,7 +119,7 @@ result = model.generate("audio.wav")
 
 print(f"Text: {result.text}")
 
-# Word-level timestamps
+# Sentence-level timestamps
 for sentence in result.sentences:
     print(f"[{sentence.start:.2f}s - {sentence.end:.2f}s] {sentence.text}")
 ```
@@ -173,4 +173,5 @@ save_audio(audio_array, "output.wav", sample_rate=24000)
 ```
 
 !!! note
-    Saving to MP3, FLAC, OGG, Opus, or Vorbis requires [ffmpeg](installation.md#ffmpeg). WAV works without it.
+    Saving to MP3, FLAC, Ogg, or Opus requires [ffmpeg](installation.md#ffmpeg). WAV works without it.
+    In `audio_io.write()`, `format="vorbis"` is an alias for `format="ogg"`. Both write FLAC in Ogg. Neither encodes Vorbis.

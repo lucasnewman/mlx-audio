@@ -95,6 +95,37 @@ def test_dollar_amounts_preserve_following_commas(text, expected):
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        ("Value 1000000000000000.", "Value one quadrillion."),
+        (
+            "Value 999999999999999999999.",
+            "Value nine hundred ninety nine quintillion "
+            "nine hundred ninety nine quadrillion "
+            "nine hundred ninety nine trillion "
+            "nine hundred ninety nine billion "
+            "nine hundred ninety nine million "
+            "nine hundred ninety nine thousand "
+            "nine hundred ninety nine.",
+        ),
+        (
+            "Value 1000000000000000000000.",
+            "Value one zero zero zero zero zero zero zero zero zero zero "
+            "zero zero zero zero zero zero zero zero zero zero zero.",
+        ),
+        (
+            "I have 1000000000000000000000 coins and 7 apples.",
+            "I have one zero zero zero zero zero zero zero zero zero zero "
+            "zero zero zero zero zero zero zero zero zero zero zero coins "
+            "and seven apples.",
+        ),
+    ],
+)
+def test_large_integers_are_read_without_stopping_normalization(text, expected):
+    assert normalize(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
         ("The rate is 3.5 percent.", "The rate is three point five percent."),
         ("It weighs 0.25 kg.", "It weighs zero point two five kg."),
         ("The probability is .25.", "The probability is zero point two five."),
@@ -125,4 +156,25 @@ def test_decimal_numbers_are_read_with_point(text, expected):
     ],
 )
 def test_dotted_runs_keep_their_integer_readings(text, expected):
+    assert normalize(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("It costs $1.5 billion.", "It costs one point five billion dollars."),
+        ("A $1.25 million grant", "A one point two five million dollars grant"),
+        ("Only $1.05 billion", "Only one point zero five billion dollars"),
+        ("They raised $2 million.", "They raised two million dollars."),
+        ("About $.5 million", "About zero point five million dollars"),
+        ("$1,500 thousand", "one thousand five hundred thousand dollars"),
+        ("A $2.5M budget", "A two point five million dollars budget"),
+        ("Sales hit $4bn.", "Sales hit four billion dollars."),
+        ("Save $5K now", "Save five thousand dollars now"),
+        ("a $3 million-dollar home", "a three million-dollar home"),
+        ("$2 million dollars", "two million dollars"),
+        ("Pay $5 more.", "Pay five dollars more."),
+    ],
+)
+def test_scaled_dollar_amounts_keep_the_scale(text, expected):
     assert normalize(text) == expected

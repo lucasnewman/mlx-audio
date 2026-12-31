@@ -143,7 +143,9 @@ for result in model.generate(
 | **Kokoro** | Fast, high-quality multilingual TTS | EN, JA, ZH, FR, ES, IT, PT, HI | [bf16](https://huggingface.co/mlx-community/Kokoro-82M-bf16), [8bit](https://huggingface.co/mlx-community/Kokoro-82M-8bit), [6bit](https://huggingface.co/mlx-community/Kokoro-82M-6bit), [4bit](https://huggingface.co/mlx-community/Kokoro-82M-4bit) |
 | **KittenTTS** | Compact KittenTTS 0.8 models for edge-friendly TTS | EN | [nano](https://huggingface.co/mlx-community/kitten-tts-nano-0.8), [micro](https://huggingface.co/mlx-community/kitten-tts-micro-0.8), [mini](https://huggingface.co/mlx-community/kitten-tts-mini-0.8), [collection](https://huggingface.co/collections/mlx-community/kittentts) |
 | **Qwen3-TTS** | Alibaba's multilingual TTS with voice design | ZH, EN, JA, KO, + more | [mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16) |
+| [**Libra-TTS**](mlx_audio/tts/models/libra_tts/README.md) | 0.3B multilingual TTS with 8 voices, 12 speaking styles, inline tags, and streaming 24 kHz output | EN, ZH, JA, KO, DE, FR, ES, IT, PT, RU, AR, HI, PA, BN, UR, ID | [Ekam/Libra-TTS](https://huggingface.co/Ekam/Libra-TTS) |
 | [**ZONOS3-Mini**](mlx_audio/tts/models/zonos3/README.md) | Multilingual TTS with 27 voices, voice cloning, and streaming at 44.1 kHz | Multilingual | [mlx-community/ZONOS3-Mini](https://huggingface.co/mlx-community/ZONOS3-Mini) |
+| [**ZONOS3-Small**](mlx_audio/tts/models/zonos3_small/README.md) | 61B MoE (3.9B active) for speech with voice cloning, transcription, translation, audio chat and sound generation | Multilingual | [mlx-community/ZONOS3-Small-nvfp4](https://huggingface.co/mlx-community/ZONOS3-Small-nvfp4) |
 | [**Audio8 TTS Realistic**](docs/models/tts/audio8.md) | 0.6B multilingual TTS with voice cloning and 44.1 kHz output | 23 languages | [BF16](https://huggingface.co/nativ-community/Audio8-TTS-Realistic-0.6b-bf16), [4-bit](https://huggingface.co/nativ-community/Audio8-TTS-Realistic-0.6b-4bit), [8-bit](https://huggingface.co/nativ-community/Audio8-TTS-Realistic-0.6b-8bit) |
 | [**Maya2 Native**](mlx_audio/tts/models/maya2/README.md) | Streaming TTS with 20 voices and voice cloning | 11 Indic languages + EN | [maya-research/maya2-native](https://huggingface.co/maya-research/maya2-native) |
 | **Higgs Audio v3** | 4B conversational TTS with voice cloning and inline control tokens | 100 languages | [bosonai/higgs-audio-v3-tts-4b](https://huggingface.co/bosonai/higgs-audio-v3-tts-4b) |
@@ -156,7 +158,8 @@ for result in model.generate(
 | **Spark** | SparkTTS model | EN, ZH | [mlx-community/Spark-TTS-0.5B-bf16](https://huggingface.co/mlx-community/Spark-TTS-0.5B-bf16) |
 | **Chatterbox** | Expressive multilingual TTS (v2/v3) | 23 languages | [v3](https://huggingface.co/mlx-community/chatterbox-multilingual-v3), [v2](https://huggingface.co/mlx-community/chatterbox-fp16) |
 | **Soprano** | High-quality TTS | EN | [mlx-community/Soprano-1.1-80M-bf16](https://huggingface.co/mlx-community/Soprano-1.1-80M-bf16) |
-| [**Phonon**](mlx_audio/tts/models/pocket_tts/README.md) | Gradium 24 kHz TTS with streaming generation | EN | [31M](https://huggingface.co/gradium/phonon-31m-en), [40M](https://huggingface.co/gradium/phonon-40m-en) |
+| [**Phonon**](mlx_audio/tts/models/pocket_tts/README.md) | Gradium 24 kHz TTS with streaming generation | EN | [4.5M](https://huggingface.co/gradium/phonon-4.5m-en-9voices), [6.8M](https://huggingface.co/gradium/phonon-6.8m-en), [13M](https://huggingface.co/gradium/phonon-13m-en), [31M](https://huggingface.co/gradium/phonon-31m-en) |
+| [**Phonon 40M**](mlx_audio/tts/models/pocket_tts/README.md#supported-models) | Gradium 24 kHz streaming TTS with language-specific models and a five-language model | 15 languages | [EN](https://huggingface.co/gradium/phonon-40m-en), [FR](https://huggingface.co/gradium/phonon-40m-fr), [DE](https://huggingface.co/gradium/phonon-40m-de), [ES](https://huggingface.co/gradium/phonon-40m-es), [PT](https://huggingface.co/gradium/phonon-40m-pt), [AR](https://huggingface.co/gradium/phonon-40m-ar), [NL](https://huggingface.co/gradium/phonon-40m-nl), [FI](https://huggingface.co/gradium/phonon-40m-fi), [HI](https://huggingface.co/gradium/phonon-40m-hi), [IT](https://huggingface.co/gradium/phonon-40m-it), [JA](https://huggingface.co/gradium/phonon-40m-ja), [KO](https://huggingface.co/gradium/phonon-40m-ko), [NO](https://huggingface.co/gradium/phonon-40m-no), [PL](https://huggingface.co/gradium/phonon-40m-pl), [SV](https://huggingface.co/gradium/phonon-40m-sv), [Multilingual](https://huggingface.co/gradium/phonon-40m-multilingual) |
 | **Ming Omni TTS (BailingMM)** | Multimodal generation with voice cloning, style control, and speech/music/event generation | EN, ZH | [mlx-community/Ming-omni-tts-16.8B-A3B-bf16](https://huggingface.co/mlx-community/Ming-omni-tts-16.8B-A3B-bf16) |
 | **Ming-3.0 TTS Tiny** | MoE speech synthesis with cloning, built-in voices and style control ([README](mlx_audio/tts/models/lingv3_tts/README.md)) | ZH, EN, DE, ES, FR, KO, JA | [BF16](https://huggingface.co/mlx-community/Ming-3.0-tts-tiny-bf16), [8-bit](https://huggingface.co/mlx-community/Ming-3.0-tts-tiny-8bit), [4-bit](https://huggingface.co/mlx-community/Ming-3.0-tts-tiny-4bit) |
 | **Ming-3.0 TTS (Dense)** | 0.5B multilingual TTS with voice cloning, built-in voices, freeform/emotion/dialect control and paralinguistic tags ([README](mlx_audio/tts/models/dense/README.md)) | ZH, EN, DE, ES, FR, KO, JA | [mlx-community/Ming-3.0-tts-0.5B-bf16](https://huggingface.co/mlx-community/Ming-3.0-tts-0.5B-bf16) |
@@ -164,6 +167,7 @@ for result in model.generate(
 | **KugelAudio** | SOTA 7B AR+Diffusion TTS for European languages | EN, DE, FR, ES, IT, PT, NL, PL, RU, UK, + 14 more | [kugelaudio/kugelaudio-0-open](https://huggingface.co/kugelaudio/kugelaudio-0-open) |
 | **Voxtral TTS** | Mistral's 4B multilingual TTS (20 voices, 9 languages) | EN, FR, ES, DE, IT, PT, NL, AR, HI | [mlx-community/Voxtral-4B-TTS-2603-mlx-bf16](https://huggingface.co/mlx-community/Voxtral-4B-TTS-2603-mlx-bf16) |
 | **rumik-oss 1** | 3B expressive multilingual Indic TTS with 22-language support, description-conditioned delivery and inline vocalizations | 22 Indic languages + EN | [rumik-ai/rumik-oss-1](https://huggingface.co/rumik-ai/rumik-oss-1), [8bit](https://huggingface.co/rumik-ai/rumik-oss-1-mlx-8bit), [4bit](https://huggingface.co/rumik-ai/rumik-oss-1-mlx-4bit) |
+| **Caramel-2** | 1.1B TTS with two preset voices, pause tags and 48 kHz streaming | English | [Model](https://huggingface.co/naklecha/caramel-2) |
 | **VoxCPM2** | 2B tokenizer-free TTS with 48kHz output, voice design, voice cloning, and continuation | 30 languages | [bf16](https://huggingface.co/mlx-community/VoxCPM2-bf16), [8bit](https://huggingface.co/mlx-community/VoxCPM2-8bit), [4bit](https://huggingface.co/mlx-community/VoxCPM2-4bit) |
 | **LongCat-AudioDiT** | SOTA diffusion TTS in waveform latent space with voice cloning | ZH, EN | [mlx-community/LongCat-AudioDiT-1B-bf16](https://huggingface.co/mlx-community/LongCat-AudioDiT-1B-bf16) |
 | **MeloTTS** | Lightweight VITS2-based TTS with streaming | EN (more coming) | [mlx-community/MeloTTS-English-MLX](https://huggingface.co/mlx-community/MeloTTS-English-MLX) |
@@ -185,6 +189,7 @@ for result in model.generate(
 | **Mega-ASR** | Routed Qwen3-ASR with automatic clean/base vs degraded/LoRA switching | EN (fixtures), multilingual Qwen3-ASR backbone | [README](mlx_audio/stt/models/mega_asr/README.md) |
 | **Qwen3-ForcedAligner** | Word-level audio alignment | ZH, EN, JA, KO, + more | [mlx-community/Qwen3-ForcedAligner-0.6B-8bit](https://huggingface.co/mlx-community/Qwen3-ForcedAligner-0.6B-8bit) |
 | **MOSS-Transcribe-Diarize** | Timestamped transcription with speaker labels | Multiple major languages | https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize |
+| **TinyASR** | Telegram’s quantized Zipformer and Zapformer models with live transcription | 38 language packs | [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) · [README](mlx_audio/stt/models/tinyasr/README.md) |
 | **Parakeet** | NVIDIA's accurate STT | EN (v2), 25 EU languages (v3) | [mlx-community/parakeet-tdt-0.6b-v3](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3) |
 | **Fluid Speech Pro** | Parakeet with frame cleaning and optional edited transcription | 25 European languages | [FluidVoice-Labs/fluid-speech-pro-mlx](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-mlx) · [README](mlx_audio/stt/models/fluid_speech/README.md) |
 | **Phonon-2 / 2.5** | Five-value Parakeet TDT | EN / 25 European languages | [2.5](https://huggingface.co/FermionResearch/Phonon-2.5) · [2.5 English](https://huggingface.co/FermionResearch/Phonon-2.5-English) · [2](https://huggingface.co/mlx-community/Phonon-2) · [README](mlx_audio/stt/models/phonon2/README.md) |
@@ -201,6 +206,7 @@ for result in model.generate(
 | **Granite Speech** | IBM's ASR + speech translation; 5.0 adds language hints, punctuation & keyword biasing; plus adds speaker attribution & word timestamps | EN, FR, DE, ES, PT, JA | [README](mlx_audio/stt/models/granite_speech/README.md) · [5.0 2B](https://huggingface.co/ibm-granite/granite-speech-5.0-2b) · [plus](https://huggingface.co/ibm-granite/granite-speech-4.1-2b-plus) |
 | **Granite Speech 5.0 TurboCTC** | IBM's fast encoder-only CTC ASR | EN | [README](mlx_audio/stt/models/granite_speech5_ctc/README.md) |
 | **Qwen2-Audio** | Alibaba's multimodal audio understanding (ASR, captioning, emotion, translation) | Multiple | [mlx-community/Qwen2-Audio-7B-Instruct-4bit](https://huggingface.co/mlx-community/Qwen2-Audio-7B-Instruct-4bit) |
+| **Fish Realtime1-Mini-Thinker** | Streaming speech input, text replies and tool calls | EN, ZH | [fishaudio/realtime1-mini-thinker](https://huggingface.co/fishaudio/realtime1-mini-thinker) · [Usage](mlx_audio/stt/models/fish_omni/README.md) |
 | **MOSS-Music** | OpenMOSS music understanding and lyrics ASR | EN, ZH | [README](mlx_audio/stt/models/moss_music/README.md) |
 
 
@@ -209,6 +215,7 @@ for result in model.generate(
 | Model | Description | Languages | Repo |
 |-------|-------------|-----------|------|
 | **Silero VAD** | Lightweight speech/non-speech detection with streaming state | Language-agnostic | [mlx-community/silero-vad](https://huggingface.co/mlx-community/silero-vad) |
+| **Fish Realtime1-Mini-ATD** | Streaming turn detection, interruptions and backchannels every 320 ms | Unspecified | [fishaudio/realtime1-mini-atd](https://huggingface.co/fishaudio/realtime1-mini-atd) · [Usage](mlx_audio/vad/models/fish_atd/README.md) |
 | **Sortformer v1** | NVIDIA's end-to-end speaker diarization (up to 4 speakers) | Language-agnostic | [mlx-community/diar_sortformer_4spk-v1-fp32](https://huggingface.co/mlx-community/diar_sortformer_4spk-v1-fp32) |
 | **Sortformer v2.1** | NVIDIA's streaming speaker diarization with AOSC compression | Language-agnostic | [mlx-community/diar_streaming_sortformer_4spk-v2.1-fp32](https://huggingface.co/mlx-community/diar_streaming_sortformer_4spk-v2.1-fp32) |
 | **Nemotron 3 Diarization** | NVIDIA's streaming diarization for up to 8 speakers at 10 ms resolution | Language-agnostic | [mlx-community/Nemotron-3-Diarization](https://huggingface.co/mlx-community/Nemotron-3-Diarization) |
@@ -222,12 +229,15 @@ See the model READMEs for API details, streaming examples, and conversion steps.
 | **SAM-Audio** | Text-guided source separation | Extract specific sounds | [mlx-community/sam-audio-large](https://huggingface.co/mlx-community/sam-audio-large) |
 | [**DialogueSidon**](mlx_audio/sts/models/dialogue_sidon/README.md) | Two-speaker separation and restoration | Separate dialogue into speaker tracks | [mlx-community/DialogueSidon](https://huggingface.co/mlx-community/DialogueSidon) (FP32), [mlx-community/DialogueSidon-bf16](https://huggingface.co/mlx-community/DialogueSidon-bf16) (BF16) |
 | [**FastDialogueSidon**](mlx_audio/sts/models/fast_dialogue_sidon/README.md) | One-step two-speaker separation and restoration | Separate dialogue into speaker tracks | [higurashi-ai/FastDialogueSidon](https://huggingface.co/higurashi-ai/FastDialogueSidon) |
+| [**MT-Sidon**](mlx_audio/sts/models/mt_sidon/README.md) | Speaker-guided dialogue separation and restoration | One 24 kHz track per detected speaker | [sarulab-speech/MT-Sidon](https://huggingface.co/sarulab-speech/MT-Sidon) |
 | **Liquid2.5-Audio*** | Speech-to-Speech, Text-to-Speech and Speech-to-Text | Speech interactions | [mlx-community/LFM2.5-Audio-1.5B-8bit](https://huggingface.co/mlx-community/LFM2.5-Audio-1.5B-8bit) |
 | **LFM3-Audio** | Speech-to-Speech, Text-to-Speech and Speech-to-Text | Multilingual speech and audio questions | [LiquidAI/LFM3-Audio-2B-MLX-8bit](https://huggingface.co/LiquidAI/LFM3-Audio-2B-MLX-8bit) |
+| [**Fish Realtime1-Mini**](mlx_audio/stt/models/fish_omni/README.md#live-conversation-with-s2-pro) | Voice conversation with ATD, Thinker and S2 Pro | Streaming replies, interruptions and multi-turn memory | [Fish Audio](https://huggingface.co/collections/fishaudio/fish-audio-realtime1-mini) |
 | [**Haru-4B**](mlx_audio/sts/models/haru/README.md) | Full-duplex Speech-to-Speech | Streaming dialogue with character and voice conditioning | [higurashi-ai/Haru-4B](https://huggingface.co/higurashi-ai/Haru-4B) |
+| [**LLaDA3.0-Live**](mlx_audio/sts/models/llada3_live/README.md) | Full-duplex speech dialogue and streaming TTS | English and Chinese conversations with interruptions and delegation events | [inclusionAI/LLaDA3.0-Live](https://huggingface.co/inclusionAI/LLaDA3.0-Live) |
 | **Ming-3.0 Audio Tiny** | Audio understanding, transcription, reasoning and spoken dialogue | English/Chinese audio and text conversations | [BF16](https://huggingface.co/mlx-community/Ming-3.0-audio-tiny-bf16), [8-bit](https://huggingface.co/mlx-community/Ming-3.0-audio-tiny-8bit), [4-bit](https://huggingface.co/mlx-community/Ming-3.0-audio-tiny-4bit), [guide](mlx_audio/sts/models/ming_v3_audio/README.md) |
 | **MiMo-Audio** | English/Chinese TTS, ASR, audio understanding and dialogue; Base few-shot speech tasks | Speech interactions and audio completion | [Instruct](https://huggingface.co/XiaomiMiMo/MiMo-Audio-7B-Instruct), [Base](https://huggingface.co/XiaomiMiMo/MiMo-Audio-7B-Base), [audio tokenizer](https://huggingface.co/XiaomiMiMo/MiMo-Audio-Tokenizer), [guide](mlx_audio/sts/models/mimo_audio/README.md) |
-| **MossFormer2 SE** | Speech enhancement | Noise removal | [starkdmi/MossFormer2_SE_48K_MLX](https://huggingface.co/starkdmi/MossFormer2_SE_48K_MLX) |
+| **MossFormer2 SE** | Speech enhancement | Noise removal | [starkdmi/MossFormer2-SE](https://huggingface.co/starkdmi/MossFormer2-SE) |
 | **DeepFilterNet (1/2/3)** | Speech enhancement | Noise suppression | [mlx-community/DeepFilterNet-mlx](https://huggingface.co/mlx-community/DeepFilterNet-mlx) |
 | [**Inworld Voice Isolator**](mlx_audio/sts/models/voice_isolator/README.md) | Voice isolation, offline and streaming | Separating a voice from noise and music at 48 kHz | [inworld/voice-isolator](https://huggingface.co/inworld/voice-isolator) |
 | **NemotronLabs RE-USE** | Speech enhancement | Restoration and bandwidth extension, 8–48 kHz | [nvidia/NVIDIA-NemotronLabs-RE-USE](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE) |
@@ -237,6 +247,7 @@ See the model READMEs for API details, streaming examples, and conversion steps.
 
 | Model | Description | Languages | Repo |
 |-------|-------------|-----------|------|
+| **ACE Music V1 Flash** | Looped Qwen3.5 planner, optional ABC scores, and streaming 48 kHz stereo music with lyrics | Multilingual lyrics | [checkpoint](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash), [guide](mlx_audio/music/models/ace_music/README.md) |
 | **MiniMax Music 3** | Hierarchical AR + flow-matching song generation with lyrics and 44.1 kHz stereo output | Multilingual lyrics | [BF16](https://huggingface.co/mlx-community/MiniMax-Music3-bf16), [8-bit](https://huggingface.co/mlx-community/MiniMax-Music3-8bit), [6-bit](https://huggingface.co/mlx-community/MiniMax-Music3-6bit), [4-bit](https://huggingface.co/mlx-community/MiniMax-Music3-4bit), [MXFP8](https://huggingface.co/mlx-community/MiniMax-Music3-mxfp8), [MXFP4](https://huggingface.co/mlx-community/MiniMax-Music3-mxfp4), [NVFP4](https://huggingface.co/mlx-community/MiniMax-Music3-nvfp4), [guide](mlx_audio/music/models/minimax_music3/README.md) |
 | **Stable Audio 3** | Text to sound effects or music, 44.1 kHz stereo, up to 380 seconds | EN | [small-sfx](https://huggingface.co/mlx-community/stable-audio-3-small-sfx), [small-music](https://huggingface.co/mlx-community/stable-audio-3-small-music), [medium](https://huggingface.co/mlx-community/stable-audio-3-medium) |
 
@@ -443,7 +454,7 @@ print(result.text)
 
 # Access parsed segments
 for seg in result.segments:
-    print(f"[{seg['start_time']:.1f}-{seg['end_time']:.1f}] Speaker {seg['speaker_id']}: {seg['text']}")
+    print(f"[{seg['start']:.1f}-{seg['end']:.1f}] Speaker {seg['speaker_id']}: {seg['text']}")
 ```
 
 **Streaming transcription:**
@@ -520,7 +531,7 @@ model = load("mlx-community/parakeet-tdt-0.6b-v3")
 result = model.generate("audio.wav")
 print(f"Text: {result.text}")
 
-# Access word-level timestamps
+# Access sentence-level timestamps
 for sentence in result.sentences:
     print(f"[{sentence.start:.2f}s - {sentence.end:.2f}s] {sentence.text}")
 ```
@@ -646,21 +657,26 @@ result = model.generate("audio.wav", transcription_delay_ms=240)
 
 ### MedASR (Medical Transcription)
 
-Specialized model for medical terms and dictation.
+MedASR is a specialized model for medical terms and dictation.
+Sign in to Hugging Face with access to [google/medasr](https://huggingface.co/google/medasr)
+or pass a local checkpoint directory to `load()`.
 
 ```python
-from mlx_audio.stt.utils import load, transcribe
+from mlx_audio.stt import load
 
-model = load("mlx-community/medasr")
-result = transcribe("medical_dictation.wav", model=model)
-print(result["text"])
+model = load("google/medasr")
+result = model.generate("medical_dictation.wav")
+print(result.text)
 ```
 
-**Live Transcription Example:**
+`generate()` also accepts a mono 16 kHz NumPy or MLX waveform. To run the
+example from the repository, use the following command.
+
 ```bash
-# Continuous live transcription with VAD
-python examples/medasr_live.py
+python examples/medasr_transcribe.py medical_dictation.wav
 ```
+
+For a local checkpoint, add `--model_path /path/to/medasr`.
 
 ### SAM-Audio (Source Separation)
 
@@ -697,7 +713,7 @@ Remove noise from speech recordings:
 ```python
 from mlx_audio.sts import MossFormer2SEModel, save_audio
 
-model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2_SE_48K_MLX")
+model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2-SE")
 enhanced = model.enhance("noisy_speech.wav")
 save_audio(enhanced, "clean.wav", 48000)
 ```
@@ -783,11 +799,15 @@ Looking for Swift/iOS support? Check out [mlx-audio-swift](https://github.com/Bl
 - Python 3.11+
 - Apple Silicon Mac (M1/M2/M3/M4)
 - MLX framework
-- **ffmpeg** (required for MP3/FLAC/OGG/Opus/Vorbis audio encoding)
+- **ffmpeg** (required for MP3/FLAC/Ogg/Opus audio encoding)
 
 ### Installing ffmpeg
 
-ffmpeg is required for saving audio in MP3, FLAC, OGG, Opus, or Vorbis format. Install it using:
+ffmpeg is required for saving audio in MP3, FLAC, Ogg, or Opus format.
+
+In `audio_io.write()`, `format="vorbis"` is an alias for `format="ogg"`. Both write FLAC in Ogg. Neither encodes Vorbis.
+
+Install ffmpeg using:
 
 ```bash
 # macOS (using Homebrew)

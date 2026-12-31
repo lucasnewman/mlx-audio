@@ -124,6 +124,7 @@ class _VoiceCache:
 class Model(nn.Module):
     # The CLI passes reference files unread, so _samples resamples them.
     preserve_ref_audio_path = True
+    ref_audio_resampling_method = "sinc_interp_hann"
     # The CLI must still transcribe references when no transcript is supplied.
     requires_ref_text = True
 
@@ -240,7 +241,7 @@ class Model(nn.Module):
             audio = load_audio(
                 str(audio),
                 sample_rate=self.sample_rate,
-                resampling_method="sinc_interp_hann",
+                resampling_method=self.ref_audio_resampling_method,
             )
         return np.asarray(audio, dtype=np.float32).reshape(-1)
 

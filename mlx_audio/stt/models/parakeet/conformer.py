@@ -242,6 +242,24 @@ class DwStridingSubsampling(nn.Module):
             True,
         )
 
+    def masked_forward(
+        self, x: mx.array, lengths: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        """Subsample a padded batch so that each clip's valid frames match the
+        clip on its own. Padded frames are zeroed before every convolution,
+        which is what a convolution's own zero padding gives at a clip's end;
+        a pointwise convolution's bias would otherwise reach valid frames."""
+        x = x[..., None]
+        for layer in self.conv:
+            if isinstance(layer, nn.Conv2d):
+                valid = mx.arange(x.shape[1])[None, :] < lengths[:, None]
+                x = mx.where(valid[:, :, None, None], x, 0)
+            x = layer(x)
+            if isinstance(layer, nn.Conv2d) and layer.stride != (1, 1):
+                lengths = (lengths + 1) // 2
+        x = x.transpose(0, 1, 3, 2).reshape(x.shape[0], x.shape[1], -1)
+        return self.out(x), lengths.astype(mx.int32)
+
     def __call__(self, x: mx.array, lengths: mx.array) -> tuple[mx.array, mx.array]:
         if self._mask_padding:
             # Mask after each strided convolution, before later convolutions can
@@ -317,22 +335,38 @@ class Conformer(nn.Module):
         self.layers = [ConformerBlock(args) for _ in range(args.n_layers)]
 
     def __call__(
-        self, x: mx.array, lengths: mx.array | None = None, cache=None
+        self,
+        x: mx.array,
+        lengths: mx.array | None = None,
+        cache=None,
+        mask_padding: bool = False,
     ) -> tuple[mx.array, mx.array]:
+        """`mask_padding=True` masks padded frames in this call even when the
+        config doesn't, so that each clip in a padded batch encodes as it
+        would on its own. Models configured with mask_padding always mask."""
         if lengths is None:
             lengths = mx.full(
                 (x.shape[0],),
                 x.shape[-2] - int(self._mask_padding),
                 dtype=mx.int64,
             )
+        force_mask = mask_padding and not self._mask_padding
+        mask_padding = mask_padding or self._mask_padding
 
         if isinstance(self.pre_encode, DwStridingSubsampling):
-            x, out_lengths = self.pre_encode(x, lengths)
+            if force_mask:
+                x, out_lengths = self.pre_encode.masked_forward(x, lengths)
+            else:
+                x, out_lengths = self.pre_encode(x, lengths)
         elif isinstance(self.pre_encode, nn.Linear):
             x = self.pre_encode(x)
             out_lengths = lengths
         else:
             raise NotImplementedError("Unimplemented pre-encoding layer type!")
+
+        # Fluid Speech crops to the longest valid row, which can be empty.
+        if x.shape[1] == 0:
+            return x, out_lengths
 
         if cache is None:
             cache = [None] * len(self.layers)
@@ -346,7 +380,7 @@ class Conformer(nn.Module):
 
         valid = None
         mask = None
-        if self._mask_padding:
+        if mask_padding:
             valid = mx.arange(x.shape[1])[None, :] < out_lengths[:, None]
             mask = ~valid[:, None, None, :]
 

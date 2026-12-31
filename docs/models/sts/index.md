@@ -11,12 +11,13 @@ MLX Audio provides speech-to-speech models for audio source separation, speech e
 | [**SAM-Audio**](#sam-audio) | Meta | Text-guided source separation | [mlx-community/sam-audio-large](https://huggingface.co/mlx-community/sam-audio-large) |
 | [**DialogueSidon**](dialogue-sidon.md) | SaruLab | Two-speaker dialogue separation and restoration | [mlx-community/DialogueSidon](https://huggingface.co/mlx-community/DialogueSidon) (FP32), [mlx-community/DialogueSidon-bf16](https://huggingface.co/mlx-community/DialogueSidon-bf16) (BF16) |
 | [**FastDialogueSidon**](fast-dialogue-sidon.md) | higurashi-ai | One-step two-speaker dialogue separation and restoration | [higurashi-ai/FastDialogueSidon](https://huggingface.co/higurashi-ai/FastDialogueSidon) |
+| [**MT-Sidon**](mt-sidon.md) | SaruLab | Speaker-guided dialogue separation and restoration | [sarulab-speech/MT-Sidon](https://huggingface.co/sarulab-speech/MT-Sidon) |
 | [**Liquid2.5-Audio**](#liquid25-audio) | LiquidAI | Speech-to-Speech, TTS, ASR | [mlx-community/LFM2.5-Audio-1.5B-4bit](https://huggingface.co/mlx-community/LFM2.5-Audio-1.5B-4bit) |
 | [**LFM3-Audio**](#lfm3-audio) | LiquidAI | Speech-to-Speech, TTS, ASR, audio questions | [LiquidAI/LFM3-Audio-2B-MLX-8bit](https://huggingface.co/LiquidAI/LFM3-Audio-2B-MLX-8bit) |
 | [**Ming-3.0 Audio Tiny**](ming3-tiny.md) | inclusionAI | Audio understanding, ASR, reasoning and spoken dialogue | [BF16](https://huggingface.co/mlx-community/Ming-3.0-audio-tiny-bf16), [8-bit](https://huggingface.co/mlx-community/Ming-3.0-audio-tiny-8bit), [4-bit](https://huggingface.co/mlx-community/Ming-3.0-audio-tiny-4bit) |
 | [**MiMo-Audio**](mimo-audio.md) | Xiaomi | Offline TTS, ASR, voice dialogue, Base few-shot tasks | [Instruct](https://huggingface.co/XiaomiMiMo/MiMo-Audio-7B-Instruct), [Base](https://huggingface.co/XiaomiMiMo/MiMo-Audio-7B-Base) |
 | [**Moshi**](#moshi) | Kyutai Labs | Full-duplex voice conversation | [kyutai/moshiko-mlx-q4](https://huggingface.co/kyutai/moshiko-mlx-q4) |
-| [**MossFormer2 SE**](#mossformer2-se) | Alibaba | Speech enhancement / noise removal | [starkdmi/MossFormer2_SE_48K_MLX](https://huggingface.co/starkdmi/MossFormer2_SE_48K_MLX) |
+| [**MossFormer2 SE**](#mossformer2-se) | Alibaba | Speech enhancement / noise removal | [starkdmi/MossFormer2-SE](https://huggingface.co/starkdmi/MossFormer2-SE) |
 | [**DeepFilterNet**](#deepfilternet) | -- | Speech enhancement / noise suppression | [mlx-community/DeepFilterNet-mlx](https://huggingface.co/mlx-community/DeepFilterNet-mlx) |
 
 ---
@@ -50,7 +51,7 @@ python -m mlx_audio.sts.generate \
 ```
 
 This interface supports Ming Audio, MiMo-Audio, Nemotron VoiceChat,
-DeepFilterNet, MossFormer2 SE, DialogueSidon, and FastDialogueSidon. Options you omit use each
+DeepFilterNet, MossFormer2 SE, DialogueSidon, FastDialogueSidon, and MT-Sidon. Options you omit use each
 model's defaults. Pass additional generation options through `--gen-kwargs`
 (a JSON object) or Python keyword arguments, and loader options through
 `--model-kwargs` or `model_kwargs`.
@@ -444,14 +445,14 @@ stream.close()
 
 | Model | Precision | Repo |
 |-------|-----------|------|
-| **MossFormer2 SE** | fp32 | [starkdmi/MossFormer2_SE_48K_MLX](https://huggingface.co/starkdmi/MossFormer2_SE_48K_MLX) |
-| **MossFormer2 SE 8bit** | int8 | [starkdmi/MossFormer2_SE_48K_MLX-8bit](https://huggingface.co/starkdmi/MossFormer2_SE_48K_MLX-8bit) |
-| **MossFormer2 SE 4bit** | int4 | [starkdmi/MossFormer2_SE_48K_MLX-4bit](https://huggingface.co/starkdmi/MossFormer2_SE_48K_MLX-4bit) |
+| **MossFormer2 SE** | fp32 | [starkdmi/MossFormer2-SE](https://huggingface.co/starkdmi/MossFormer2-SE) |
+| **MossFormer2 SE 8bit** | int8 | [starkdmi/MossFormer2-SE-8bit](https://huggingface.co/starkdmi/MossFormer2-SE-8bit) |
+| **MossFormer2 SE 4bit** | int4 | [starkdmi/MossFormer2-SE-4bit](https://huggingface.co/starkdmi/MossFormer2-SE-4bit) |
 
 ```python
 from mlx_audio.sts import load
 
-model = load("starkdmi/MossFormer2_SE_48K_MLX")
+model = load("starkdmi/MossFormer2-SE")
 ```
 
 ### Usage
@@ -461,7 +462,7 @@ model = load("starkdmi/MossFormer2_SE_48K_MLX")
     ```python
     from mlx_audio.sts.models.mossformer2_se import MossFormer2SEModel, save_audio
 
-    model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2_SE_48K_MLX")
+    model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2-SE")
     enhanced = model.enhance("noisy.wav")
     save_audio(enhanced, "enhanced.wav", 48000)
     ```
@@ -471,7 +472,7 @@ model = load("starkdmi/MossFormer2_SE_48K_MLX")
     ```python
     from mlx_audio.sts.models.mossformer2_se import MossFormer2SEModel, save_audio
 
-    model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2_SE_48K_MLX")
+    model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2-SE")
 
     # Force chunked processing for very long audio or limited RAM
     enhanced = model.enhance("long_audio.wav", chunked=True)
@@ -483,7 +484,7 @@ model = load("starkdmi/MossFormer2_SE_48K_MLX")
     ```python
     from mlx_audio.sts.models.mossformer2_se import MossFormer2SEModel, save_audio
 
-    model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2_SE_48K_MLX")
+    model = MossFormer2SEModel.from_pretrained("starkdmi/MossFormer2-SE")
 
     # Force full processing for best quality (if RAM allows)
     enhanced = model.enhance("audio.wav", chunked=False)

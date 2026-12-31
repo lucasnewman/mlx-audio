@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.utils import tree_flatten
 
 from ..base import STTOutput
 from .config import ModelConfig
@@ -409,6 +410,7 @@ class Model(nn.Module):
         generated = tokens[1:]
         text = self._decode_tokens(generated)
 
+        duration = audio.shape[-1] / self.sample_rate
         end_time = time.time()
         total_time = end_time - start_time
 
@@ -418,7 +420,7 @@ class Model(nn.Module):
 
         return STTOutput(
             text=text.strip(),
-            segments=[{"text": text.strip(), "start": 0.0, "end": 0.0}],
+            segments=[{"text": text.strip(), "start": 0.0, "end": duration}],
             prompt_tokens=1,
             generation_tokens=len(generated),
             total_tokens=1 + len(generated),
@@ -433,27 +435,21 @@ class Model(nn.Module):
         return "".join(chr(t) if t < 128 else f"<{t}>" for t in tokens)
 
     def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
+        expected = {k: v.shape for k, v in tree_flatten(self.parameters())}
         sanitized = {}
-
         for key, value in weights.items():
+            if key.startswith("proj_out.") and self.config.tie_word_embeddings:
+                continue
+
             new_key = key
+            if key.startswith(("model.encoder.", "model.decoder.")):
+                new_key = key.removeprefix("model.")
 
-            if key.startswith("model.encoder."):
-                new_key = key[len("model.") :]
-
-            elif key.startswith("model.decoder."):
-                new_key = key[len("model.") :]
-
-            elif key.startswith("proj_out."):
-                if self.config.tie_word_embeddings:
-                    continue
-                new_key = key
-
-            else:
-                new_key = key
-
-            if "conv" in new_key and "weight" in new_key and value.ndim == 3:
-                value = mx.transpose(value, (0, 2, 1))
+            shape = expected.get(new_key)
+            if value.ndim == 3 and (value.shape != shape or key != new_key):
+                transposed = value.swapaxes(1, 2)
+                if transposed.shape == shape:
+                    value = transposed
 
             sanitized[new_key] = value
 

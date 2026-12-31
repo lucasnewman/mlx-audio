@@ -1,6 +1,7 @@
 import unittest
 
 import mlx.core as mx
+from mlx.utils import tree_flatten
 
 from mlx_audio.stt.models.moonshine.config import ModelConfig
 from mlx_audio.stt.models.moonshine.moonshine import (
@@ -209,6 +210,20 @@ class TestModelSanitize(unittest.TestCase):
         sanitized = self.model.sanitize(weights)
         self.assertEqual(sanitized["encoder.conv1.weight"].shape, (32, 127, 1))
 
+    def test_sanitize_round_trip(self):
+        native = dict(tree_flatten(self.model.parameters()))
+        weights = {
+            f"model.{key}": value.swapaxes(1, 2) if value.ndim == 3 else value
+            for key, value in native.items()
+        }
+        for _ in range(2):
+            model = Model(self.config)
+            sanitized = model.sanitize(weights)
+            model.load_weights(list(sanitized.items()), strict=True)
+            weights = dict(tree_flatten(model.parameters()))
+            for key, value in native.items():
+                self.assertTrue(mx.array_equal(weights[key], value).item(), key)
+
     def test_tied_weights_skip_proj(self):
         config = _small_config()
         config.tie_word_embeddings = True
@@ -232,6 +247,12 @@ class TestModel(unittest.TestCase):
     def test_init(self):
         self.assertIsInstance(self.model.encoder, MoonshineEncoder)
         self.assertIsInstance(self.model.decoder, MoonshineDecoder)
+
+    def test_segment_duration_uses_sample_axis(self):
+        for shape in [(8000,), (1, 8000)]:
+            with self.subTest(shape=shape):
+                result = self.model.generate(mx.zeros(shape), max_tokens=1)
+                self.assertEqual(result.segments[0]["end"], 8000 / 16000)
 
     def test_sample_rate(self):
         self.assertEqual(self.model.sample_rate, 16000)

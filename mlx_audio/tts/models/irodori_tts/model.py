@@ -94,8 +94,6 @@ def _safe_attention_mask(
         return x, mask
     if x.shape[1] <= 0:
         raise ValueError("Cannot attention-pool an empty sequence.")
-    x = mx.copy(x)
-    mask = mx.copy(mask)
     x = mx.where(has_any[:, None, None], x, mx.zeros_like(x))
     # Set first position valid for batches with no valid positions
     fallback = ~has_any
@@ -276,7 +274,11 @@ class JointAttention(nn.Module):
 
     def _apply_rotary_half(self, y: mx.array, freqs_cis: RotaryCache) -> mx.array:
         """Apply RoPE to the first half of head dimensions only."""
-        half = y.shape[-2] // 2
+        # Upstream splits with torch.chunk(2), which rounds the first part up,
+        # so an odd head count rotates the extra head instead of leaving it
+        # plain. Every released checkpoint has an even head count, where this
+        # is the same split as before.
+        half = (y.shape[-2] + 1) // 2
         y1 = apply_rotary_emb(y[..., :half, :], freqs_cis)
         return mx.concatenate([y1, y[..., half:, :]], axis=-2)
 
@@ -734,7 +736,7 @@ class AttentionPooling(nn.Module):
         q = self.wq(self.q_norm(q)).reshape(bsz, 1, self.heads, self.head_dim)
         k = self.wk(self.k_norm(x)).reshape(bsz, seq_len, self.heads, self.head_dim)
         v = self.wv(x).reshape(bsz, seq_len, self.heads, self.head_dim)
-        attn_mask = _bool_to_additive_mask(mask)
+        attn_mask = _bool_to_additive_mask(mask[:, None, :])
         y = mx.fast.scaled_dot_product_attention(
             q=mx.transpose(q, (0, 2, 1, 3)),
             k=mx.transpose(k, (0, 2, 1, 3)),
@@ -792,7 +794,7 @@ class CrossAttentionPooling(nn.Module):
             bsz, seq_len, self.heads, self.head_dim
         )
         v = self.wv(context).reshape(bsz, seq_len, self.heads, self.head_dim)
-        attn_mask = _bool_to_additive_mask(context_mask)
+        attn_mask = _bool_to_additive_mask(context_mask[:, None, :])
         y = mx.fast.scaled_dot_product_attention(
             q=mx.transpose(q, (0, 2, 1, 3)),
             k=mx.transpose(k, (0, 2, 1, 3)),

@@ -119,6 +119,8 @@ def test_subtitles_preserve_timed_text(writer, extension, separator, tmp_path):
         segments=[
             {"text": "", "speaker_id": 1},
             {"text": "hello", "start": 0.25, "end": 1.5},
+            {"text": " ", "start": 1.5, "end": 1.5},
+            {"text": "", "start": 1.5, "end": 1.5, "is_final": True},
         ],
     )
     path = tmp_path / "transcript"
@@ -127,6 +129,93 @@ def test_subtitles_preserve_timed_text(writer, extension, separator, tmp_path):
     assert path.with_suffix(f".{extension}").read_text() == (
         header + f"1\n00:00:00{separator}250 --> 00:00:01{separator}500\nhello\n\n"
     )
+
+
+def test_vtt_preserves_literal_transcript_text(tmp_path):
+    text = "Type <Enter> &amp; follow A --> B"
+    output = STTOutput(text=text, segments=[{"text": text, "start": 0.0, "end": 1.0}])
+    path = tmp_path / "transcript"
+    save_as_vtt(output, str(path))
+
+    assert path.with_suffix(".vtt").read_text() == (
+        "WEBVTT\n\n1\n00:00:00.000 --> 00:00:01.000\n"
+        "Type &lt;Enter&gt; &amp;amp; follow A --&gt; B\n\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "writer,extension,expected",
+    [(save_as_srt, "srt", ""), (save_as_vtt, "vtt", "WEBVTT\n\n")],
+)
+def test_silent_stream_produces_no_subtitle_cues(tmp_path, writer, extension, expected):
+    output = STTOutput(
+        text="",
+        segments=[{"text": "", "start": 0.0, "end": 0.0, "is_final": True}],
+    )
+    path = tmp_path / "silent"
+    writer(output, str(path))
+    assert path.with_suffix(f".{extension}").read_text() == expected
+
+
+@pytest.mark.parametrize(
+    "writer,extension,separator", [(save_as_srt, "srt", ","), (save_as_vtt, "vtt", ".")]
+)
+@pytest.mark.parametrize(
+    "extra_words",
+    [
+        [],
+        [{"word": "four", "start": 1.4, "end": 1.4}],
+        [{"word": "four", "start": 1.4, "end": 1.4001}],
+        [{"word": "four", "start": 1.4, "end": None}],
+    ],
+    ids=["partial", "zero-duration", "rounds-to-zero", "missing-end"],
+)
+def test_subtitles_use_one_timing_level_per_segment(
+    writer, extension, separator, extra_words, tmp_path
+):
+    output = STTOutput(
+        text="one two three four",
+        segments=[
+            {
+                "text": "one two",
+                "start": 0.0,
+                "end": 1.0,
+                "words": [
+                    {"word": "one", "start": 0.0, "end": 0.4},
+                    {"word": "two", "start": 0.5, "end": 1.0},
+                ],
+            },
+            {
+                "text": "three four",
+                "start": 1.0,
+                "end": 2.0,
+                "words": [{"word": "three", "start": 1.0, "end": 1.4}, *extra_words],
+            },
+        ],
+    )
+    path = tmp_path / "transcript"
+    writer(output, str(path))
+    header = "WEBVTT\n\n" if extension == "vtt" else ""
+    assert path.with_suffix(f".{extension}").read_text() == (
+        header
+        + f"1\n00:00:00{separator}000 --> 00:00:00{separator}400\none\n\n"
+        + f"2\n00:00:00{separator}500 --> 00:00:01{separator}000\ntwo\n\n"
+        + f"3\n00:00:01{separator}000 --> 00:00:02{separator}000\nthree four\n\n"
+    )
+
+
+def test_json_preserves_alignment_diagnostics(tmp_path):
+    output = STTOutput(
+        text="hello",
+        segments=[{"text": "hello", "start": 0.0, "end": 0.01, "words": []}],
+        unaligned_words=[{"text": "hello", "index": 0}],
+        alignment_error="Too few frames",
+    )
+    path = tmp_path / "transcript"
+    save_as_json(output, str(path))
+    saved = json.loads(path.with_suffix(".json").read_text())
+    assert saved["unaligned_words"] == output.unaligned_words
+    assert saved["alignment_error"] == output.alignment_error
 
 
 def test_json_preserves_missing_null_and_numeric_timestamps(tmp_path):

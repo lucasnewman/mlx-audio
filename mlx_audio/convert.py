@@ -2,13 +2,16 @@
 
 
 import argparse
+import ast
 import glob
 import importlib
 import json
 import logging
 import shutil
+from collections.abc import KeysView
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from textwrap import dedent
 from typing import Callable, Optional
@@ -138,7 +141,7 @@ DOMAIN_CONFIGS = {
 
 # Caches for dynamic discovery
 _model_types_cache: dict[str, set[str]] = {}
-_detection_hints_cache: dict[str, dict] = {}
+_detection_hints_cache: dict[tuple[str, bool], dict] = {}
 
 
 def _discover_model_types(domain: str) -> set[str]:
@@ -171,7 +174,33 @@ def _get_config_keys(config_class) -> set[str]:
     )
 
 
-def _discover_detection_hints(domain: str) -> dict:
+def _declared_hints(domain: str, model_type: str) -> Optional[dict]:
+    """Read literal hints without importing a model. None requests runtime discovery."""
+    source = Path(__file__).parent / domain / "models" / model_type / "__init__.py"
+    try:
+        text = source.read_text(encoding="utf-8")
+        if "DETECTION_HINTS" not in text:
+            return {}
+        tree = ast.parse(text)
+        refs = [
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Name) and n.id == "DETECTION_HINTS"
+        ]
+        if len(refs) != 1:
+            return None
+        for node in tree.body:
+            if (isinstance(node, ast.Assign) and node.targets == refs) or (
+                isinstance(node, ast.AnnAssign) and node.target is refs[0]
+            ):
+                value = ast.literal_eval(node.value)
+                return value if isinstance(value, dict) else None
+    except (OSError, SyntaxError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _discover_detection_hints(domain: str, *, infer_config_keys: bool = True) -> dict:
     """
     Discover detection hints for all models in a domain.
 
@@ -188,49 +217,42 @@ def _discover_detection_hints(domain: str) -> dict:
     }
 
     for model_type in sorted(get_model_types(Domain(domain))):
-        module_path = f"mlx_audio.{domain}.models.{model_type}"
-        try:
-            module = importlib.import_module(module_path)
-
-            # Infer defaults from the model module.
-            if hasattr(module, "ModelConfig"):
-                hints["config_keys"][model_type] = _get_config_keys(module.ModelConfig)
-            hints["path_patterns"][model_type] = {
-                model_type,
-                model_type.replace("_", ""),
-                model_type.replace("_", "-"),
-            }
-
-            # Check for explicit detection hints
-            if hasattr(module, "DETECTION_HINTS"):
-                model_hints = module.DETECTION_HINTS
-                if "model_type_aliases" in model_hints:
-                    hints["model_type_aliases"][model_type] = set(
-                        model_hints["model_type_aliases"]
+        hints["path_patterns"][model_type] = {
+            model_type,
+            model_type.replace("_", ""),
+            model_type.replace("_", "-"),
+        }
+        model_hints = None if infer_config_keys else _declared_hints(domain, model_type)
+        if model_hints is None:
+            try:
+                module = importlib.import_module(
+                    f"mlx_audio.{domain}.models.{model_type}"
+                )
+                if infer_config_keys and hasattr(module, "ModelConfig"):
+                    hints["config_keys"][model_type] = _get_config_keys(
+                        module.ModelConfig
                     )
-                if "config_keys" in model_hints:
-                    hints["config_keys"][model_type] = set(model_hints["config_keys"])
-                if "architectures" in model_hints:
-                    hints["architectures"][model_type] = set(
-                        model_hints["architectures"]
-                    )
-                if "path_patterns" in model_hints:
-                    hints["path_patterns"][model_type] = set(
-                        model_hints["path_patterns"]
-                    )
-
-        except ImportError:
+                model_hints = getattr(module, "DETECTION_HINTS", {})
+            except ImportError:
+                if infer_config_keys:
+                    model_hints = _declared_hints(domain, model_type)
+        if not isinstance(model_hints, dict):
             continue
+        for key in hints:
+            if key in model_hints:
+                hints[key][model_type] = set(model_hints[key])
 
     return hints
 
 
-def get_detection_hints(domain: Domain) -> dict:
-    """Get detection hints for a domain (cached)."""
-    domain_str = domain.value
-    if domain_str not in _detection_hints_cache:
-        _detection_hints_cache[domain_str] = _discover_detection_hints(domain_str)
-    return _detection_hints_cache[domain_str]
+def get_detection_hints(domain: Domain, *, infer_config_keys: bool = True) -> dict:
+    """Path and alias matching only need declared hints. Scoring also needs inferred keys."""
+    key = (domain.value, infer_config_keys)
+    if key not in _detection_hints_cache:
+        _detection_hints_cache[key] = _discover_detection_hints(
+            domain.value, infer_config_keys=infer_config_keys
+        )
+    return _detection_hints_cache[key]
 
 
 def get_model_path(path_or_hf_repo: str, revision: Optional[str] = None) -> Path:
@@ -253,6 +275,7 @@ def get_model_path(path_or_hf_repo: str, revision: Optional[str] = None) -> Path
                     "*.model",
                     "*.tiktoken",
                     "*.txt",
+                    "*.tsv",
                     "*.jinja",
                     "*.jsonl",
                     "*.yaml",
@@ -283,7 +306,9 @@ def _resolve_model_type(model_type: str, domain: Domain) -> Optional[str]:
     if model_type in get_model_types(domain):
         return model_type
 
-    aliases = get_detection_hints(domain).get("model_type_aliases", {})
+    aliases = get_detection_hints(domain, infer_config_keys=False).get(
+        "model_type_aliases", {}
+    )
     for candidate, candidate_aliases in sorted(aliases.items()):
         if model_type in candidate_aliases:
             return candidate
@@ -300,13 +325,14 @@ def _match_by_model_type(model_type: str) -> Optional[Domain]:
     return None
 
 
-def _get_model_identifier(config: dict) -> str:
-    """Get model identifier from config, checking model_type and name fields."""
-    return (
-        config.get("model_type", "").lower()
-        or config.get("name", "").lower()
-        or config.get("_class_name", "").lower()
+def _model_identifiers(config: dict) -> tuple[str, ...]:
+    """Use the same identifiers for domain detection and model selection."""
+    fields = (
+        model_type_from_config(config),
+        config.get("name"),
+        config.get("_class_name"),
     )
+    return tuple(value.lower() if isinstance(value, str) else "" for value in fields)
 
 
 def _match_by_config_keys(config: dict) -> Optional[tuple[Domain, str]]:
@@ -338,7 +364,7 @@ def _match_by_path(model_path: Path) -> Optional[tuple[Domain, str]]:
     best_pattern_length = -1
 
     for domain in Domain:
-        hints = get_detection_hints(domain)
+        hints = get_detection_hints(domain, infer_config_keys=False)
         for model_type, patterns in sorted(hints.get("path_patterns", {}).items()):
             for pattern in patterns:
                 if pattern in path_str and len(pattern) > best_pattern_length:
@@ -352,24 +378,25 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
     """
     Detect the model domain from its configuration and repository path.
 
-    Uses multiple heuristics in order of reliability:
-    1. model_type or name field in config
-    2. Config key matching
-    3. Path pattern matching
+    Check family overrides, path hints, registered identifiers, then inferred keys.
     """
-    if model_type_from_config(config) == "mimo_audio":
+    identifiers = _model_identifiers(config)
+    model_type = identifiers[0]
+    if model_type in {"pocket_tts", "gradium_phonon_tts"}:
+        return Domain.TTS
+    if model_type in {"mimo_audio", "mt_sidon", "llada3_live", "llada3_live_talker"}:
         return Domain.STS
-    model_identifier = _get_model_identifier(config)
 
     # 1. Path pattern matching
     match = _match_by_path(model_path)
     if match:
         return match[0]
 
-    # 2. Direct model_type/name match
-    domain = _match_by_model_type(model_identifier)
-    if domain:
-        return domain
+    # 2. Resolve known models before importing backends to inspect config keys.
+    for identifier in identifiers:
+        domain = _match_by_model_type(identifier)
+        if domain:
+            return domain
 
     # 3. Config key matching
     match = _match_by_config_keys(config)
@@ -382,13 +409,11 @@ def detect_model_domain(config: dict, model_path: Path) -> Domain:
 
 def get_model_type(config: dict, model_path: Path, domain: Domain) -> str:
     """Determine the specific model type within a domain."""
-    # Check both model_type and name fields
-    model_type = (model_type_from_config(config) or "").lower()
-    model_name = config.get("name", "").lower()
-    class_name = config.get("_class_name", "").lower()
+    identifiers = _model_identifiers(config)
+    if domain == Domain.TTS and identifiers[0] == "gradium_phonon_tts":
+        return "pocket_tts"
 
-    # Direct match via config (model_type takes precedence)
-    for candidate in [model_type, model_name, class_name]:
+    for candidate in identifiers:
         resolved_model_type = _resolve_model_type(candidate, domain)
         if resolved_model_type:
             return resolved_model_type
@@ -505,15 +530,17 @@ def upload_to_hub(
 
 
 def build_quant_predicate(
-    model, quant_predicate_name: Optional[str] = None
+    model, quant_predicate_name: Optional[str] = None, *, group_size: Optional[int] = 64
 ) -> Callable[[str, any], bool]:
-    """Build the quantization predicate function."""
+    """Build a layer filter. Pass None when quantize_model checks mode defaults."""
+    if quant_predicate_name and group_size is None:
+        group_size = 64  # Mixed recipes select affine quantization.
     model_quant_predicate = getattr(model, "model_quant_predicate", lambda p, m: True)
 
     def base_requirements(path: str, module) -> bool:
         return (
             hasattr(module, "weight")
-            and module.weight.shape[-1] % 64 == 0
+            and (group_size is None or module.weight.shape[-1] % group_size == 0)
             and hasattr(module, "to_quantized")
             and model_quant_predicate(path, module)
         )
@@ -523,14 +550,39 @@ def build_quant_predicate(
 
     from mlx_audio.lm.convert import mixed_quant_predicate_builder
 
-    mixed_predicate = mixed_quant_predicate_builder(quant_predicate_name, model)
+    mixed_predicate = mixed_quant_predicate_builder(
+        quant_predicate_name, model, group_size=group_size
+    )
     return lambda p, m: base_requirements(p, m) and mixed_predicate(p, m)
 
 
-def copy_model_files(source: Path, dest: Path):
-    """Copy supporting files from source to destination."""
+def _custom_checkpoint_files(source: Path, model_keys: KeysView[str]) -> set[str]:
+    """Find root checkpoints outside the standard model*.safetensors naming."""
+    names = {p.name for p in source.glob("*.safetensors") if "tokenizer" not in p.name}
+    consolidated = {name for name in names if name.startswith("consolidated")}
+    if consolidated:
+        return consolidated
+
+    candidates = {name for name in names if not name.startswith("model")}
+    if not candidates or len(names) == 1:
+        return candidates
+
+    # A checkpoint can sit alongside voice packs or other supporting tensors.
+    # Read only the headers to find files that would overwrite model parameters.
+    from safetensors import safe_open
+
+    checkpoints = set()
+    for name in candidates:
+        with safe_open(source / name, framework="numpy") as tensors:
+            if not model_keys.isdisjoint(tensors.keys()):
+                checkpoints.add(name)
+    return checkpoints
+
+
+def copy_model_files(source: Path, dest: Path, skip: Optional[set[str]] = None):
+    """Copy supporting files from source to destination, except root files in skip."""
     index_path = source / "model.safetensors.index.json"
-    weight_shards = set()
+    weight_shards = set(skip or ())
     if index_path.is_file():
         weight_shards.update(json.loads(index_path.read_text())["weight_map"].values())
     patterns = [
@@ -659,8 +711,11 @@ def convert(
     if prepare_config is not None:
         config = prepare_config(config, model_path)
 
+    config_for_model = config
+    if domain == Domain.TTS and model_type == "pocket_tts":
+        config_for_model = {**config, "model_path": str(model_path)}
     model_config = (
-        model_class.ModelConfig.from_dict(config)
+        model_class.ModelConfig.from_dict(config_for_model)
         if hasattr(model_class, "ModelConfig")
         else config
     )
@@ -687,6 +742,20 @@ def convert(
     model.load_weights(list(weights.items()))
     weights = dict(tree_flatten(model.parameters()))
 
+    mlx_path = Path(mlx_path)
+    supporting_file_copier = getattr(model_class, "copy_supporting_files", None)
+    if supporting_file_copier is None:
+        skip = _custom_checkpoint_files(model_path, weights.keys())
+        # Earlier conversions copied the source checkpoint alongside the output.
+        # The loader merges both, so reject a conflict before changing any files.
+        for name in skip:
+            if (mlx_path / name).exists():
+                raise FileExistsError(
+                    f"{mlx_path / name} would conflict with the converted weights. "
+                    "Choose a clean output directory with --mlx-path."
+                )
+        supporting_file_copier = partial(copy_model_files, skip=skip)
+
     # Convert dtype
     target_dtype = dtype or config.get("torch_dtype")
     if target_dtype and target_dtype in MODEL_CONVERSION_DTYPES:
@@ -709,7 +778,9 @@ def convert(
 
     # Handle quantization/dequantization
     if quantize:
-        final_predicate = build_quant_predicate(model, quant_predicate)
+        final_predicate = build_quant_predicate(
+            model, quant_predicate, group_size=q_group_size or None
+        )
         model.load_weights(list(weights.items()))
         weights, config = quantize_model(
             model,
@@ -728,11 +799,7 @@ def convert(
         config.pop("quantization_config", None)
 
     # Create output directory and copy files
-    mlx_path = Path(mlx_path)
     mlx_path.mkdir(parents=True, exist_ok=True)
-    supporting_file_copier = getattr(
-        model_class, "copy_supporting_files", copy_model_files
-    )
     supporting_file_copier(model_path, mlx_path)
 
     # Save model weights and config

@@ -1,5 +1,6 @@
 import json
 import logging
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -113,7 +114,20 @@ def test_complete_checkpoint_loads_quietly(load, caplog):
     assert unloaded_warnings(caplog) == []
 
 
-def test_parameters_filled_by_post_load_hook_count_as_loaded(load, caplog):
+@pytest.mark.parametrize("lazy", [False, True])
+def test_post_load_hook_receives_lazy_when_declared(load, lazy):
+    class HookedModel(TinyModel):
+        @classmethod
+        def post_load_hook(cls, model, path, *, lazy):
+            model.was_lazy = lazy
+            return model
+
+    model = load(full_checkpoint(), model_class=HookedModel, lazy=lazy)
+    assert model.was_lazy is lazy
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_parameters_filled_by_post_load_hook_count_as_loaded(load, caplog, lazy):
     class HookedModel(TinyModel):
         @staticmethod
         def post_load_hook(model, path):
@@ -124,7 +138,7 @@ def test_parameters_filled_by_post_load_hook_count_as_loaded(load, caplog):
     del weights["decoder.weight"], weights["decoder.bias"]
 
     with caplog.at_level(logging.WARNING, logger="mlx_audio.utils"):
-        load(weights, model_class=HookedModel)
+        load(weights, model_class=HookedModel, lazy=lazy)
 
     assert unloaded_warnings(caplog) == []
 
@@ -135,3 +149,65 @@ def test_strict_loading_still_raises(load):
 
     with pytest.raises(ValueError, match="Missing 1 parameters"):
         load(weights, strict=True)
+
+
+@pytest.mark.parametrize("checkpoint_options", [{}, {"hidden_size": 2}])
+def test_config_kwargs_apply_before_construction(
+    tmp_path, monkeypatch, checkpoint_options
+):
+    @dataclass
+    class ModelConfig:
+        model_type: str = "tiny"
+        model_path: str = ""
+        hidden_size: int = 4
+
+        @classmethod
+        def from_dict(cls, config):
+            return cls(**config)
+
+    class ConfiguredModel(nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.encoder = nn.Linear(config.hidden_size, 4)
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "tiny", **checkpoint_options})
+    )
+    package = SimpleNamespace(Model=ConfiguredModel, ModelConfig=ModelConfig)
+    monkeypatch.setattr(utils, "get_model_class", lambda **kwargs: (package, "tiny"))
+    monkeypatch.setattr(utils, "load_weights", lambda path: {})
+
+    model = utils.base_load_model(
+        tmp_path,
+        category="stt",
+        model_remapping={},
+        hidden_size=8,
+        revision="pinned",
+        force_download=True,
+        unrelated_option=True,
+    )
+
+    assert model.encoder.weight.shape == (4, 8)
+
+
+@pytest.mark.parametrize("extension", ["safetensors", "npz"])
+def test_checkpoint_directory_is_literal(tmp_path, extension):
+    selected = tmp_path / "model[4]"
+    sibling = tmp_path / "model4"
+    selected.mkdir()
+    sibling.mkdir()
+
+    def save(directory, value):
+        path = str(directory / f"weights.{extension}")
+        if extension == "npz":
+            mx.savez(path, weight=mx.array([value]))
+        else:
+            mx.save_safetensors(path, {"weight": mx.array([value])})
+
+    save(selected, 11)
+    save(sibling, 22)
+    assert utils.load_weights(selected)["weight"].item() == 11
+    assert utils.load_weights(sibling)["weight"].item() == 22
+    (selected / f"weights.{extension}").unlink()
+    with pytest.raises(FileNotFoundError):
+        utils.load_weights(selected)

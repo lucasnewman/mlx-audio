@@ -132,6 +132,22 @@ class TestSmartTurnV3(unittest.TestCase):
         out = model._prepare_audio_array(audio_8k, sample_rate=8000)
         self.assertEqual(out.shape[0], max_samples)
 
+    def test_downsampling_filters_out_of_band_audio(self):
+        model = _make_model()
+        t = np.arange(48000) / 48000
+        audio = np.sin(2 * np.pi * 1000 * t) + np.sin(2 * np.pi * 12000 * t)
+        prepared = model._prepare_audio_array(audio, sample_rate=48000)
+
+        # The 12 kHz tone folds onto 4 kHz if we just take every third sample.
+        spectrum = np.abs(np.fft.rfft(prepared[-16000:]))
+        self.assertEqual(spectrum.argmax(), 1000)
+        self.assertLess(spectrum[4000], 0.001 * spectrum[1000])
+
+    def test_empty_audio_at_other_rate_is_silence(self):
+        model = _make_model()
+        empty = model._prepare_audio_array(np.empty(0), sample_rate=48000)
+        np.testing.assert_array_equal(empty, np.zeros(8 * 16000))
+
     def test_predict_endpoint_returns_dataclass(self):
         model = _make_model()
         audio = np.zeros((16000,), dtype=np.float32)

@@ -140,7 +140,7 @@ class SimpleMLPAdaLN(nn.Module):
         out_channels: int,
         cond_channels: int,
         num_res_blocks: int,
-        num_time_conds: int = 1,
+        num_time_conds: int = 2,
         time_rms_norm: str = "rms_var",
     ):
         super().__init__()
@@ -150,8 +150,8 @@ class SimpleMLPAdaLN(nn.Module):
         self.num_res_blocks = num_res_blocks
         self.num_time_conds = num_time_conds
 
-        if num_time_conds == 1:
-            raise ValueError("num_time_conds must be != 1 for AdaLN conditioning.")
+        if num_time_conds not in (0, 2):
+            raise ValueError("Expected zero or two time conditions.")
 
         self.time_embed = [
             TimestepEmbedder(model_channels, time_rms_norm=time_rms_norm)
@@ -168,30 +168,25 @@ class SimpleMLPAdaLN(nn.Module):
     ) -> "SimpleMLPAdaLN":
         flow_dim = cfg.flow.dim
         flow_depth = cfg.flow.depth
-        num_time_conds = 2
+        if cfg.flow_type not in ("lsd", "drifting"):
+            raise ValueError(f"Unsupported flow type: {cfg.flow_type}")
         return cls(
             latent_dim,
             flow_dim,
             latent_dim,
             cond_dim,
             flow_depth,
-            num_time_conds=num_time_conds,
+            num_time_conds=2 if cfg.flow_type == "lsd" else 0,
             time_rms_norm=cfg.time_rms_norm,
         )
 
-    def __call__(self, c: mx.array, s: mx.array, t: mx.array, x: mx.array) -> mx.array:
-        ts = [s, t]
-        if len(ts) != self.num_time_conds:
-            raise ValueError(
-                f"Expected {self.num_time_conds} time conditions, got {len(ts)}"
-            )
+    def __call__(
+        self, c: mx.array, s: mx.array | None, t: mx.array | None, x: mx.array
+    ) -> mx.array:
         x = self.input_proj(x)
-        t_combined = mx.zeros((x.shape[0], self.model_channels), dtype=x.dtype)
-        for idx, time_embed in enumerate(self.time_embed):
-            t_combined = t_combined + time_embed(ts[idx])
-        t_combined = t_combined / self.num_time_conds
-        c = self.cond_embed(c)
-        y = t_combined + c
+        y = self.cond_embed(c)
+        if self.num_time_conds:
+            y = y + (self.time_embed[0](s) + self.time_embed[1](t)) / 2
         for block in self.res_blocks:
             x = block(x, y)
         return self.final_layer(x, y)

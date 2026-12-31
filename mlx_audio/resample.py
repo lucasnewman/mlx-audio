@@ -54,7 +54,7 @@ def resample_audio_chunks(
     chunks: Iterable[np.ndarray],
     orig_sample_rate: int,
     sample_rate: int,
-    num_input_frames: int,
+    num_input_frames: Optional[int],
     chunk_duration_seconds: float = 1.0,
     max_output_frames: Optional[int] = None,
 ) -> np.ndarray:
@@ -64,6 +64,7 @@ def resample_audio_chunks(
     each retained output region has the same phase and samples as a single
     whole-buffer ``resample_poly`` call.
 
+    Pass ``num_input_frames=None`` for streams with no declared frame count.
     ``max_output_frames`` keeps only that many output frames, and stops reading
     chunks once they are written.
     """
@@ -82,17 +83,22 @@ def resample_audio_chunks(
         return np.empty((0,), dtype=np.float32)
 
     trailing_shape = first.shape[1:]
-    num_input_frames = max(0, int(num_input_frames))
+    if num_input_frames is not None:
+        num_input_frames = max(0, int(num_input_frames))
     if num_input_frames == 0:
         return np.empty((0, *trailing_shape), dtype=np.float32)
 
     if orig_sample_rate == sample_rate:
-        if max_output_frames is not None:
+        if num_input_frames is None:
+            num_input_frames = max_output_frames
+        elif max_output_frames is not None:
             num_input_frames = min(num_input_frames, max_output_frames)
         parts = [first]
         frames = first.shape[0]
-        for chunk in chunk_iter:
-            if frames >= num_input_frames:
+        while num_input_frames is None or frames < num_input_frames:
+            try:
+                chunk = next(chunk_iter)
+            except StopIteration:
                 break
             parts.append(np.asarray(chunk, dtype=np.float32))
             frames += parts[-1].shape[0]
@@ -111,10 +117,14 @@ def resample_audio_chunks(
     input_support = math.ceil((half_filter_length + down) / up)
     halo_frames = math.ceil(input_support / down) * down
 
-    num_output_frames = math.ceil(num_input_frames * up / down)
-    if max_output_frames is not None:
-        num_output_frames = min(num_output_frames, max_output_frames)
-    output = np.empty((num_output_frames, *trailing_shape), dtype=np.float32)
+    output = None
+    parts = []
+    num_output_frames = max_output_frames if max_output_frames is not None else math.inf
+    if num_input_frames is not None:
+        num_output_frames = math.ceil(num_input_frames * up / down)
+        if max_output_frames is not None:
+            num_output_frames = min(num_output_frames, max_output_frames)
+        output = np.empty((num_output_frames, *trailing_shape), dtype=np.float32)
 
     buffer = first
     buffer_start = 0
@@ -122,9 +132,10 @@ def resample_audio_chunks(
     output_end = 0
     reached_eof = False
 
-    while core_start < num_input_frames and output_end < num_output_frames:
-        core_end = min(num_input_frames, core_start + core_frames)
-        required_end = min(num_input_frames, core_end + halo_frames)
+    input_limit = num_input_frames if num_input_frames is not None else math.inf
+    while core_start < input_limit and output_end < num_output_frames:
+        core_end = min(input_limit, core_start + core_frames)
+        required_end = min(input_limit, core_end + halo_frames)
 
         while buffer_start + buffer.shape[0] < required_end and not reached_eof:
             try:
@@ -163,9 +174,11 @@ def resample_audio_chunks(
         output_start = core_start * up // down
         output_end = min(num_output_frames, math.ceil(core_end * up / down))
         local_start = output_start - segment_output_start
-        output[output_start:output_end] = converted[
-            local_start : local_start + output_end - output_start
-        ]
+        block = converted[local_start : local_start + output_end - output_start]
+        if output is None:
+            parts.append(block)
+        else:
+            output[output_start:output_end] = block
 
         core_start = core_end
         next_read_start = max(0, core_start - halo_frames)
@@ -174,6 +187,8 @@ def resample_audio_chunks(
             buffer = buffer[drop_frames:].copy()
             buffer_start = next_read_start
 
+    if output is None:
+        return np.concatenate(parts, axis=0) if parts else first[:0]
     return output[:output_end]
 
 

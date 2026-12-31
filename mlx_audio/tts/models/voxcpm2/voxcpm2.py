@@ -690,6 +690,12 @@ class Model(nn.Module):
             if trim_audio_samples < len(audio):
                 audio = audio[trim_audio_samples:]
 
+        # Include the lazy VAE decode and cache cleanup in the generation time.
+        # Callers that only consume the first result may never resume the generator.
+        mx.eval(audio)
+        del lm_cache, res_cache, pred_feat_seq, all_feats, all_feats_flat
+        mx.clear_cache()
+
         end_time = time.perf_counter()
         elapsed_time = end_time - start_time
 

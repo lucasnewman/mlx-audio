@@ -124,7 +124,7 @@ def select_clean_clip(router: AudioQualityRouter) -> tuple[Path, dict]:
     if best is None:
         raise RuntimeError("No <=5s FLEURS English sample found")
     raise RuntimeError(
-        f"No clean FLEURS sample routed below 0.5; best was idx={best[idx]} prob={best[degraded_prob]:.4f}"
+        f"No clean FLEURS sample routed below 0.5; best was idx={best['idx']} prob={best['degraded_prob']:.4f}"
     )
 
 

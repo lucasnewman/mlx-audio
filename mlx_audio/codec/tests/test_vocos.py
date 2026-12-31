@@ -1,9 +1,11 @@
 import unittest
 
 import mlx.core as mx
+import numpy as np
 
 from ..models.vocos import Vocos
 from ..models.vocos.mel import log_mel_spectrogram
+from ..models.vocos.vocos import ISTFTHead
 
 config_mel = {
     "feature_extractor": {
@@ -55,6 +57,40 @@ config_encodec = {
 }
 
 
+class TestISTFTHead(unittest.TestCase):
+    def test_matches_reference_istft(self):
+        n_fft, hop, frames = 16, 4, 8
+        mx.random.seed(0)
+        x = mx.random.normal((1, frames, 8))
+        window = np.hanning(n_fft + 1)[:-1]
+        for padding, pad in (("center", n_fft // 2), ("same", (n_fft - hop) // 2)):
+            with self.subTest(padding=padding):
+                head = ISTFTHead(dim=8, n_fft=n_fft, hop_length=hop, padding=padding)
+                out = np.array(head.out(x)[0], dtype=np.float64)
+                log_mag, phase = np.split(out, 2, axis=-1)
+                spectrum = np.minimum(np.exp(log_mag), 1e2) * np.exp(1j * phase)
+                signal = np.zeros((frames - 1) * hop + n_fft)
+                envelope = np.zeros_like(signal)
+                for i, frame in enumerate(np.fft.irfft(spectrum)):
+                    span = slice(i * hop, i * hop + n_fft)
+                    signal[span] += frame * window
+                    envelope[span] += window**2
+                expected = signal[pad:-pad] / envelope[pad:-pad]
+                np.testing.assert_allclose(
+                    np.array(head(x)), expected, rtol=0, atol=1e-4
+                )
+
+    def test_same_padding_zero_pad(self):
+        head = ISTFTHead(dim=8, n_fft=16, hop_length=16, padding="same")
+        x = mx.zeros((1, 4, 8))
+        out = head(x)
+        self.assertEqual(out.shape, (64,))
+
+    def test_invalid_padding(self):
+        with self.assertRaises(ValueError):
+            ISTFTHead(dim=8, n_fft=16, hop_length=4, padding="invalid")
+
+
 class TestVocos(unittest.TestCase):
     """Test Vocos model encoding and decoding."""
 
@@ -79,14 +115,14 @@ class TestVocos(unittest.TestCase):
         reconstructed_audio = model(
             audio, bandwidth_id=mx.array(bandwidth_id)[None, ...]
         )
-        self.assertEqual(reconstructed_audio.shape, (119680,))
+        self.assertEqual(reconstructed_audio.shape, audio.shape)
 
         # decode with encodec codes
         codes = model.get_encodec_codes(audio, bandwidth_id=bandwidth_id)
         decoded = model.decode_from_codes(
             codes, bandwidth_id=mx.array(bandwidth_id)[None, ...]
         )
-        self.assertEqual(decoded.shape, (119680,))
+        self.assertEqual(decoded.shape, audio.shape)
 
 
 if __name__ == "__main__":

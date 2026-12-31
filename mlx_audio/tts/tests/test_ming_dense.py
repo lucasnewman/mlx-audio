@@ -11,6 +11,7 @@ from mlx_audio.tts.models.bailingmm.bailingmm import (
     _MING3_VOICE_RE,
     CFM,
     MING3_MAX_CACHE_LEN,
+    Decoder,
     DiT,
     Encoder,
     FlowLoss,
@@ -414,6 +415,126 @@ class TestMing3GenerationBudget(unittest.TestCase):
         self.assertEqual(joined.samples, 300)
         self.assertFalse(joined.is_streaming_chunk)
         self.assertTrue(joined.is_final_chunk)
+
+
+def stream_model(pieces, flag_last=True):
+    """A model whose decoder returns one scripted piece per latent."""
+    model = make_model(chat_layout=True, ming3=True)
+    decode = MagicMock(side_effect=[(p[None], None, None) for p in pieces])
+    model.audio = SimpleNamespace(sample_rate=1000, decode=decode)
+    latents = [mx.full((1, 1, 4), float(i)) for i in range(len(pieces))]
+    model.sample = lambda **_: iter(
+        [(x, flag_last and i == len(latents) - 1) for i, x in enumerate(latents)]
+    )
+    return model
+
+
+class TestMing3StreamingWithinAFragment(unittest.TestCase):
+    def test_audio_starts_before_the_fragment_is_finished(self):
+        model = stream_model([mx.full((100,), float(i + 1)) for i in range(10)])
+        results = model.generate("Hello.", stream=True, streaming_interval=0.2)
+        first = next(results)
+        self.assertEqual(first.samples, 200)
+        self.assertEqual(model.audio.decode.call_count, 2)
+        chunks = [first, *results]
+        self.assertEqual([c.is_final_chunk for c in chunks], [False] * 5 + [True])
+        self.assertEqual(sum(c.samples for c in chunks), 1000)
+
+    def test_last_latent_is_flushed_at_the_length_limit(self):
+        model = stream_model([mx.ones((100,))] * 3, flag_last=False)
+        list(model.generate("Hello.", stream=True, streaming_interval=0.1))
+        calls = model.audio.decode.call_args_list
+        self.assertEqual([c.kwargs["last_chunk"] for c in calls], [False, False, True])
+        self.assertEqual([c.args[0][0, 0, 0].item() for c in calls], [0, 1, 2])
+
+    def test_saved_chunks_do_not_retain_every_decoded_prefix(self):
+        piece = mx.ones((8820,))  # 200 ms at Ming's sample rate
+        for trim in (True, False):
+            with self.subTest(trim_silence=trim):
+                model = stream_model([piece] * 64)
+                model.audio.sample_rate = 44100
+                chunks = [
+                    r.audio
+                    for r in model.generate(
+                        "Hi.", stream=True, streaming_interval=0.2, trim_silence=trim
+                    )
+                    if r.samples
+                ]
+                self.assertEqual(len(chunks), 64)
+                pcm_bytes = sum(chunk.nbytes for chunk in chunks)
+                # Measure only the storage kept alive by the saved audio. Allow
+                # for allocator rounding. Views of all prefixes retain ~32x PCM.
+                held = mx.get_active_memory()
+                chunks.clear()
+                released = held - mx.get_active_memory()
+                self.assertLess(released, 8 * pcm_bytes)
+
+    def test_trim_across_partial_frames_and_long_pauses(self):
+        speech = mx.concatenate(
+            [mx.ones((200,)), mx.zeros((900,)), mx.ones((100,)), mx.zeros((855,))]
+        )
+        # The first decoder output is shorter than an analysis frame. Later
+        # pieces straddle the 100 ms frame boundaries.
+        pieces = [speech[:50]] + [
+            speech[i : i + 80] for i in range(50, speech.size, 80)
+        ]
+        for interval in (0.05, 0.24, 2.0):
+            with self.subTest(interval=interval):
+                chunks = list(
+                    stream_model(pieces).generate(
+                        "Hi.", stream=True, streaming_interval=interval
+                    )
+                )
+                joined = np.concatenate([np.array(r.audio) for r in chunks])
+                np.testing.assert_array_equal(joined, np.array(speech[:1500]))
+                self.assertTrue(chunks[-1].is_final_chunk)
+
+    def test_silence_is_kept_inside_speech_and_trimmed_after_it(self):
+        loud, quiet = mx.ones((100,)), mx.zeros((100,))
+        pieces = [loud] + [quiet] * 6 + [loud] + [quiet] * 6
+        streamed = list(
+            stream_model(pieces).generate("Hi.", stream=True, streaming_interval=0.1)
+        )
+        joined = np.concatenate([np.array(r.audio) for r in streamed])
+        whole = _trim_trailing_silence(mx.concatenate(pieces), 1000)
+        np.testing.assert_array_equal(joined, np.array(whole))
+        self.assertEqual(len(joined), 1100)
+        self.assertTrue(all(r.samples for r in streamed[:-1]))
+
+    def test_real_decoder_streams_the_same_audio_as_one_pass(self):
+        mx.random.seed(0)
+        decoder = Decoder(
+            dict(
+                model_type="qwen2",
+                hidden_size=8,
+                num_hidden_layers=1,
+                intermediate_size=16,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                rms_norm_eps=1e-6,
+                vocab_size=1,
+            ),
+            output_dim=4,
+            latent_dim=4,
+            patch_size=2,
+        )
+        model = make_model(chat_layout=True, ming3=True)
+        model.audio = SimpleNamespace(
+            sample_rate=1000, decode=decoder.low_level_reconstruct
+        )
+        latents = mx.random.normal((1, 9, 4))
+        # Metal may use different TF32 precision for single-step and batched
+        # projections. Compare the cache and overlap logic in FP32 on CPU.
+        for length in (1, 2, 9):
+            with self.subTest(length=length), mx.stream(mx.cpu):
+                sampler = ((latents[:, i : i + 1], False) for i in range(length))
+                streamed = mx.concatenate(list(model._decode_stream(sampler)))
+                whole, _, _ = decoder.low_level_reconstruct(
+                    latents[:, :length], last_chunk=True
+                )
+                np.testing.assert_allclose(
+                    np.array(streamed), np.array(whole[0]), rtol=1e-3, atol=1e-4
+                )
 
 
 class ConstantDiT(nn.Module):

@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import html
 import inspect
 import json
 import os
@@ -12,12 +13,23 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_audio.stt.models.base import STTOutput
-from mlx_audio.stt.utils import load_model, wired_limit
+from mlx_audio.stt.utils import _filter_generate_kwargs, is_tinyasr_source, load_model
 
 
 def parse_args(argv: Optional[List[str]] = None):
     parser = argparse.ArgumentParser(
-        description="Generate transcriptions from audio files"
+        description="Generate transcriptions from audio files",
+        argument_default=argparse.SUPPRESS,
+    )
+    parser.set_defaults(
+        _cli_defaults={
+            "max_tokens": 8192,
+            "language": "en",
+            "chunk_duration": 30.0,
+            "frame_threshold": 25,
+            "prefill_step_size": 2048,
+            "stream": False,
+        }
     )
     parser.add_argument(
         "--model",
@@ -38,11 +50,12 @@ def parse_args(argv: Optional[List[str]] = None):
         choices=["txt", "srt", "vtt", "json"],
         help="Output format (txt, srt, vtt, or json)",
     )
-    parser.add_argument("--verbose", action="store_true", help="Verbose output")
+    parser.add_argument(
+        "--verbose", action="store_true", default=False, help="Verbose output"
+    )
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=8192,
         help="Maximum number of new tokens to generate",
     )
     parser.add_argument(
@@ -59,19 +72,16 @@ def parse_args(argv: Optional[List[str]] = None):
     parser.add_argument(
         "--language",
         type=str,
-        default="en",
         help="Language code (e.g. en, es, fr, de, etc.)",
     )
     parser.add_argument(
         "--chunk-duration",
         type=float,
-        default=30.0,
         help="Chunk duration in seconds (default: 30.0)",
     )
     parser.add_argument(
         "--frame-threshold",
         type=int,
-        default=25,
         help="Frame threshold (default: 25)",
     )
     parser.add_argument(
@@ -88,7 +98,6 @@ def parse_args(argv: Optional[List[str]] = None):
     parser.add_argument(
         "--prefill-step-size",
         type=int,
-        default=2048,
         help="Prefill step size (default: 2048)",
     )
     parser.add_argument(
@@ -137,17 +146,32 @@ def _get_cues(segments):
 
     cues = []
     for s in getattr(segments, "segments", None) or ():
-        if s.get("start") is None or s.get("end") is None:
-            if s["text"].strip():
-                raise ValueError(
-                    "Subtitle export requires timestamps for every nonempty segment. "
-                    "Use TXT or JSON for untimed transcripts."
-                )
+        # A stream can end with a timed final marker after the last word.
+        if not s["text"].strip():
             continue
+        if s.get("start") is None or s.get("end") is None:
+            raise ValueError(
+                "Subtitle export requires timestamps for every nonempty segment. "
+                "Use TXT or JSON for untimed transcripts."
+            )
+        words = s.get("words")
+        # A word that collapses to zero duration in SRT/VTT may never display.
+        if words and all(
+            w.get("start") is not None
+            and w.get("end") is not None
+            and round(w["start"] * 1000) < round(w["end"] * 1000)
+            for w in words
+        ):
+            # Some alignments omit words. Only replace the segment when the
+            # words cover its text, allowing for spaces between tokens.
+            word_text = "".join(w["word"] for w in words)
+            if "".join(word_text.split()) == "".join(s["text"].split()):
+                cues.extend(
+                    {"start": w["start"], "end": w["end"], "text": w["word"]}
+                    for w in words
+                )
+                continue
         cues.append({"start": s["start"], "end": s["end"], "text": s["text"]})
-        if "words" in s and s["words"]:
-            for w in s["words"]:
-                cues.append({"start": w["start"], "end": w["end"], "text": w["word"]})
     if not cues and segments.text.strip():
         raise ValueError(
             "Subtitle export requires timestamps. Use TXT or JSON for untimed transcripts."
@@ -192,7 +216,8 @@ def save_as_vtt(segments, output_path: str):
             f.write(
                 f"{format_vtt_timestamp(cue['start'])} --> {format_vtt_timestamp(cue['end'])}\n"
             )
-            f.write(f"{cue['text']}\n\n")
+            # WebVTT interprets tags and character references in cue text.
+            f.write(f"{html.escape(cue['text'], quote=False)}\n\n")
 
 
 def save_as_json(segments, output_path: str):
@@ -246,6 +271,11 @@ def save_as_json(segments, output_path: str):
                 seg["speaker_id"] = s["speaker_id"]
             result["segments"].append(seg)
 
+    for key in ("unaligned_words", "alignment_error"):
+        value = getattr(segments, key, None)
+        if value is not None:
+            result[key] = value
+
     with (
         open(f"{output_path}.json", "w", encoding="utf-8")
         if output_path != "-"
@@ -286,13 +316,23 @@ def generate_transcription(
     return segments
 
 
-def _transcribe(model, audio, output_path, format, verbose, text, **kwargs):
+def _transcribe(
+    model, audio, output_path, format, verbose, text, _cli_defaults=None, **kwargs
+):
     if model is None:
         raise ValueError("Model path or model instance must be provided.")
 
+    gen_kwargs = kwargs.pop("gen_kwargs", None)
+    if gen_kwargs:
+        kwargs.update(gen_kwargs)
+
     if isinstance(model, str):
-        # Load model
-        model = load_model(model)
+        if is_tinyasr_source(model):
+            # Select one pack before downloading. Let a local pack supply its default language.
+            kwargs.setdefault("language", None)
+            model = load_model(model, language=kwargs["language"])
+        else:
+            model = load_model(model)
 
     mx.reset_peak_memory()
     start_time = time.time()
@@ -302,19 +342,23 @@ def _transcribe(model, audio, output_path, format, verbose, text, **kwargs):
         print(f"\033[94mOutput path:\033[0m {output_path}")
         print(f"\033[94mFormat:\033[0m {format}")
 
-    # Handle gen_kwargs (additional generate parameters as JSON)
-    gen_kwargs = kwargs.pop("gen_kwargs", None)
-    if gen_kwargs:
-        kwargs.update(gen_kwargs)
-
     # Add text to kwargs if provided (for forced alignment)
     if text:
         kwargs["text"] = text
 
-    signature = inspect.signature(model.generate)
-    kwargs = {k: v for k, v in kwargs.items() if k in signature.parameters}
+    parameters = inspect.signature(model.generate).parameters
+    for key, value in (_cli_defaults or {}).items():
+        if key in parameters:
+            kwargs.setdefault(key, value)
+    kwargs = _filter_generate_kwargs(parameters, kwargs, verbose)
 
-    if kwargs.get("stream", False):
+    stream = kwargs.get("stream", False)
+    if not stream and "generation_stream" in parameters:
+        kwargs.setdefault("generation_stream", generation_stream)
+    segments = model.generate(audio, **kwargs)
+
+    # Models accepting **kwargs may ignore stream and return a complete transcript.
+    if stream and not hasattr(segments, "text"):
         all_segments = []
         accumulated_text = ""
         pending_text = ""
@@ -322,7 +366,14 @@ def _transcribe(model, audio, output_path, format, verbose, text, **kwargs):
         language = "en"
         prompt_tokens = 0
         generation_tokens = 0
-        for result in model.generate(audio, verbose=verbose, **kwargs):
+        for result in segments:
+            # Voxtral Realtime yields plain text deltas without timing or language.
+            if isinstance(result, str):
+                accumulated_text += result
+                pending_text += result
+                language = None
+                continue
+
             # Accumulate text (handles both incremental and cumulative streaming)
             accumulated_text += result.text
             pending_text += result.text
@@ -377,10 +428,6 @@ def _transcribe(model, audio, output_path, format, verbose, text, **kwargs):
             generation_tps=(
                 generation_tokens / stream_duration if stream_duration > 0 else 0
             ),
-        )
-    else:
-        segments = model.generate(
-            audio, verbose=verbose, generation_stream=generation_stream, **kwargs
         )
 
     if verbose:

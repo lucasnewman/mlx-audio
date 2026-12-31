@@ -6,7 +6,9 @@ Welcome to MLX Audio! This section will help you install the library and run you
 
 - **Python 3.11+**
 - **Apple Silicon Mac** (M1 / M2 / M3 / M4)
-- **ffmpeg** (required for MP3, FLAC, OGG, Opus, or Vorbis encoding; WAV works without it)
+- **ffmpeg** (required for MP3, FLAC, Ogg, or Opus encoding; WAV works without it)
+
+In `audio_io.write()`, `format="vorbis"` is an alias for `format="ogg"`. Both write FLAC in Ogg. Neither encodes Vorbis.
 
 ## Where to Go Next
 
