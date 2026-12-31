@@ -212,7 +212,7 @@ def _state_arrays(lanes: list) -> list:
 
 
 class Stream:
-    """Runs a model at its streaming position over 48 kHz audio in pieces.
+    """Runs a model over 48 kHz audio with a session-specific look-ahead.
 
     ``push`` takes new mono float samples, ``[samples]`` or a batch
     ``[clips, samples]`` of clips streamed in lockstep, and returns the output
@@ -241,11 +241,11 @@ class Stream:
         lengths: list[int] | None = None,
         window_frames: int | None = None,
         crossfade_frames: int | None = None,
+        lookahead_frames: int | None = None,
     ) -> None:
-        if model.offline:
+        if not model.config.streams:
             raise ValueError(
-                "Streaming needs the model at a streaming position: call"
-                " set_lookahead first (or load with mode='streaming')."
+                "This checkpoint has no streaming mode: load mode='streaming'"
             )
         if block_frames < 1:
             raise ValueError("Process at least one frame per block.")
@@ -259,7 +259,12 @@ class Stream:
                 1, round(config.chunk_seconds * config.sample_rate / config.hop_length)
             )
         )
-        self.lookahead = model.lookahead_frames
+        if lookahead_frames is None:
+            lookahead_frames = (
+                model.lookahead_choices[0] if model.offline else model.lookahead_frames
+            )
+        self._lookahead_index = model._lookahead_position(lookahead_frames)
+        self.lookahead = model.lookahead_choices[self._lookahead_index]
         self.n_fft, self.hop = config.n_fft, config.hop_length
         self.sample_rate = config.sample_rate
         self.states = [
@@ -344,8 +349,10 @@ class Stream:
     def _run_block(self, spectra: np.ndarray) -> np.ndarray:
         """The backbone and decoder over spectra [frames, batch, bins]."""
         model = self.model
-        features = model.encode(mx.array(spectra.transpose(1, 2, 0)))
-        film = model.film()
+        features = model.encode(
+            mx.array(spectra.transpose(1, 2, 0)), self._lookahead_index
+        )
+        film = model.film(self._lookahead_index)
         if self.window_frames is None:
             raw = model.denoise_decoder(self._backbone(features, [self.states], film))
         else:

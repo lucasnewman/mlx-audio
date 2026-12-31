@@ -101,15 +101,11 @@ class Model(nn.Module):
         ]
         self.band_embedding = mx.zeros((len(self._edges), dim))
         choices = config.lookahead_frames_choices
-        self._lookahead_index = 0
+        # Start offline when available, otherwise use the lowest trained latency.
+        self._lookahead_index = len(choices) if config.dual_mode else 0
         if choices:
             positions = len(choices) + (1 if config.dual_mode else 0)
             self.lookahead_embedding = nn.Embedding(positions, dim)
-            self._lookahead_index = (
-                len(choices)
-                if config.dual_mode
-                else choices.index(config.lookahead_frames)
-            )
             if config.mode_film:
                 self.mode_film = nn.Embedding(
                     positions, 2 * len(config.block_types) * dim
@@ -188,15 +184,15 @@ class Model(nn.Module):
             return 0
         return self.config.lookahead_frames_choices[self._lookahead_index]
 
+    def _lookahead_position(self, frames):
+        choices = self.lookahead_choices
+        if frames not in choices:
+            raise ValueError(f"lookahead_frames must be one of {choices}, got {frames}")
+        return choices.index(frames)
+
     def set_lookahead(self, frames):
-        """Move to the trained streaming position with this look-ahead."""
-        if frames not in self.lookahead_choices:
-            raise ValueError(
-                f"lookahead_frames must be one of {self.lookahead_choices}, "
-                f"got {frames}"
-            )
-        if self.config.lookahead_frames_choices:
-            self._lookahead_index = self.config.lookahead_frames_choices.index(frames)
+        """Set the look-ahead for direct calls and future streams."""
+        self._lookahead_index = self._lookahead_position(frames)
 
     def set_offline(self):
         """Return a dual-mode checkpoint to its two-sided mode."""
@@ -226,7 +222,7 @@ class Model(nn.Module):
         audio = audio[:, n_fft // 2 : n_fft // 2 + length]
         return mx.pad(audio, ((0, 0), (0, length - audio.shape[1])))
 
-    def encode(self, spectrum):
+    def encode(self, spectrum, lookahead_index=None):
         """Band tokens [batch, bands, frames, width] of the spectra."""
         batch, bins, frames = spectrum.shape
         spectrum = spectrum.transpose(0, 2, 1)
@@ -241,14 +237,18 @@ class Model(nn.Module):
         )
         features = features + self.band_embedding[None, :, None]
         if self.config.lookahead_frames_choices:
-            features = features + self.lookahead_embedding.weight[self._lookahead_index]
+            if lookahead_index is None:
+                lookahead_index = self._lookahead_index
+            features = features + self.lookahead_embedding.weight[lookahead_index]
         return features
 
-    def film(self):
+    def film(self, lookahead_index=None):
         """Per-block scale and shift [blocks, 2, width] of the position."""
         if not self.config.mode_film:
             return None
-        return self.mode_film.weight[self._lookahead_index].reshape(
+        if lookahead_index is None:
+            lookahead_index = self._lookahead_index
+        return self.mode_film.weight[lookahead_index].reshape(
             len(self.blocks), 2, self.config.width
         )
 
@@ -353,18 +353,9 @@ class Model(nn.Module):
         """
         from .streaming import Stream
 
-        if not self.config.streams:
-            raise ValueError(
-                "This checkpoint has no streaming mode: load mode='streaming'"
-            )
-        if lookahead_frames is not None or self.offline:
-            self.set_lookahead(
-                self.lookahead_choices[0]
-                if lookahead_frames is None
-                else lookahead_frames
-            )
         return Stream(
             self,
+            lookahead_frames=lookahead_frames,
             block_frames=block_frames,
             cache_frames=cache_frames,
             lengths=lengths,

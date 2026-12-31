@@ -235,11 +235,46 @@ def test_stream_equals_the_whole_clip_at_its_position(cpu, overrides, lookahead,
     )
     assert stream.latency_samples == 64 + 16 * lookahead
     streamed = run(stream, audio)
+    model.set_lookahead(lookahead)
     whole = np.array(model(mx.array(audio[None])))[0]
     assert streamed.shape == audio.shape and streamed.dtype == np.float32
     assert np.abs(whole - audio).max() > 0.05
     # The clip's end is reflect-padded in one pass and zero-padded in a stream.
     np.testing.assert_allclose(streamed[:-128], whole[:-128], atol=2e-5)
+
+
+@pytest.mark.parametrize("overrides", [{**CAUSAL, "mode_film": False}, DUAL])
+def test_interleaved_streams_keep_their_own_lookahead(cpu, overrides):
+    model = tiny(10, **overrides)
+    audio = clip(1200)
+    expected = [run(model.stream(lookahead_frames=n), audio, (600,)) for n in (0, 2)]
+    assert np.max(np.abs(expected[0] - expected[1])) > 1e-3
+
+    first = model.stream(lookahead_frames=0)
+    prefix = first.push(audio[:600])
+    second = model.stream(lookahead_frames=2)
+    other = second.push(audio[:600])
+    out = np.concatenate([prefix, first.push(audio[600:]), first.flush()])
+    np.testing.assert_allclose(out, expected[0], atol=2e-5)
+    assert model.offline == model.config.dual_mode
+
+    model.generate(audio, sample_rate=SR, lookahead_frames=0)
+    out = np.concatenate([other, second.push(audio[600:]), second.flush()])
+    np.testing.assert_allclose(out, expected[1], atol=2e-5)
+
+
+def test_realtime_defaults_to_zero_lookahead_after_explicit_requests(cpu):
+    # The release metadata says 2, but the realtime API defaults to 0.
+    model = tiny(
+        11, causal=True, lookahead_frames=2, lookahead_frames_choices=(0, 2, 4)
+    )
+    audio = clip(800)
+    assert model.stream().latency_samples == model.config.n_fft
+    expected = run(model.stream(lookahead_frames=0), audio, (800,))
+    model.generate(audio, sample_rate=SR, lookahead_frames=4)
+    assert model.stream().lookahead == 0
+    result = model.generate(audio, sample_rate=SR)
+    np.testing.assert_allclose(np.array(result.audio), expected, atol=2e-5)
 
 
 @pytest.mark.parametrize("window,cache", [(0, None), (40, None), (40, 8)])

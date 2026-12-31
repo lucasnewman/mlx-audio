@@ -74,8 +74,10 @@ for piece in microphone_pieces:        # NumPy arrays at 48 kHz
 play(stream.flush())
 ```
 
-The latency is the 2048-sample analysis window plus the look-ahead: 0, 2 or 4
-frames of 10 ms for the released checkpoint. `stream.latency_seconds` reports it.
+The realtime checkpoint defaults to zero look-ahead, with 2048 samples
+(42.7 ms) of analysis latency. Choosing 2 or 4 frames adds 20 or 40 ms.
+`stream.latency_seconds` reports the total. Each stream keeps its own setting,
+so you can run multiple streams with different look-aheads on the same model.
 
 ## Options
 
