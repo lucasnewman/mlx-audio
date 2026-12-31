@@ -221,14 +221,15 @@ def test_chunked_generate_handles_uneven_convolution_splits(model, long_audio):
 
 def test_equal_length_chunks_share_a_decode_call(model, long_audio, monkeypatch):
     rows = []
+    progress = []
     decode = model.decode
 
     def record(mel, *args, **kwargs):
+        assert len(progress) == sum(rows)
         rows.append(mel.shape[0])
         return decode(mel, *args, **kwargs)
 
     monkeypatch.setattr(model, "decode", record)
-    progress = []
     chunked(
         model,
         long_audio,
@@ -240,6 +241,23 @@ def test_equal_length_chunks_share_a_decode_call(model, long_audio, monkeypatch)
     assert rows == [3, 2, 1]
     ends = [16000, 28000, 40000, 52000, 64000, 73600]
     assert progress == [(end, 73600) for end in ends]
+
+
+def test_chunk_callback_skips_failed_batch(model, long_audio, monkeypatch):
+    progress = []
+
+    def fail_decode(mel):
+        raise RuntimeError("decode failed")
+
+    monkeypatch.setattr(model, "decode", fail_decode)
+    with pytest.raises(RuntimeError, match="decode failed"):
+        chunked(
+            model,
+            long_audio[:64000],
+            batch_size=5,
+            chunk_callback=lambda end, total: progress.append((end, total)),
+        )
+    assert progress == []
 
 
 @pytest.mark.parametrize("batch_size", [0, -1])

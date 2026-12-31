@@ -188,7 +188,8 @@ class Model(nn.Module):
             overlap_duration: Optional overlap between chunks in seconds.
                 Defaults to 2.0s for non-streaming chunking and 1.0s for
                 streaming.
-            chunk_callback: A function to call back when chunk is processed, called with (current_position, total_position)
+            chunk_callback: Called with (end_sample, total_samples) after each
+                chunk is decoded and merged into the transcript.
             stream: If True, yields streaming results instead of returning final result
             batch_size: Chunks decoded together when chunking (default 1). All
                 chunks but the last have the same length, so a batch needs no
@@ -267,10 +268,6 @@ class Model(nn.Module):
         all_tokens = []
         progress = tqdm(total=len(spans), disable=not verbose)
         for batch in batches:
-            if chunk_callback is not None:
-                for _, end in batch:
-                    chunk_callback(end, len(audio_data))
-
             mel = mx.concatenate(
                 [
                     self._log_mel_spectrogram(audio_data[start:end])
@@ -279,7 +276,7 @@ class Model(nn.Module):
             )
             batch_results = self.decode(mel)
 
-            for (start, _), chunk_result in zip(batch, batch_results):
+            for (start, end), chunk_result in zip(batch, batch_results):
                 chunk_offset = start / self.preprocessor_config.sample_rate
                 for sentence in chunk_result.sentences:
                     for token in sentence.tokens:
@@ -301,6 +298,9 @@ class Model(nn.Module):
                         )
                 else:
                     all_tokens = chunk_tokens
+
+                if chunk_callback is not None:
+                    chunk_callback(end, len(audio_data))
             progress.update(len(batch))
         progress.close()
 
