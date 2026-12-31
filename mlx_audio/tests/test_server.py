@@ -28,6 +28,7 @@ from starlette.requests import ClientDisconnect
 from mlx_audio import server
 from mlx_audio.server import _InferenceStreamingResponse, _stream_transcription, app
 from mlx_audio.server_inference import InferenceResultChunk
+from mlx_audio.stt.tests.test_phonon2 import checkpoint as phonon2_checkpoint
 from mlx_audio.utils import resample_audio
 
 
@@ -320,6 +321,34 @@ def test_preloaded_model_runs_on_its_loading_thread(client, monkeypatch, model_c
     loader.assert_called_once_with("probe")
     load_thread, inference_thread = threads
     assert load_thread is inference_thread
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_preloaded_phonon2_websocket(
+    client, monkeypatch, phonon2_checkpoint, streaming
+):
+    """A model loaded on the inference worker must also run on the WebSocket thread."""
+    monkeypatch.setattr(server, "model_provider", server.ModelProvider())
+    monkeypatch.setattr(server, "INFERENCE_BROKER", None)
+    name = str(phonon2_checkpoint)
+    with client:
+        response = client.post("/v1/models", params={"model_name": name})
+        assert response.status_code == 200, response.text
+        preloaded = server.model_provider.models[name]
+        with client.websocket_connect("/v1/audio/transcriptions/realtime") as ws:
+            ws.send_json({"model": name, "streaming": streaming})
+            assert ws.receive_json()["status"] == "ready"
+            assert server.model_provider.models[name] is preloaded
+
+            # Stay below the partial transcription threshold and flush on stop.
+            ws.send_bytes(make_speech_audio(1.2).tobytes())
+            ws.send_json({"action": "stop"})
+            event = ws.receive_json()
+            while event.get("type") == "delta":
+                event = ws.receive_json()
+            assert "error" not in event, event
+            assert event["is_partial"] is False
+            assert "text" in event
 
 
 def test_add_missing_model(client, mock_model_provider):
